@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use rogrid_luau::ParseOutput;
 
 use crate::compiler::resolve::{ModuleIndex, ResolveError, ResolvedTarget};
+use crate::compiler::types::TypeRegistry;
 use crate::config::ProjectConfig;
 use crate::constants;
 
@@ -132,7 +133,7 @@ impl FeatureStore {
     }
 }
 
-/// Feature-registered virtual module (e.g. `@rogrid` or `@net/server/Shop`)
+/// Feature-registered virtual module (e.g. `@rogrid/net` or `@net/server/Shop`)
 /// that can be imported, validated for scope/realm rules, and rewritten cleanly
 /// by `features/imports` without coupling `imports` to individual features.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,8 +154,13 @@ pub struct ProjectIr {
     pub modules: Vec<ModuleIr>,
     /// Pre-built module lookup index (populated once right after Stage 2 `extract`).
     pub module_index: ModuleIndex,
+    /// Project-wide Luau type aliases and require bindings populated during Stage 2.
+    pub type_registry: TypeRegistry,
     /// Extra `.luaurc` aliases contributed by features (e.g. `rogrid`, `net`).
     pub luaurc_aliases: BTreeMap<String, PathBuf>,
+    /// Per-(scope, realm) `.luaurc` alias overrides contributed by features so editor
+    /// stubs can expose distinct server vs. client types without cross-feature coupling.
+    pub realm_luaurc_aliases: BTreeMap<(Scope, Realm, String), PathBuf>,
     /// Virtual alias prefixes claimed by features so missing paths report `not-found`.
     pub virtual_alias_prefixes: BTreeSet<String>,
     /// Virtual modules registered by features, keyed by exact require string.
@@ -177,7 +183,9 @@ impl ProjectIr {
             scope_roots,
             modules: Vec::new(),
             module_index: ModuleIndex::default(),
+            type_registry: TypeRegistry::default(),
             luaurc_aliases: BTreeMap::new(),
+            realm_luaurc_aliases: BTreeMap::new(),
             virtual_alias_prefixes: BTreeSet::new(),
             virtual_modules: BTreeMap::new(),
             extra_active_realms: BTreeMap::new(),

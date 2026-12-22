@@ -6,6 +6,7 @@ pub mod layout;
 pub mod luau;
 pub mod resolve;
 pub mod stages;
+pub mod types;
 
 use std::fmt;
 use std::io;
@@ -92,6 +93,34 @@ pub fn compile_with_features(
             module_path: parsed.source.module_path.clone(),
             source: parsed.source.contents.clone(),
         });
+
+        if !parsed.ast.require_bindings.is_empty() {
+            let bindings = project
+                .type_registry
+                .require_bindings
+                .entry(parsed.source.relative_path.clone())
+                .or_default();
+            for rb in &parsed.ast.require_bindings {
+                bindings.insert(rb.binding.clone(), rb.target.clone());
+            }
+        }
+
+        if !parsed.ast.type_aliases.is_empty() {
+            let aliases = project
+                .type_registry
+                .type_aliases
+                .entry(parsed.source.relative_path.clone())
+                .or_default();
+            for alias in &parsed.ast.type_aliases {
+                aliases.insert(
+                    alias.name.clone(),
+                    types::TypeAliasIr {
+                        exported: alias.exported,
+                        ty: types::lower_ast_type(&alias.ty),
+                    },
+                );
+            }
+        }
 
         for feature in features {
             feature.extract(parsed, &mut project, &mut diagnostics);

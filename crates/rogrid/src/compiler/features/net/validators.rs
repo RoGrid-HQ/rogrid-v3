@@ -1,5 +1,5 @@
-use crate::compiler::features::net::ir::{LuauType, RobloxType};
 use crate::compiler::luau;
+use crate::compiler::types::{LuauType, RobloxType};
 
 /// Generates a self-contained `--!strict` Luau validator function for a list of payload parameters.
 ///
@@ -141,6 +141,9 @@ fn inline_predicate(ty: &LuauType, var: &str) -> Option<String> {
             RobloxType::Instance => Some(format!("typeof({var}) == \"Instance\"")),
             RobloxType::Player => Some(format!(
                 "typeof({var}) == \"Instance\" and ({var} :: Instance):IsA(\"Player\")"
+            )),
+            RobloxType::Team => Some(format!(
+                "typeof({var}) == \"Instance\" and ({var} :: Instance):IsA(\"Team\")"
             )),
             other => Some(format!("typeof({var}) == \"{}\"", other.luau_name())),
         },

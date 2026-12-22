@@ -31,7 +31,7 @@ export type Purchase = {
     write_file(
         &dir.path().join("src/server/Shop.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 local ShopTypes = require("@shared/ShopTypes")
 local Notifications = require("@net/client/Notifications")
 
@@ -63,7 +63,7 @@ end
     write_file(
         &dir.path().join("src/client/Notifications.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 
 return {
     toast = rg.remote(function(title: string, body: string)
@@ -207,7 +207,7 @@ name = "multi-net"
     write_file(
         &dir.path().join("places/lobby/server/Queue.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 export const join = rg.remote(function(player: Player): boolean
     return player ~= nil
 end)
@@ -284,7 +284,7 @@ fn reports_net_validation_errors() {
     write_file(
         &dir.path().join("src/server/Bad.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 
 export const noPlayer = rg.remote(function(itemId: string)
     local _ = itemId
@@ -313,7 +313,7 @@ end)
     write_file(
         &dir.path().join("src/client/BadClient.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 
 local function always(_: Player): boolean
     return true
@@ -333,7 +333,7 @@ end)
     write_file(
         &dir.path().join("src/shared/BadShared.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 
 export const wrongRealm = rg.remote(function(x: number)
     local _ = x
@@ -382,7 +382,7 @@ fn compiles_server_remotes_with_single_and_list_checks() {
     write_file(
         &dir.path().join("src/server/Admin.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 
 local function isAdmin(player: Player): boolean
     return player.UserId == 1
@@ -434,7 +434,7 @@ export const ping = rg.remote(
         output.diagnostics.items()
     );
 
-    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/net.luau")).unwrap();
     assert!(stub.contains("export type Check<A...>"));
     assert!(stub.contains("check: (Check<A...> | { Check<A...> })?"));
     assert!(!stub.contains(":: any"));
@@ -463,7 +463,7 @@ export const ping = rg.remote(
 
 #[test]
 fn covers_net_audit_edge_cases_and_invariants() {
-    // 1. Importing `@rogrid` without declaring remotes still emits `_Runtime.luau` and mounts ReplicatedStorage.
+    // 1. Importing `@rogrid/net` without declaring remotes still emits `_Runtime.luau` and mounts ReplicatedStorage.
     let rogrid_only = TempDir::new("rogrid-only");
     write_file(
         &rogrid_only.path().join("rogrid.toml"),
@@ -471,7 +471,7 @@ fn covers_net_audit_edge_cases_and_invariants() {
     );
     write_file(
         &rogrid_only.path().join("src/server/OnlyImport.luau"),
-        "--!strict\nlocal rg = require(\"@rogrid\")\nexport type MyCheck = rg.Check<(Player)>\nreturn {}\n",
+        "--!strict\nlocal Net = require(\"@rogrid/net\")\nexport type MyCheck = Net.Check<(Player)>\nreturn {}\n",
     );
     let out = compile(&CompileOptions {
         root_dir: rogrid_only.path().to_path_buf(),
@@ -501,7 +501,7 @@ fn covers_net_audit_edge_cases_and_invariants() {
     write_file(
         &nested.path().join("places/lobby/server/shop/init.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 export const list = rg.remote(function(player: Player, tags: { string }): boolean
     local _ = player
     return #tags >= 0
@@ -511,7 +511,7 @@ end)
     write_file(
         &nested.path().join("places/lobby/server/shop/Items.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 export const inspect = rg.remote(function(player: Player, id: string)
     local _ = player
     local _ = id
@@ -592,7 +592,7 @@ end)
     write_file(
         &errs.path().join("src/server/Edge.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 
 type Conflict = { x: string } & { x: number }
 
@@ -608,7 +608,7 @@ return M
     write_file(
         &errs.path().join("src/client/NilCheck.luau"),
         r#"--!strict
-local rg = require("@rogrid")
+local rg = require("@rogrid/net")
 export const okNilCheck = rg.remote({ check = nil }, function(msg: string) local _ = msg end)
 "#,
     );

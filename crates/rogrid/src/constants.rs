@@ -38,6 +38,7 @@ pub const RESERVED_SCOPE_NAMES: &[&str] = &[
     MULTI_PLACE_CORE_FOLDER,
     GENERATED_NET_DIR,
     GENERATED_RUNTIME_MODULE,
+    GENERATED_STATE_RUNTIME_MODULE,
 ];
 
 /// File extension for Luau source files discovered by the compiler.
@@ -94,6 +95,7 @@ pub const DIAG_IMPORT_DUPLICATE_MODULE: &str = "import/duplicate-module";
 /// Networking feature constants (aliases, method names, generated paths, diagnostics).
 pub const ALIAS_ROGRID: &str = "rogrid";
 pub const ALIAS_NET: &str = "net";
+pub const ROGRID_NET_SPECIFIER: &str = "@rogrid/net";
 pub const NET_METHOD_REMOTE: &str = "remote";
 pub const NET_OPT_UNRELIABLE: &str = "unreliable";
 pub const NET_OPT_AWAIT: &str = "await";
@@ -115,3 +117,45 @@ pub const DIAG_NET_MISSING_TYPE: &str = "net/missing-type";
 pub const DIAG_NET_UNSUPPORTED_TYPE: &str = "net/unsupported-type";
 pub const DIAG_NET_INVALID_REALM: &str = "net/invalid-realm";
 pub const DIAG_NET_DUPLICATE_ENDPOINT: &str = "net/duplicate-endpoint";
+
+/// State feature constants (specifier, method names, options, generated paths, diagnostics).
+pub const ALIAS_STATE_MODULE: &str = "state";
+pub const ROGRID_STATE_SPECIFIER: &str = "@rogrid/state";
+pub const STATE_METHOD_GLOBAL: &str = "global";
+pub const STATE_METHOD_PLAYER: &str = "player";
+pub const STATE_METHOD_DICT: &str = "dict";
+pub const STATE_METHOD_SHOW: &str = "show";
+pub const STATE_METHOD_SHOW_ALL: &str = "showAll";
+pub const STATE_METHOD_HIDE: &str = "hide";
+pub const STATE_METHOD_HIDE_ALL: &str = "hideAll";
+pub const STATE_OPT_PUBLIC: &str = "public";
+pub const STATE_OPT_PRIVATE: &str = "private";
+pub const STATE_RESERVED_NAMES: &[&str] = &[
+    STATE_METHOD_GLOBAL,
+    STATE_METHOD_PLAYER,
+    STATE_METHOD_DICT,
+    STATE_METHOD_SHOW,
+    STATE_METHOD_SHOW_ALL,
+    STATE_METHOD_HIDE,
+    STATE_METHOD_HIDE_ALL,
+    STATE_INTERNAL_START_SERVER,
+    STATE_INTERNAL_START_CLIENT,
+];
+pub const STATE_INTERNAL_START_SERVER: &str = "_rogridStartServer";
+pub const STATE_INTERNAL_START_CLIENT: &str = "_rogridStartClient";
+pub const STATE_DELETE_TOKEN: &str = "__rogrid_del_v1__";
+pub const STATE_MAP_TAG: &str = "__rogrid_map_v1__";
+pub const GENERATED_STATE_RUNTIME_MODULE: &str = "_StateRuntime";
+pub const GENERATED_STATE_SERVER_BOOT_FILE: &str = "_StateBoot.server.luau";
+pub const GENERATED_STATE_CLIENT_BOOT_FILE: &str = "_StateBoot.client.luau";
+pub const ROBLOX_STATE_REMOTE: &str = "RoGridState";
+
+pub const DIAG_STATE_INVALID_REALM: &str = "state/invalid-realm";
+pub const DIAG_STATE_NON_TOP_LEVEL: &str = "state/non-top-level";
+pub const DIAG_STATE_INVALID_CALL: &str = "state/invalid-call";
+pub const DIAG_STATE_INVALID_NAME: &str = "state/invalid-name";
+pub const DIAG_STATE_RESERVED_NAME: &str = "state/reserved-name";
+pub const DIAG_STATE_DUPLICATE_NAME: &str = "state/duplicate-name";
+pub const DIAG_STATE_INVALID_OPTION: &str = "state/invalid-option";
+pub const DIAG_STATE_UNSUPPORTED_TYPE: &str = "state/unsupported-type";
+pub const DIAG_STATE_INVALID_KEY_TYPE: &str = "state/invalid-key-type";

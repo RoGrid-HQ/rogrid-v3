@@ -80,6 +80,19 @@ pub struct ExportedCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MemberCall {
+    pub object: String,
+    pub method: String,
+    #[serde(default)]
+    pub require_target: Option<String>,
+    pub args: Vec<CallArg>,
+    pub top_level: bool,
+    pub binding_name: Option<String>,
+    pub binding_annotation: Option<AstType>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CallArg {
     Function {
@@ -92,6 +105,26 @@ pub enum CallArg {
         fields: Vec<TableField>,
         #[serde(default)]
         non_record_spans: Vec<Span>,
+        span: Span,
+    },
+    Nil {
+        span: Span,
+    },
+    Bool {
+        value: bool,
+        span: Span,
+    },
+    Number {
+        value: Option<f64>,
+        span: Span,
+    },
+    String {
+        value: String,
+        span: Span,
+    },
+    TypeAssertion {
+        expr: Box<CallArg>,
+        ty: AstType,
         span: Span,
     },
     Other {
@@ -117,9 +150,23 @@ pub struct TableField {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiteralValue {
     Nil,
-    Bool { value: bool },
-    Number { value: Option<f64> },
-    String { value: String },
+    Bool {
+        value: bool,
+    },
+    Number {
+        value: Option<f64>,
+    },
+    String {
+        value: String,
+    },
+    Table {
+        fields: Vec<TableField>,
+        #[serde(default)]
+        non_record_spans: Vec<Span>,
+    },
+    TypeAssertion {
+        ty: AstType,
+    },
     Other,
 }
 
@@ -128,4 +175,6 @@ pub struct ModuleDetails {
     pub require_bindings: Vec<RequireBinding>,
     pub type_aliases: Vec<TypeAliasDecl>,
     pub exported_calls: Vec<ExportedCall>,
+    #[serde(default)]
+    pub member_calls: Vec<MemberCall>,
 }

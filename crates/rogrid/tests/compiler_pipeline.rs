@@ -211,7 +211,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     let dir = TempDir::new("empty-and-prune");
     write_minimal_config(dir.path());
 
-    // 0 .luau files still emits `.luaurc` with `@rogrid`/`@net` and `@rogrid` stub!
+    // 0 .luau files still emits `.luaurc` with `@rogrid`/`@net` and `@rogrid/net` stub!
     let empty_out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
@@ -219,7 +219,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     .unwrap();
     assert!(!empty_out.diagnostics.has_errors());
     assert!(dir.path().join(".luaurc").exists());
-    assert!(dir.path().join(".rogrid/stubs/rogrid/init.luau").exists());
+    assert!(dir.path().join(".rogrid/stubs/rogrid/net.luau").exists());
 
     // Add a module, compile, then delete it and verify stale output is pruned.
     let mod_path = dir.path().join("src/server/Temp.luau");

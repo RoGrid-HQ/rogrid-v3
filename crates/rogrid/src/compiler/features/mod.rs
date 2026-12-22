@@ -1,5 +1,6 @@
 pub mod imports;
 pub mod net;
+pub mod state;
 
 use crate::compiler::feature::Feature;
 
@@ -8,5 +9,9 @@ use crate::compiler::feature::Feature;
 /// Every compiler feature lives in its own folder under `compiler/features/<name>/`,
 /// implements `Feature`, and is registered here.
 pub fn registered_features() -> Vec<Box<dyn Feature>> {
-    vec![Box::new(imports::ImportsFeature), Box::new(net::NetFeature)]
+    vec![
+        Box::new(imports::ImportsFeature),
+        Box::new(net::NetFeature),
+        Box::new(state::StateFeature),
+    ]
 }

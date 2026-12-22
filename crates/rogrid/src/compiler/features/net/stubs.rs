@@ -3,10 +3,12 @@ use std::path::Path;
 use crate::compiler::features::net::codegen::{
     net_module_file_path, remote_export_signature, rogrid_remote_types_decl,
 };
-use crate::compiler::features::net::ir::{EndpointDirection, LuauType, NetIr, NetModuleIr};
+use crate::compiler::features::net::ir::{EndpointDirection, NetIr, NetModuleIr};
 use crate::compiler::features::net::types;
 use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr};
+use crate::compiler::layout::rogrid_stub_targets;
 use crate::compiler::luau;
+use crate::compiler::types::LuauType;
 use crate::constants;
 
 pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan) {
@@ -15,13 +17,12 @@ pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan)
         .out_dir_path()
         .join(constants::STUBS_DIR_NAME);
 
-    // Always emit `@rogrid` editor stub so `require("@rogrid")` autocompletes immediately.
-    emit_plan.insert(
-        stubs_root
-            .join(constants::ALIAS_ROGRID)
-            .join(constants::LUAU_INIT_FILE),
-        rogrid_stub_source(),
-    );
+    // Emit `@rogrid/net` into every active `@rogrid` stub directory (root + any per-realm dirs).
+    let net_stub_src = rogrid_net_stub_source();
+    let net_file_name = format!("{}.{}", constants::ALIAS_NET, constants::LUAU_EXTENSION);
+    for target in rogrid_stub_targets(project) {
+        emit_plan.insert(target.dir.join(&net_file_name), net_stub_src.clone());
+    }
 
     let all_net_paths: Vec<&Path> = net_ir
         .modules
@@ -38,12 +39,12 @@ pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan)
             .join(constants::ALIAS_NET)
             .join(net_module_file_path(&net_mod.net_rel_path, &all_net_paths));
 
-        let stub_src = build_net_module_stub(module, net_mod, project, net_ir);
+        let stub_src = build_net_module_stub(module, net_mod, project);
         emit_plan.insert(stub_path, stub_src);
     }
 }
 
-fn rogrid_stub_source() -> String {
+fn rogrid_net_stub_source() -> String {
     let types_decl = rogrid_remote_types_decl();
     let remote_sig = remote_export_signature();
     format!(
@@ -67,12 +68,7 @@ return {{
     )
 }
 
-fn build_net_module_stub(
-    module: &ModuleIr,
-    net_mod: &NetModuleIr,
-    project: &ProjectIr,
-    net_ir: &NetIr,
-) -> String {
+fn build_net_module_stub(module: &ModuleIr, net_mod: &NetModuleIr, project: &ProjectIr) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
 
     let has_s2c = net_mod
@@ -86,7 +82,7 @@ fn build_net_module_stub(
     out.push_str("local Net = {}\n\n");
 
     for ep in &net_mod.endpoints {
-        let sig = types::resolve_endpoint_signature(ep, module, project, net_ir);
+        let sig = types::resolve_endpoint_signature(ep, module, project);
         let formatted_params: Vec<String> = sig
             .payload_params
             .iter()

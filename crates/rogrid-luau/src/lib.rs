@@ -8,8 +8,8 @@ use std::sync::Once;
 use serde::Deserialize;
 
 pub use ast::{
-    AstTableIndexer, AstTableProp, AstType, CallArg, ExportedCall, LiteralValue, ModuleDetails,
-    ParamDecl, RequireBinding, TableField, TypeAliasDecl,
+    AstTableIndexer, AstTableProp, AstType, CallArg, ExportedCall, LiteralValue, MemberCall,
+    ModuleDetails, ParamDecl, RequireBinding, TableField, TypeAliasDecl,
 };
 
 static INIT_FLAGS: Once = Once::new();
@@ -117,6 +117,7 @@ pub struct ParseOutput {
     pub require_bindings: Vec<RequireBinding>,
     pub type_aliases: Vec<TypeAliasDecl>,
     pub exported_calls: Vec<ExportedCall>,
+    pub member_calls: Vec<MemberCall>,
 }
 
 impl ParseOutput {
@@ -233,6 +234,7 @@ pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
             require_bindings: details.require_bindings,
             type_aliases: details.type_aliases,
             exported_calls: details.exported_calls,
+            member_calls: details.member_calls,
         }
     };
 
@@ -323,7 +325,7 @@ end
     #[test]
     fn extracts_bindings_type_aliases_and_exported_calls() {
         let src = r#"--!strict
-local rg = require("@rogrid")
+local Net = require("@rogrid/net")
 local Types = require("@shared/Types")
 
 export type Purchase = {
@@ -332,27 +334,62 @@ export type Purchase = {
     tags: { string }?,
 }
 
-export const buy = rg.remote(function(player: Player, req: Types.Purchase): boolean
+export const buy = Net.remote(function(player: Player, req: Types.Purchase): boolean
     return true
 end)
 
-export const aim = rg.remote({ unreliable = true }, function(player: Player, dir: Vector3)
+export const aim = Net.remote({ unreliable = true }, function(player: Player, dir: Vector3)
 end)
 "#;
         let out = parse(src);
         assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
         assert_eq!(out.require_bindings.len(), 2);
-        assert_eq!(out.require_bindings[0].binding, "rg");
-        assert_eq!(out.require_bindings[0].target, "@rogrid");
+        assert_eq!(out.require_bindings[0].binding, "Net");
+        assert_eq!(out.require_bindings[0].target, "@rogrid/net");
         assert_eq!(out.type_aliases.len(), 1);
         assert_eq!(out.type_aliases[0].name, "Purchase");
         assert!(out.type_aliases[0].exported);
         assert_eq!(out.exported_calls.len(), 2);
         assert_eq!(out.exported_calls[0].export_name, "buy");
-        assert_eq!(out.exported_calls[0].object, "rg");
+        assert_eq!(out.exported_calls[0].object, "Net");
         assert_eq!(out.exported_calls[0].method, "remote");
         assert_eq!(out.exported_calls[1].export_name, "aim");
         assert_eq!(out.exported_calls[1].args.len(), 2);
+    }
+
+    #[test]
+    fn extracts_member_calls_with_annotations_nested_tables_and_type_assertions() {
+        let src = r#"--!strict
+local State = require("@rogrid/state")
+
+type Save = { level: number }
+
+local match = State.global("match", { arena = "Dunes", timeLeft = 60, nested = { ok = true } })
+local admin = State.global("admin", { private = true }, { logs = {} :: { string } })
+local save = State.player("save", nil :: Save?)
+local scores: { [Team]: { points: number } } = State.dict("scores", { points = 0 })
+
+local function helper()
+    State.show(admin, player)
+end
+"#;
+        let out = parse(src);
+        assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
+        assert_eq!(out.member_calls.len(), 5);
+        assert!(out.member_calls[0].top_level);
+        assert_eq!(out.member_calls[0].method, "global");
+        assert_eq!(out.member_calls[0].binding_name.as_deref(), Some("match"));
+        assert!(out.member_calls[1].top_level);
+        assert_eq!(out.member_calls[1].args.len(), 3);
+        assert!(out.member_calls[2].top_level);
+        assert!(matches!(
+            out.member_calls[2].args[1],
+            CallArg::TypeAssertion { .. }
+        ));
+        assert!(out.member_calls[3].top_level);
+        assert!(out.member_calls[3].binding_annotation.is_some());
+        assert!(!out.member_calls[4].top_level);
+        assert_eq!(out.member_calls[4].method, "show");
     }
 
     #[test]

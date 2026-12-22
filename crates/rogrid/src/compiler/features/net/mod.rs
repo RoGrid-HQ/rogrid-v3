@@ -12,7 +12,7 @@ use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
 
 /// Compiles `rg.remote(...)` networking endpoints: extracts endpoint signatures,
 /// validates boundary types & realm rules, and emits runtime validators, proxies,
-/// boot scripts, and `--!strict` `@rogrid` / `@net/*` editor stubs.
+/// boot scripts, and `--!strict` `@rogrid/net` / `@net/*` editor stubs.
 pub struct NetFeature;
 
 impl Feature for NetFeature {

@@ -1,13 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::compiler::diagnostics::Diagnostics;
-use crate::compiler::features::net::ir::{
-    EndpointDirection, EndpointKind, LuauType, NetIr, NetModuleIr,
-};
+use crate::compiler::features::net::ir::{EndpointDirection, EndpointKind, NetIr, NetModuleIr};
 use crate::compiler::features::net::{stubs, types, validators};
 use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr};
 use crate::compiler::layout::{logical_key, path_segments, service_subpath};
 use crate::compiler::luau;
+use crate::compiler::types::LuauType;
 use crate::constants;
 
 pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mut Diagnostics) {
@@ -29,7 +28,7 @@ pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mu
 }
 
 /// Shared Luau type declarations for `Check<A...>` and `RemoteOptions<A...>` used by both
-/// `@rogrid` stubs and `_Runtime.luau`.
+/// `@rogrid/net` stubs and `_Runtime.luau`.
 pub(crate) fn rogrid_remote_types_decl() -> String {
     format!(
         r#"export type Check<A...> = (A...) -> boolean
@@ -85,12 +84,12 @@ fn emit_place_net_runtime(
         active_net_modules.push((module, net_mod));
     }
 
-    let has_rogrid_importer = net_ir
-        .rogrid_importer_scopes
+    let has_net_importer = net_ir
+        .net_importer_scopes
         .iter()
         .any(|scope| project.config.includes_scope(scope, place_name));
 
-    if active_net_modules.is_empty() && !has_rogrid_importer {
+    if active_net_modules.is_empty() && !has_net_importer {
         return;
     }
 
@@ -131,7 +130,7 @@ fn emit_place_net_runtime(
         .join(constants::GENERATED_SERVER_BOOT_FILE);
     emit_plan.insert(
         server_boot_path,
-        build_server_boot(&active_net_modules, project, net_ir, is_multi_place),
+        build_server_boot(&active_net_modules, project, is_multi_place),
     );
 
     // 4. Emit `_Boot.client.luau` only when this place actually has S->C endpoints
@@ -154,21 +153,11 @@ fn emit_place_net_runtime(
     }
 }
 
-fn runtime_require_line() -> String {
-    let expr = luau::service_instance_expr(
-        constants::SERVICE_REPLICATED_STORAGE,
-        &[constants::GENERATED_RUNTIME_MODULE.to_string()],
-    );
-    format!("local Runtime = require({expr})\n\n")
-}
-
-fn endpoint_wire_id(net_mod: &NetModuleIr, ep_name: &str) -> String {
-    format!("{}:{}", net_mod.net_specifier, ep_name)
-}
-
 fn build_proxy_module(net_mod: &NetModuleIr) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str(&runtime_require_line());
+    out.push_str(&luau::runtime_require_line(
+        constants::GENERATED_RUNTIME_MODULE,
+    ));
     out.push_str("local Net = {}\n\n");
 
     for ep in &net_mod.endpoints {
@@ -203,14 +192,19 @@ fn build_proxy_module(net_mod: &NetModuleIr) -> String {
     out
 }
 
+fn endpoint_wire_id(net_mod: &NetModuleIr, ep_name: &str) -> String {
+    format!("{}:{}", net_mod.net_specifier, ep_name)
+}
+
 fn build_server_boot(
     active_modules: &[(&ModuleIr, &NetModuleIr)],
     project: &ProjectIr,
-    net_ir: &NetIr,
     is_multi_place: bool,
 ) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str(&runtime_require_line());
+    out.push_str(&luau::runtime_require_line(
+        constants::GENERATED_RUNTIME_MODULE,
+    ));
 
     for (module, net_mod) in active_modules {
         let has_c2s = net_mod
@@ -223,11 +217,7 @@ fn build_server_boot(
             .any(|ep| ep.direction == EndpointDirection::ServerToClient);
 
         if has_c2s {
-            let subpath = service_subpath(module, is_multi_place);
-            let logical = logical_key(&subpath);
-            let segments = path_segments(&logical);
-            let req_expr =
-                luau::service_instance_expr(constants::SERVICE_SERVER_SCRIPT_SERVICE, &segments);
+            let req_expr = luau::server_module_instance_expr(module, is_multi_place);
 
             // Wrap each module in `do ... end` so root-scope local usage stays O(1)
             // and never hits Luau's 200-local-variable limit.
@@ -240,7 +230,7 @@ fn build_server_boot(
                 }
 
                 let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
-                let sig = types::resolve_endpoint_signature(ep, module, project, net_ir);
+                let sig = types::resolve_endpoint_signature(ep, module, project);
                 let param_types: Vec<LuauType> =
                     sig.payload_params.into_iter().map(|(_, ty)| ty).collect();
                 let validator_src = validators::generate_args_validator(&param_types);
@@ -286,7 +276,9 @@ fn build_server_boot(
 
 fn build_client_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_place: bool) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str(&runtime_require_line());
+    out.push_str(&luau::runtime_require_line(
+        constants::GENERATED_RUNTIME_MODULE,
+    ));
 
     for (module, net_mod) in active_modules {
         let has_s2c = net_mod

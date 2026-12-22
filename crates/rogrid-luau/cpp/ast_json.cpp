@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace rogrid_luau
@@ -261,9 +262,174 @@ void writeType(JsonWriter& w, const Luau::AstType* ty)
     w.raw("}");
 }
 
+const Luau::AstExpr* unwrapGroup(const Luau::AstExpr* expr)
+{
+    while (expr)
+    {
+        if (const auto* grp = expr->as<Luau::AstExprGroup>())
+            expr = grp->expr;
+        else
+            break;
+    }
+    return expr;
+}
+
+bool tryExtractNumber(const Luau::AstExpr* expr, double& outValue)
+{
+    expr = unwrapGroup(expr);
+    if (!expr)
+        return false;
+    if (const auto* n = expr->as<Luau::AstExprConstantNumber>())
+    {
+        outValue = n->value;
+        return true;
+    }
+    if (const auto* un = expr->as<Luau::AstExprUnary>())
+    {
+        if (un->op == Luau::AstExprUnary::Op::Minus)
+        {
+            double inner = 0.0;
+            if (tryExtractNumber(un->expr, inner))
+            {
+                outValue = -inner;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void writeLiteralValue(JsonWriter& w, const Luau::AstExpr* expr);
+
+void writeTableFields(JsonWriter& w, const Luau::AstExprTable* tbl)
+{
+    w.raw("\"fields\":[");
+    bool first = true;
+    std::vector<Luau::Location> nonRecordSpans;
+    for (const Luau::AstExprTable::Item& item : tbl->items)
+    {
+        if (item.kind != Luau::AstExprTable::Item::Kind::Record || !item.key)
+        {
+            if (item.value)
+                nonRecordSpans.push_back(item.value->location);
+            else if (item.key)
+                nonRecordSpans.push_back(item.key->location);
+            else
+                nonRecordSpans.push_back(tbl->location);
+            continue;
+        }
+        const auto* keyStr = item.key->as<Luau::AstExprConstantString>();
+        if (!keyStr)
+        {
+            nonRecordSpans.push_back(item.key->location);
+            continue;
+        }
+
+        if (!first)
+            w.raw(",");
+        first = false;
+
+        w.raw("{\"key\":");
+        w.string(keyStr->value.data, keyStr->value.size);
+        w.raw(",\"value\":");
+        writeLiteralValue(w, item.value);
+        w.raw(",\"span\":");
+        w.span(item.value ? item.value->location : item.key->location);
+        w.raw("}");
+    }
+    w.raw("],\"non_record_spans\":[");
+    for (size_t i = 0; i < nonRecordSpans.size(); ++i)
+    {
+        if (i > 0)
+            w.raw(",");
+        w.span(nonRecordSpans[i]);
+    }
+    w.raw("]");
+}
+
+void writeLiteralValue(JsonWriter& w, const Luau::AstExpr* expr)
+{
+    expr = unwrapGroup(expr);
+    if (!expr)
+    {
+        w.raw("{\"kind\":\"other\"}");
+        return;
+    }
+
+    if (const auto* ta = expr->as<Luau::AstExprTypeAssertion>())
+    {
+        w.raw("{\"kind\":\"type_assertion\",\"ty\":");
+        writeType(w, ta->annotation);
+        w.raw("}");
+        return;
+    }
+
+    if (expr->is<Luau::AstExprConstantNil>())
+    {
+        w.raw("{\"kind\":\"nil\"}");
+        return;
+    }
+
+    if (const auto* b = expr->as<Luau::AstExprConstantBool>())
+    {
+        w.raw("{\"kind\":\"bool\",\"value\":");
+        w.boolean(b->value);
+        w.raw("}");
+        return;
+    }
+
+    double numVal = 0.0;
+    if (tryExtractNumber(expr, numVal))
+    {
+        w.raw("{\"kind\":\"number\",\"value\":");
+        w.number(numVal);
+        w.raw("}");
+        return;
+    }
+
+    if (const auto* s = expr->as<Luau::AstExprConstantString>())
+    {
+        w.raw("{\"kind\":\"string\",\"value\":");
+        w.string(s->value.data, s->value.size);
+        w.raw("}");
+        return;
+    }
+
+    if (const auto* tbl = expr->as<Luau::AstExprTable>())
+    {
+        w.raw("{\"kind\":\"table\",");
+        writeTableFields(w, tbl);
+        w.raw("}");
+        return;
+    }
+
+    w.raw("{\"kind\":\"other\"}");
+}
+
 void writeCallArg(JsonWriter& w, const Luau::AstExpr* expr)
 {
-    if (const auto* fn = expr ? expr->as<Luau::AstExprFunction>() : nullptr)
+    expr = unwrapGroup(expr);
+    if (!expr)
+    {
+        w.raw("{\"kind\":\"other\",\"span\":");
+        w.span(Luau::Location());
+        w.raw("}");
+        return;
+    }
+
+    if (const auto* ta = expr->as<Luau::AstExprTypeAssertion>())
+    {
+        w.raw("{\"kind\":\"type_assertion\",\"expr\":");
+        writeCallArg(w, ta->expr);
+        w.raw(",\"ty\":");
+        writeType(w, ta->annotation);
+        w.raw(",\"span\":");
+        w.span(ta->location);
+        w.raw("}");
+        return;
+    }
+
+    if (const auto* fn = expr->as<Luau::AstExprFunction>())
     {
         w.raw("{\"kind\":\"function\",\"params\":[");
         for (size_t i = 0; i < fn->args.size; ++i)
@@ -318,87 +484,197 @@ void writeCallArg(JsonWriter& w, const Luau::AstExpr* expr)
         return;
     }
 
-    if (const auto* tbl = expr ? expr->as<Luau::AstExprTable>() : nullptr)
+    if (const auto* tbl = expr->as<Luau::AstExprTable>())
     {
-        w.raw("{\"kind\":\"table\",\"fields\":[");
-        bool first = true;
-        std::vector<Luau::Location> nonRecordSpans;
-        for (const Luau::AstExprTable::Item& item : tbl->items)
-        {
-            if (item.kind != Luau::AstExprTable::Item::Kind::Record || !item.key)
-            {
-                if (item.value)
-                    nonRecordSpans.push_back(item.value->location);
-                else if (item.key)
-                    nonRecordSpans.push_back(item.key->location);
-                else
-                    nonRecordSpans.push_back(tbl->location);
-                continue;
-            }
-            const auto* keyStr = item.key->as<Luau::AstExprConstantString>();
-            if (!keyStr)
-            {
-                nonRecordSpans.push_back(item.key->location);
-                continue;
-            }
-
-            if (!first)
-                w.raw(",");
-            first = false;
-
-            w.raw("{\"key\":");
-            w.string(keyStr->value.data, keyStr->value.size);
-            w.raw(",\"value\":");
-            if (item.value && item.value->is<Luau::AstExprConstantNil>())
-            {
-                w.raw("{\"kind\":\"nil\"}");
-            }
-            else if (const auto* b = item.value ? item.value->as<Luau::AstExprConstantBool>() : nullptr)
-            {
-                w.raw("{\"kind\":\"bool\",\"value\":");
-                w.boolean(b->value);
-                w.raw("}");
-            }
-            else if (const auto* n = item.value ? item.value->as<Luau::AstExprConstantNumber>() : nullptr)
-            {
-                w.raw("{\"kind\":\"number\",\"value\":");
-                w.number(n->value);
-                w.raw("}");
-            }
-            else if (const auto* s = item.value ? item.value->as<Luau::AstExprConstantString>() : nullptr)
-            {
-                w.raw("{\"kind\":\"string\",\"value\":");
-                w.string(s->value.data, s->value.size);
-                w.raw("}");
-            }
-            else
-            {
-                w.raw("{\"kind\":\"other\"}");
-            }
-            w.raw(",\"span\":");
-            w.span(item.value ? item.value->location : item.key->location);
-            w.raw("}");
-        }
-        w.raw("],\"non_record_spans\":[");
-        for (size_t i = 0; i < nonRecordSpans.size(); ++i)
-        {
-            if (i > 0)
-                w.raw(",");
-            w.span(nonRecordSpans[i]);
-        }
-        w.raw("],\"span\":");
+        w.raw("{\"kind\":\"table\",");
+        writeTableFields(w, tbl);
+        w.raw(",\"span\":");
         w.span(tbl->location);
         w.raw("}");
         return;
     }
 
-    w.raw("{\"kind\":\"other\",\"span\":");
-    if (expr)
+    if (expr->is<Luau::AstExprConstantNil>())
+    {
+        w.raw("{\"kind\":\"nil\",\"span\":");
         w.span(expr->location);
-    else
-        w.span(Luau::Location());
+        w.raw("}");
+        return;
+    }
+
+    if (const auto* b = expr->as<Luau::AstExprConstantBool>())
+    {
+        w.raw("{\"kind\":\"bool\",\"value\":");
+        w.boolean(b->value);
+        w.raw(",\"span\":");
+        w.span(b->location);
+        w.raw("}");
+        return;
+    }
+
+    double numVal = 0.0;
+    if (tryExtractNumber(expr, numVal))
+    {
+        w.raw("{\"kind\":\"number\",\"value\":");
+        w.number(numVal);
+        w.raw(",\"span\":");
+        w.span(expr->location);
+        w.raw("}");
+        return;
+    }
+
+    if (const auto* s = expr->as<Luau::AstExprConstantString>())
+    {
+        w.raw("{\"kind\":\"string\",\"value\":");
+        w.string(s->value.data, s->value.size);
+        w.raw(",\"span\":");
+        w.span(s->location);
+        w.raw("}");
+        return;
+    }
+
+    w.raw("{\"kind\":\"other\",\"span\":");
+    w.span(expr->location);
     w.raw("}");
 }
+
+struct MemberCallCandidate
+{
+    std::string objectName;
+    std::string methodName;
+    std::string requireTarget;
+    const Luau::AstExprCall* call;
+    bool topLevel;
+    std::string bindingName;
+    bool hasBindingName;
+    const Luau::AstType* bindingAnnotation;
+};
+
+bool parseMemberCallOnBindings(
+    const Luau::AstExpr* expr,
+    const std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals,
+    std::string& outObject,
+    std::string& outMethod,
+    std::string& outRequireTarget,
+    const Luau::AstExprCall*& outCall,
+    const Luau::AstType*& outAssertionType
+)
+{
+    outAssertionType = nullptr;
+    expr = unwrapGroup(expr);
+    if (const auto* ta = expr ? expr->as<Luau::AstExprTypeAssertion>() : nullptr)
+    {
+        outAssertionType = ta->annotation;
+        expr = unwrapGroup(ta->expr);
+    }
+
+    const auto* call = expr ? expr->as<Luau::AstExprCall>() : nullptr;
+    if (!call || call->self || !call->func)
+        return false;
+
+    const auto* idx = call->func->as<Luau::AstExprIndexName>();
+    if (!idx || !idx->expr || !idx->index.value)
+        return false;
+
+    const auto* localObj = idx->expr->as<Luau::AstExprLocal>();
+    if (!localObj || !localObj->local)
+        return false;
+
+    auto it = trackedLocals.find(localObj->local);
+    if (it == trackedLocals.end())
+        return false;
+
+    outObject = localObj->local->name.value;
+    outMethod = idx->index.value;
+    outRequireTarget = it->second;
+    outCall = call;
+    return true;
+}
+
+void recordTopLevelMemberCall(
+    const Luau::AstExpr* expr,
+    const std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals,
+    std::unordered_set<const Luau::AstExprCall*>& seenCalls,
+    std::vector<MemberCallCandidate>& out,
+    const char* bindingName,
+    const Luau::AstType* bindingAnnotation
+)
+{
+    std::string obj;
+    std::string method;
+    std::string reqTarget;
+    const Luau::AstExprCall* matched = nullptr;
+    const Luau::AstType* assertionType = nullptr;
+    if (!parseMemberCallOnBindings(expr, trackedLocals, obj, method, reqTarget, matched, assertionType))
+        return;
+
+    if (!seenCalls.insert(matched).second)
+        return;
+
+    const Luau::AstType* effectiveAnnotation = bindingAnnotation ? bindingAnnotation : assertionType;
+    out.push_back({
+        obj,
+        method,
+        reqTarget,
+        matched,
+        true,
+        bindingName ? bindingName : "",
+        bindingName != nullptr,
+        effectiveAnnotation,
+    });
+}
+
+struct NestedMemberCallVisitor : Luau::AstVisitor
+{
+    std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals;
+    std::unordered_set<const Luau::AstExprCall*>& seenCalls;
+    std::vector<MemberCallCandidate>& out;
+
+    NestedMemberCallVisitor(
+        std::unordered_map<const Luau::AstLocal*, std::string>& tracked,
+        std::unordered_set<const Luau::AstExprCall*>& seen,
+        std::vector<MemberCallCandidate>& target
+    )
+        : trackedLocals(tracked)
+        , seenCalls(seen)
+        , out(target)
+    {
+    }
+
+    bool visit(Luau::AstStatLocal* local) override
+    {
+        for (size_t i = 0; i < local->vars.size && i < local->values.size; ++i)
+        {
+            const Luau::AstLocal* var = local->vars.data[i];
+            const Luau::AstExpr* val = local->values.data[i];
+            if (!var || !val)
+                continue;
+            if (const auto* str = tryExtractRequireTarget(val))
+            {
+                trackedLocals.emplace(var, std::string(str->value.data, str->value.size));
+            }
+        }
+        return true;
+    }
+
+    bool visit(Luau::AstExprCall* call) override
+    {
+        if (!seenCalls.count(call))
+        {
+            std::string obj;
+            std::string method;
+            std::string reqTarget;
+            const Luau::AstExprCall* matched = nullptr;
+            const Luau::AstType* assertionType = nullptr;
+            if (parseMemberCallOnBindings(call, trackedLocals, obj, method, reqTarget, matched, assertionType))
+            {
+                seenCalls.insert(matched);
+                out.push_back({obj, method, reqTarget, matched, false, "", false, nullptr});
+            }
+        }
+        return true;
+    }
+};
 
 struct ExportedCallCandidate
 {
@@ -485,8 +761,11 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
     };
 
     std::vector<RequireBinding> requireBindings;
+    std::unordered_map<const Luau::AstLocal*, std::string> requireBindingLocals;
     std::vector<const Luau::AstStatTypeAlias*> typeAliases;
     std::vector<ExportedCallCandidate> exportedCalls;
+    std::vector<MemberCallCandidate> memberCalls;
+    std::unordered_set<const Luau::AstExprCall*> seenMemberCalls;
 
     // Key by AstLocal pointer so shadowed `local M = {}` declarations never bleed into each other.
     std::unordered_map<const Luau::AstLocal*, std::vector<ExportedCallCandidate>> localTableCandidates;
@@ -505,12 +784,24 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                 // Record `local X = require("...")`
                 if (const auto* str = tryExtractRequireTarget(val))
                 {
+                    std::string target(str->value.data, str->value.size);
                     requireBindings.push_back({
                         var->name.value,
-                        std::string(str->value.data, str->value.size),
+                        target,
                         str->location,
                     });
+                    requireBindingLocals[var] = std::move(target);
                 }
+
+                // Record top-level `local x[: T] = obj.method(...)` (exported or non-exported)
+                recordTopLevelMemberCall(
+                    val,
+                    requireBindingLocals,
+                    seenMemberCalls,
+                    memberCalls,
+                    var->name.value,
+                    var->annotation
+                );
 
                 // Record `export const foo = obj.method(...)` / `export local foo = obj.method(...)`
                 if (local->isExported)
@@ -520,13 +811,54 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                 else if (const auto* tbl = val->as<Luau::AstExprTable>())
                 {
                     collectTableExports(tbl, localTableCandidates[var]);
+                    for (const Luau::AstExprTable::Item& item : tbl->items)
+                    {
+                        recordTopLevelMemberCall(
+                            item.value,
+                            requireBindingLocals,
+                            seenMemberCalls,
+                            memberCalls,
+                            nullptr,
+                            nullptr
+                        );
+                    }
                 }
             }
+        }
+        else if (const auto* exprStat = stat->as<Luau::AstStatExpr>())
+        {
+            recordTopLevelMemberCall(
+                exprStat->expr,
+                requireBindingLocals,
+                seenMemberCalls,
+                memberCalls,
+                nullptr,
+                nullptr
+            );
         }
         else if (const auto* assign = stat->as<Luau::AstStatAssign>())
         {
             for (size_t i = 0; i < assign->vars.size && i < assign->values.size; ++i)
             {
+                const char* assignBindingName = nullptr;
+                const Luau::AstType* assignBindingAnnotation = nullptr;
+                if (const auto* localLhs = assign->vars.data[i] ? assign->vars.data[i]->as<Luau::AstExprLocal>() : nullptr)
+                {
+                    if (localLhs->local)
+                    {
+                        assignBindingName = localLhs->local->name.value;
+                        assignBindingAnnotation = localLhs->local->annotation;
+                    }
+                }
+                recordTopLevelMemberCall(
+                    assign->values.data[i],
+                    requireBindingLocals,
+                    seenMemberCalls,
+                    memberCalls,
+                    assignBindingName,
+                    assignBindingAnnotation
+                );
+
                 const auto* idx = assign->vars.data[i] ? assign->vars.data[i]->as<Luau::AstExprIndexName>() : nullptr;
                 if (!idx || !idx->expr || !idx->index.value)
                     continue;
@@ -550,6 +882,17 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                 if (const auto* tbl = ret->list.data[0]->as<Luau::AstExprTable>())
                 {
                     collectTableExports(tbl, exportedCalls);
+                    for (const Luau::AstExprTable::Item& item : tbl->items)
+                    {
+                        recordTopLevelMemberCall(
+                            item.value,
+                            requireBindingLocals,
+                            seenMemberCalls,
+                            memberCalls,
+                            nullptr,
+                            nullptr
+                        );
+                    }
                 }
                 else if (const auto* localVar = ret->list.data[0]->as<Luau::AstExprLocal>())
                 {
@@ -569,6 +912,11 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
         {
             typeAliases.push_back(alias);
         }
+    }
+
+    {
+        NestedMemberCallVisitor visitor(requireBindingLocals, seenMemberCalls, memberCalls);
+        const_cast<Luau::AstStatBlock*>(root)->visit(&visitor);
     }
 
     w.raw("{\"require_bindings\":[");
@@ -624,6 +972,42 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
         }
         w.raw("],\"span\":");
         w.span(ec.call->location);
+        w.raw("}");
+    }
+
+    w.raw("],\"member_calls\":[");
+    for (size_t i = 0; i < memberCalls.size(); ++i)
+    {
+        if (i > 0)
+            w.raw(",");
+        const auto& mc = memberCalls[i];
+        w.raw("{\"object\":");
+        w.string(mc.objectName.data(), mc.objectName.size());
+        w.raw(",\"method\":");
+        w.string(mc.methodName.data(), mc.methodName.size());
+        w.raw(",\"require_target\":");
+        w.string(mc.requireTarget.data(), mc.requireTarget.size());
+        w.raw(",\"args\":[");
+        for (size_t a = 0; a < mc.call->args.size; ++a)
+        {
+            if (a > 0)
+                w.raw(",");
+            writeCallArg(w, mc.call->args.data[a]);
+        }
+        w.raw("],\"top_level\":");
+        w.boolean(mc.topLevel);
+        w.raw(",\"binding_name\":");
+        if (mc.hasBindingName)
+            w.string(mc.bindingName.data(), mc.bindingName.size());
+        else
+            w.raw("null");
+        w.raw(",\"binding_annotation\":");
+        if (mc.bindingAnnotation)
+            writeType(w, mc.bindingAnnotation);
+        else
+            w.raw("null");
+        w.raw(",\"span\":");
+        w.span(mc.call->location);
         w.raw("}");
     }
     w.raw("]}");

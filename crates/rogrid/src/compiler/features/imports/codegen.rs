@@ -7,7 +7,7 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::imports::ir::ImportsIr;
 use crate::compiler::features::imports::rewrite::{TextEdit, apply_edits, format_roblox_require};
 use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Realm, Scope};
-use crate::compiler::layout::service_subpath;
+use crate::compiler::layout::{path_segments, service_subpath};
 use crate::compiler::resolve::ResolvedTarget;
 use crate::constants;
 
@@ -62,6 +62,79 @@ fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan) {
 
     let serialized = serde_json::to_string_pretty(&luaurc).expect("serialize .luaurc") + "\n";
     emit_plan.insert(constants::LUAURC_FILE_NAME, serialized);
+
+    emit_realm_luaurcs(project, emit_plan);
+}
+
+fn emit_realm_luaurcs(project: &ProjectIr, emit_plan: &mut EmitPlan) {
+    if project.realm_luaurc_aliases.is_empty() {
+        return;
+    }
+
+    // Only emit realm `.luaurc` files inside directories that actually have modules
+    // in this project so we never create empty `server/` or `client/` source folders.
+    let active_scope_realms: BTreeSet<(Scope, Realm)> = project
+        .modules
+        .iter()
+        .map(|m| (m.scope.clone(), m.realm))
+        .collect();
+
+    let mut by_scope_realm: BTreeMap<(Scope, Realm), BTreeMap<String, PathBuf>> = BTreeMap::new();
+    for ((scope, realm, alias), target) in &project.realm_luaurc_aliases {
+        if active_scope_realms.contains(&(scope.clone(), *realm)) {
+            by_scope_realm
+                .entry((scope.clone(), *realm))
+                .or_default()
+                .insert(alias.clone(), target.clone());
+        }
+    }
+
+    for ((scope, realm), alias_map) in by_scope_realm {
+        let Some(code_root) = project.scope_roots.get(&scope) else {
+            continue;
+        };
+        let realm_dir = code_root.join(realm.dir_name());
+        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+        for (alias, target) in alias_map {
+            aliases.insert(alias, format_relative_luaurc_path(&realm_dir, &target));
+        }
+
+        let luaurc = json!({
+            "aliases": aliases,
+        });
+        let serialized =
+            serde_json::to_string_pretty(&luaurc).expect("serialize realm .luaurc") + "\n";
+        emit_plan.insert(realm_dir.join(constants::LUAURC_FILE_NAME), serialized);
+    }
+}
+
+fn format_relative_luaurc_path(from_dir: &Path, to_path: &Path) -> String {
+    let from_parts = path_segments(from_dir);
+    let to_parts = path_segments(to_path);
+
+    let mut common = 0;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+
+    let mut rel_parts = Vec::new();
+    for _ in common..from_parts.len() {
+        rel_parts.push("..".to_string());
+    }
+    for part in &to_parts[common..] {
+        rel_parts.push(part.clone());
+    }
+
+    if rel_parts.is_empty() {
+        ".".to_string()
+    } else if rel_parts[0] == ".." {
+        rel_parts.join("/")
+    } else {
+        format!("./{}", rel_parts.join("/"))
+    }
 }
 
 fn emit_place_build(
@@ -238,12 +311,7 @@ fn realm_service_path(realm: Realm) -> PathBuf {
 }
 
 fn format_luaurc_path(rel: &Path) -> String {
-    let mut parts = Vec::new();
-    for component in rel.components() {
-        if let std::path::Component::Normal(s) = component {
-            parts.push(s.to_string_lossy().into_owned());
-        }
-    }
+    let parts = path_segments(rel);
 
     if parts.is_empty() {
         ".".to_string()

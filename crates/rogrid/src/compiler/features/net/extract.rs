@@ -1,23 +1,23 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rogrid_luau::{AstType, CallArg, ExportedCall, LiteralValue, Span, TableField};
+use rogrid_luau::{CallArg, ExportedCall, LiteralValue, Span, TableField};
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
-    EndpointDirection, EndpointIr, EndpointOptions, NetIr, NetModuleIr, ParamIr, TypeAliasIr,
-    TypeExpr,
+    EndpointDirection, EndpointIr, EndpointOptions, NetIr, NetModuleIr, ParamIr,
 };
 use crate::compiler::ir::{ParsedFile, ProjectIr, Realm, Scope, VirtualModule};
 use crate::compiler::layout::{logical_key, path_segments};
 use crate::compiler::luau;
+use crate::compiler::types::lower_ast_type;
 use crate::constants;
 
-/// Registers `@rogrid` and `@net` base aliases and virtual modules unconditionally
-/// so even empty projects emit `.luaurc` aliases and the `@rogrid` editor stub.
+/// Registers `@rogrid` and `@net` base aliases and the `@rogrid/net` virtual module
+/// unconditionally so even empty projects emit `.luaurc` aliases and the editor stub.
 pub fn init(project: &mut ProjectIr) {
-    let rogrid_spec = format!("@{}", constants::ALIAS_ROGRID);
-    if project.virtual_modules.contains_key(&rogrid_spec) {
+    let net_spec = constants::ROGRID_NET_SPECIFIER;
+    if project.virtual_modules.contains_key(net_spec) {
         return;
     }
 
@@ -47,9 +47,9 @@ pub fn init(project: &mut ProjectIr) {
     );
 
     project.virtual_modules.insert(
-        rogrid_spec.clone(),
+        net_spec.to_string(),
         VirtualModule {
-            specifier: rogrid_spec,
+            specifier: net_spec.to_string(),
             scope: Scope::Root,
             allowed_realms: vec![Realm::Server, Realm::Client, Realm::Shared],
             roblox_require: format!("require({runtime_expr})"),
@@ -60,58 +60,32 @@ pub fn init(project: &mut ProjectIr) {
 }
 
 pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
-    let rogrid_spec = format!("@{}", constants::ALIAS_ROGRID);
-    let mut imports_rogrid = file.ast.requires.iter().any(|r| r.target == rogrid_spec);
+    let net_spec = constants::ROGRID_NET_SPECIFIER;
+    let mut imports_net = file.ast.requires.iter().any(|r| r.target == net_spec);
 
     let net_ir = project.features.get_or_default::<NetIr>();
 
-    // Record require bindings (used to resolve `@rogrid` and cross-file `Types.Foo` references).
-    let mut rogrid_bindings = BTreeSet::new();
-    let bindings_entry = net_ir
-        .require_bindings
-        .entry(file.source.relative_path.clone())
-        .or_default();
-
+    let mut net_bindings = BTreeSet::new();
     for rb in &file.ast.require_bindings {
-        bindings_entry.insert(rb.binding.clone(), rb.target.clone());
-        if rb.target == rogrid_spec {
-            rogrid_bindings.insert(rb.binding.clone());
-            imports_rogrid = true;
+        if rb.target == net_spec {
+            net_bindings.insert(rb.binding.clone());
+            imports_net = true;
         }
     }
 
-    // Record type aliases across all modules (including `shared/`).
-    if !file.ast.type_aliases.is_empty() {
-        let aliases_entry = net_ir
-            .type_aliases
-            .entry(file.source.relative_path.clone())
-            .or_default();
-        for alias in &file.ast.type_aliases {
-            aliases_entry.insert(
-                alias.name.clone(),
-                TypeAliasIr {
-                    exported: alias.exported,
-                    ty: lower_ast_type(&alias.ty),
-                },
-            );
-        }
-    }
-
-    if imports_rogrid {
-        net_ir
-            .rogrid_importer_scopes
-            .insert(file.source.scope.clone());
+    if imports_net {
+        net_ir.net_importer_scopes.insert(file.source.scope.clone());
         project.add_active_realm(file.source.scope.clone(), Realm::Shared);
     }
 
-    if rogrid_bindings.is_empty() {
+    if net_bindings.is_empty() {
         return;
     }
 
     let mut endpoints = Vec::new();
     let mut seen_names = BTreeSet::new();
     for call in &file.ast.exported_calls {
-        if !rogrid_bindings.contains(&call.object) || call.method != constants::NET_METHOD_REMOTE {
+        if !net_bindings.contains(&call.object) || call.method != constants::NET_METHOD_REMOTE {
             continue;
         }
 
@@ -313,7 +287,9 @@ fn parse_options(
                 ),
             },
             constants::NET_OPT_CHECK => match field.value {
-                LiteralValue::Other => opts.has_check = true,
+                LiteralValue::Other
+                | LiteralValue::Table { .. }
+                | LiteralValue::TypeAssertion { .. } => opts.has_check = true,
                 LiteralValue::Nil => {}
                 _ => diagnostics.error(
                     constants::DIAG_NET_INVALID_OPTION,
@@ -363,62 +339,4 @@ fn build_net_paths(scope: &Scope, realm: Realm, module_path: &Path) -> (String, 
     let expr =
         luau::service_instance_expr(constants::SERVICE_REPLICATED_STORAGE, &instance_segments);
     (specifier, rel_path, format!("require({expr})"))
-}
-
-fn lower_ast_type(ty: &AstType) -> TypeExpr {
-    match ty {
-        AstType::Nil { span } => TypeExpr::Nil { span: *span },
-        AstType::Reference {
-            prefix,
-            name,
-            params,
-            span,
-        } => {
-            if !params.is_empty() {
-                return TypeExpr::Unsupported { span: *span };
-            }
-            TypeExpr::Reference {
-                prefix: prefix.clone(),
-                name: name.clone(),
-                span: *span,
-            }
-        }
-        AstType::LiteralBool { value, span } => TypeExpr::LiteralBool {
-            value: *value,
-            span: *span,
-        },
-        AstType::LiteralString { value, span } => TypeExpr::LiteralString {
-            value: value.clone(),
-            span: *span,
-        },
-        AstType::Union { types, span } => TypeExpr::Union {
-            types: types.iter().map(lower_ast_type).collect(),
-            span: *span,
-        },
-        AstType::Intersection { types, span } => TypeExpr::Intersection {
-            types: types.iter().map(lower_ast_type).collect(),
-            span: *span,
-        },
-        AstType::Table {
-            props,
-            indexer,
-            span,
-        } => TypeExpr::Table {
-            props: props
-                .iter()
-                .map(|p| (p.name.clone(), lower_ast_type(&p.ty)))
-                .collect(),
-            indexer: indexer
-                .as_ref()
-                .map(|idx| Box::new((lower_ast_type(&idx.key), lower_ast_type(&idx.value)))),
-            span: *span,
-        },
-        AstType::Unsupported { span } => TypeExpr::Unsupported { span: *span },
-        AstType::Unknown => TypeExpr::Unsupported {
-            span: rogrid_luau::Span {
-                begin: rogrid_luau::Position { line: 0, column: 0 },
-                end: rogrid_luau::Position { line: 0, column: 0 },
-            },
-        },
-    }
 }

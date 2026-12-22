@@ -1,9 +1,9 @@
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
-    EndpointDirection, EndpointIr, EndpointKind, LuauType, NetIr, RobloxType,
+    EndpointDirection, EndpointIr, EndpointKind, NetIr, ParamIr,
 };
-use crate::compiler::features::net::types;
 use crate::compiler::ir::{ModuleIr, ProjectIr};
+use crate::compiler::types::{LuauType, RobloxType, resolve_type};
 use crate::constants;
 
 pub fn validate(project: &ProjectIr, diagnostics: &mut Diagnostics) {
@@ -17,7 +17,7 @@ pub fn validate(project: &ProjectIr, diagnostics: &mut Diagnostics) {
         };
 
         for ep in &net_mod.endpoints {
-            validate_endpoint(ep, module, project, net_ir, diagnostics);
+            validate_endpoint(ep, module, project, diagnostics);
         }
     }
 }
@@ -26,7 +26,6 @@ fn validate_endpoint(
     ep: &EndpointIr,
     module: &ModuleIr,
     project: &ProjectIr,
-    net_ir: &NetIr,
     diagnostics: &mut Diagnostics,
 ) {
     if ep.is_vararg {
@@ -57,7 +56,7 @@ fn validate_endpoint(
                     let is_player = first
                         .ty
                         .as_ref()
-                        .and_then(|ty| types::resolve_type(ty, module, project, net_ir).ok())
+                        .and_then(|ty| resolve_type(ty, module, project).ok())
                         == Some(LuauType::Roblox(RobloxType::Player));
                     if !is_player {
                         diagnostics.error(
@@ -75,12 +74,12 @@ fn validate_endpoint(
 
             // Remaining parameters are payload arguments from client.
             for param in ep.params.iter().skip(1) {
-                validate_param(param, &ep.name, module, project, net_ir, diagnostics);
+                validate_param(param, &ep.name, module, project, diagnostics);
             }
 
             // Validate return types.
             for ret in &ep.return_types {
-                if let Err(reason) = types::resolve_type(ret, module, project, net_ir) {
+                if let Err(reason) = resolve_type(ret, module, project) {
                     diagnostics.error(
                         constants::DIAG_NET_UNSUPPORTED_TYPE,
                         format!("remote `{}` return type error: {reason}", ep.name),
@@ -130,18 +129,17 @@ fn validate_endpoint(
             }
 
             for param in &ep.params {
-                validate_param(param, &ep.name, module, project, net_ir, diagnostics);
+                validate_param(param, &ep.name, module, project, diagnostics);
             }
         }
     }
 }
 
 fn validate_param(
-    param: &crate::compiler::features::net::ir::ParamIr,
+    param: &ParamIr,
     ep_name: &str,
     module: &ModuleIr,
     project: &ProjectIr,
-    net_ir: &NetIr,
     diagnostics: &mut Diagnostics,
 ) {
     let Some(ty_expr) = &param.ty else {
@@ -157,7 +155,7 @@ fn validate_param(
         return;
     };
 
-    if let Err(reason) = types::resolve_type(ty_expr, module, project, net_ir) {
+    if let Err(reason) = resolve_type(ty_expr, module, project) {
         diagnostics.error(
             constants::DIAG_NET_UNSUPPORTED_TYPE,
             format!("parameter `{}` on remote `{ep_name}`: {reason}", param.name),
