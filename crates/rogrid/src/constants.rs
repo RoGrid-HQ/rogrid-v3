@@ -1,0 +1,102 @@
+/// Name of the RoGrid project configuration file at the workspace root.
+pub const CONFIG_FILE_NAME: &str = "rogrid.toml";
+
+/// Default directory where compiled artifacts are written.
+pub const DEFAULT_OUT_DIR: &str = ".rogrid";
+
+/// Optional code root directory inside any scope (`root`, `places/<name>`, `groups/<name>`).
+pub const SRC_DIR_NAME: &str = "src";
+
+/// Top-level directory containing per-place scopes in multi-place projects.
+pub const PLACES_DIR_NAME: &str = "places";
+
+/// Top-level directory containing shared group scopes in multi-place projects.
+pub const GROUPS_DIR_NAME: &str = "groups";
+
+/// Realm directory names.
+pub const REALM_SERVER: &str = "server";
+pub const REALM_CLIENT: &str = "client";
+pub const REALM_SHARED: &str = "shared";
+pub const REALM_PRELOAD: &str = "preload";
+
+/// All supported realm directory names in deterministic order.
+pub const REALM_DIR_NAMES: &[&str] = &[REALM_SERVER, REALM_CLIENT, REALM_SHARED, REALM_PRELOAD];
+
+/// Names reserved so place/group identifiers cannot collide with realms or layout dirs.
+pub const RESERVED_SCOPE_NAMES: &[&str] = &[
+    REALM_SERVER,
+    REALM_CLIENT,
+    REALM_SHARED,
+    REALM_PRELOAD,
+    SRC_DIR_NAME,
+    PLACES_DIR_NAME,
+    GROUPS_DIR_NAME,
+];
+
+/// File extension for Luau source files discovered by the compiler.
+pub const LUAU_EXTENSION: &str = "luau";
+
+/// Init module filename in Luau/Rojo folder modules.
+pub const LUAU_INIT_FILE: &str = "init.luau";
+
+/// Root `.luaurc` filename and language mode.
+pub const LUAURC_FILE_NAME: &str = ".luaurc";
+pub const LUAU_LANGUAGE_MODE: &str = "strict";
+
+/// Generated Rojo/Argon project manifest filename and compiled subfolder name.
+pub const ROJO_PROJECT_FILE_NAME: &str = "default.project.json";
+pub const OUT_SUBDIR_NAME: &str = "out";
+
+/// Managed folder name inside each Roblox service (`ServerScriptService/RoGrid`, etc.).
+pub const ROGRID_SERVICE_FOLDER: &str = "RoGrid";
+
+/// Subfolder for root-shared modules inside each service in multi-place builds.
+pub const MULTI_PLACE_CORE_FOLDER: &str = "core";
+
+/// Roblox service names mapped from RoGrid realms.
+pub const SERVICE_SERVER_SCRIPT_SERVICE: &str = "ServerScriptService";
+pub const SERVICE_REPLICATED_STORAGE: &str = "ReplicatedStorage";
+pub const SERVICE_STARTER_PLAYER: &str = "StarterPlayer";
+pub const SERVICE_STARTER_PLAYER_SCRIPTS: &str = "StarterPlayerScripts";
+pub const SERVICE_REPLICATED_FIRST: &str = "ReplicatedFirst";
+
+/// Directory names skipped during source discovery by default.
+pub const DEFAULT_IGNORED_DIRS: &[&str] = &[".git", ".rogrid", "node_modules", "target"];
+
+/// Debounce interval (milliseconds) for `rogrid dev` file watching.
+pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 100;
+
+/// Maximum nested alias expansion depth when resolving Luau boundary types.
+pub const MAX_TYPE_RESOLUTION_DEPTH: usize = 32;
+
+/// Diagnostic codes emitted by the base compiler stages and features.
+pub const DIAG_SYNTAX_ERROR: &str = "syntax/parse-error";
+pub const DIAG_LAYOUT_AMBIGUOUS_SRC: &str = "layout/ambiguous-src";
+pub const DIAG_LAYOUT_MISSING_GROUP: &str = "layout/missing-group";
+pub const DIAG_LAYOUT_MISSING_PLACE: &str = "layout/missing-place";
+pub const DIAG_IMPORT_UNKNOWN_ALIAS: &str = "import/unknown-alias";
+pub const DIAG_IMPORT_NOT_FOUND: &str = "import/not-found";
+pub const DIAG_IMPORT_CROSS_REALM: &str = "import/cross-realm";
+pub const DIAG_IMPORT_CROSS_PLACE: &str = "import/cross-place";
+
+/// Networking feature constants (aliases, method names, generated paths, diagnostics).
+pub const ALIAS_ROGRID: &str = "rogrid";
+pub const ALIAS_NET: &str = "net";
+pub const NET_METHOD_REMOTE: &str = "remote";
+pub const NET_OPT_UNRELIABLE: &str = "unreliable";
+pub const NET_OPT_AWAIT: &str = "await";
+pub const STUBS_DIR_NAME: &str = "stubs";
+pub const GENERATED_RUNTIME_MODULE: &str = "_Runtime";
+pub const GENERATED_NET_DIR: &str = "_Net";
+pub const GENERATED_SERVER_BOOT_FILE: &str = "_Boot.server.luau";
+pub const GENERATED_CLIENT_BOOT_FILE: &str = "_Boot.client.luau";
+pub const ROBLOX_REMOTES_FOLDER: &str = "RoGridRemotes";
+
+pub const DIAG_NET_INVALID_REMOTE: &str = "net/invalid-remote";
+pub const DIAG_NET_INVALID_OPTION: &str = "net/invalid-option";
+pub const DIAG_NET_MISSING_PLAYER_PARAM: &str = "net/missing-player-param";
+pub const DIAG_NET_CLIENT_REQUEST_FORBIDDEN: &str = "net/client-request-forbidden";
+pub const DIAG_NET_UNRELIABLE_REQUEST: &str = "net/unreliable-request";
+pub const DIAG_NET_MISSING_TYPE: &str = "net/missing-type";
+pub const DIAG_NET_UNSUPPORTED_TYPE: &str = "net/unsupported-type";
+pub const DIAG_NET_INVALID_REALM: &str = "net/invalid-realm";

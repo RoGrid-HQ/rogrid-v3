@@ -1,0 +1,11 @@
+[package]
+name = "rogrid-luau"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+cc.workspace = true

@@ -1,0 +1,107 @@
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
+
+use crate::config::{ConfigError, ProjectConfig};
+use crate::constants;
+
+pub fn validate(config: &ProjectConfig) -> Result<(), ConfigError> {
+    if config.project.name.trim().is_empty() {
+        return Err(ConfigError::Validation {
+            message: "`project.name` must not be empty".to_string(),
+        });
+    }
+
+    if let Some(out) = &config.project.out {
+        validate_relative_out_dir(out)?;
+    }
+
+    for (place_name, place_cfg) in &config.places {
+        validate_scope_name("place", place_name)?;
+
+        let mut seen_groups = BTreeSet::new();
+        for group_name in &place_cfg.groups {
+            validate_scope_name("group", group_name)?;
+
+            if !seen_groups.insert(group_name.as_str()) {
+                return Err(ConfigError::Validation {
+                    message: format!("place `{place_name}` lists duplicate group `{group_name}`"),
+                });
+            }
+
+            if config.places.contains_key(group_name) {
+                return Err(ConfigError::Validation {
+                    message: format!(
+                        "group `{group_name}` collides with place `{group_name}` (place and group names share the `@<name>` alias namespace)"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_relative_out_dir(out: &str) -> Result<(), ConfigError> {
+    if out.trim().is_empty() {
+        return Err(ConfigError::Validation {
+            message: "`project.out` must not be empty".to_string(),
+        });
+    }
+
+    let path = Path::new(out);
+    if path.is_absolute() {
+        return Err(ConfigError::Validation {
+            message: format!("`project.out` (`{out}`) must be a relative path"),
+        });
+    }
+
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ConfigError::Validation {
+                    message: format!(
+                        "`project.out` (`{out}`) must stay inside the project directory"
+                    ),
+                });
+            }
+        }
+    }
+
+    if !has_normal {
+        return Err(ConfigError::Validation {
+            message: format!("`project.out` (`{out}`) must name a subdirectory"),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_scope_name(kind: &str, name: &str) -> Result<(), ConfigError> {
+    if name.is_empty() {
+        return Err(ConfigError::Validation {
+            message: format!("{kind} name must not be empty"),
+        });
+    }
+
+    if constants::RESERVED_SCOPE_NAMES.contains(&name) {
+        return Err(ConfigError::Validation {
+            message: format!("{kind} name `{name}` is reserved"),
+        });
+    }
+
+    let valid_chars = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid_chars {
+        return Err(ConfigError::Validation {
+            message: format!(
+                "{kind} name `{name}` may only contain ASCII letters, digits, `-`, and `_`"
+            ),
+        });
+    }
+
+    Ok(())
+}

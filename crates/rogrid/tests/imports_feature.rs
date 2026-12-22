@@ -1,0 +1,325 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rogrid::compiler::{CompileOptions, compile};
+use rogrid::constants;
+use serde_json::Value;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rogrid-imports-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_file(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+#[test]
+fn single_place_emits_luaurc_rojo_project_and_rewritten_sources() {
+    let dir = TempDir::new("single-place");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"solo-game\"\n",
+    );
+    write_file(
+        &dir.path().join("src/shared/Math.luau"),
+        "--!strict\nexport function add(a: number, b: number): number\n    return a + b\nend\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Helper.luau"),
+        "--!strict\nexport local multiplier = 2\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Shop.luau"),
+        "--!strict\nlocal Math = require(\"@shared/Math\")\nlocal Helper = require(\"./Helper\")\n\nexport function calc(x: number): number\n    return Math.add(x, Helper.multiplier)\nend\n",
+    );
+    write_file(
+        &dir.path().join("src/client/UI.luau"),
+        "--!strict\nlocal Math = require(\"@shared/Math\")\nprint(Math.add(1, 2))\n",
+    );
+
+    let output = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+
+    assert!(!output.diagnostics.has_errors(), "{:?}", output.diagnostics);
+
+    // Check .luaurc
+    let luaurc_raw = fs::read_to_string(dir.path().join(".luaurc")).unwrap();
+    let luaurc: Value = serde_json::from_str(&luaurc_raw).unwrap();
+    assert_eq!(luaurc["languageMode"], "strict");
+    assert_eq!(luaurc["aliases"]["server"], "./src/server");
+    assert_eq!(luaurc["aliases"]["shared"], "./src/shared");
+    assert_eq!(luaurc["aliases"]["client"], "./src/client");
+    assert_eq!(luaurc["aliases"]["preload"], "./src/preload");
+
+    // Check default.project.json mounts only RoGrid with $ignoreUnknownInstances
+    let proj_raw = fs::read_to_string(dir.path().join(".rogrid/default.project.json")).unwrap();
+    let proj: Value = serde_json::from_str(&proj_raw).unwrap();
+    assert_eq!(proj["name"], "solo-game");
+    assert_eq!(
+        proj["tree"]["ServerScriptService"]["$ignoreUnknownInstances"],
+        true
+    );
+    assert_eq!(
+        proj["tree"]["ServerScriptService"]["RoGrid"]["$path"],
+        "out/ServerScriptService/RoGrid"
+    );
+    assert_eq!(
+        proj["tree"]["ReplicatedStorage"]["RoGrid"]["$path"],
+        "out/ReplicatedStorage/RoGrid"
+    );
+    assert_eq!(
+        proj["tree"]["StarterPlayer"]["StarterPlayerScripts"]["RoGrid"]["$path"],
+        "out/StarterPlayer/StarterPlayerScripts/RoGrid"
+    );
+    assert!(proj["tree"].get("ReplicatedFirst").is_none());
+
+    // Check rewritten Luau preserves formatting and line count 1:1
+    let shop_out = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/Shop.luau"),
+    )
+    .unwrap();
+    assert!(
+        shop_out
+            .contains("local Math = require(game:GetService(\"ReplicatedStorage\").RoGrid.Math)")
+    );
+    assert!(shop_out.contains("local Helper = require(\"./Helper\")"));
+    assert_eq!(shop_out.lines().count(), 7);
+}
+
+#[test]
+fn multi_place_isolates_places_and_rewrites_scoped_imports() {
+    let dir = TempDir::new("multi-place");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        r#"
+[project]
+name = "rpg"
+out = "dist"
+
+[places.lobby]
+
+[places.arena]
+groups = ["gameplay"]
+"#,
+    );
+
+    write_file(
+        &dir.path().join("src/shared/Types.luau"),
+        "export type PlayerId = number\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Core.luau"),
+        "export local version = 1\n",
+    );
+    write_file(
+        &dir.path().join("groups/gameplay/shared/Weapons.luau"),
+        "export local swordDamage = 25\n",
+    );
+    write_file(
+        &dir.path().join("places/lobby/src/server/Queue.luau"),
+        "local Core = require(\"@server/Core\")\nlocal Types = require(\"@shared/Types\")\nreturn { Core = Core, Types = Types }\n",
+    );
+    write_file(
+        &dir.path().join("places/arena/server/Match.luau"),
+        "local Core = require(\"@server/Core\")\nlocal Weapons = require(\"@gameplay/shared/Weapons\")\nreturn { Core = Core, Weapons = Weapons }\n",
+    );
+
+    let output = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+
+    assert!(!output.diagnostics.has_errors(), "{:?}", output.diagnostics);
+
+    // Check root .luaurc reflects per-scope optional `src/`
+    let luaurc: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(".luaurc")).unwrap()).unwrap();
+    assert_eq!(luaurc["aliases"]["gameplay"], "./groups/gameplay");
+    assert_eq!(luaurc["aliases"]["lobby"], "./places/lobby/src");
+    assert_eq!(luaurc["aliases"]["arena"], "./places/arena");
+
+    // Lobby output has core + lobby ONLY (zero arena / gameplay files!)
+    let lobby_root = dir.path().join("dist/places/lobby");
+    assert!(lobby_root.join("default.project.json").is_file());
+    assert!(
+        lobby_root
+            .join("out/ServerScriptService/RoGrid/core/Core.luau")
+            .is_file()
+    );
+    assert!(
+        lobby_root
+            .join("out/ServerScriptService/RoGrid/lobby/Queue.luau")
+            .is_file()
+    );
+    assert!(
+        !lobby_root
+            .join("out/ServerScriptService/RoGrid/arena")
+            .exists()
+    );
+    assert!(
+        !lobby_root
+            .join("out/ReplicatedStorage/RoGrid/groups")
+            .exists()
+    );
+
+    let queue_out =
+        fs::read_to_string(lobby_root.join("out/ServerScriptService/RoGrid/lobby/Queue.luau"))
+            .unwrap();
+    assert!(queue_out.contains("local Core = require(\"../core/Core\")"));
+    assert!(queue_out.contains(
+        "local Types = require(game:GetService(\"ReplicatedStorage\").RoGrid.core.Types)"
+    ));
+
+    // Arena output has core + gameplay + arena ONLY (zero lobby files!)
+    let arena_root = dir.path().join("dist/places/arena");
+    assert!(arena_root.join("default.project.json").is_file());
+    assert!(
+        arena_root
+            .join("out/ServerScriptService/RoGrid/core/Core.luau")
+            .is_file()
+    );
+    assert!(
+        arena_root
+            .join("out/ReplicatedStorage/RoGrid/groups/gameplay/Weapons.luau")
+            .is_file()
+    );
+    assert!(
+        arena_root
+            .join("out/ServerScriptService/RoGrid/arena/Match.luau")
+            .is_file()
+    );
+    assert!(
+        !arena_root
+            .join("out/ServerScriptService/RoGrid/lobby")
+            .exists()
+    );
+
+    let match_out =
+        fs::read_to_string(arena_root.join("out/ServerScriptService/RoGrid/arena/Match.luau"))
+            .unwrap();
+    assert!(match_out.contains("local Core = require(\"../core/Core\")"));
+    assert!(match_out.contains(
+        "local Weapons = require(game:GetService(\"ReplicatedStorage\").RoGrid.groups.gameplay.Weapons)"
+    ));
+}
+
+#[test]
+fn enforces_realm_place_alias_and_existence_rules() {
+    let dir = TempDir::new("import-errors");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        r#"
+[project]
+name = "strict-checks"
+
+[places.lobby]
+
+[places.arena]
+groups = ["gameplay"]
+"#,
+    );
+
+    write_file(&dir.path().join("src/server/Secret.luau"), "return 1\n");
+    write_file(&dir.path().join("src/shared/Common.luau"), "return 1\n");
+    write_file(
+        &dir.path().join("groups/gameplay/shared/Weapons.luau"),
+        "local _ = require(\"@arena/server/Match\")\nreturn 1\n",
+    );
+    write_file(
+        &dir.path().join("places/arena/server/Match.luau"),
+        "return 1\n",
+    );
+
+    // Client importing server (alias + relative escape) + unknown alias + not found
+    write_file(
+        &dir.path().join("src/client/Bad.luau"),
+        r#"
+local _a = require("@server/Secret")
+local _b = require("../server/Secret")
+local _c = require("@ghost/Foo")
+local _d = require("@shared/Missing")
+"#,
+    );
+
+    // Shared importing server
+    write_file(
+        &dir.path().join("src/shared/BadShared.luau"),
+        "local _ = require(\"@server/Secret\")\n",
+    );
+
+    // Preload importing shared
+    write_file(
+        &dir.path().join("src/preload/BadPreload.luau"),
+        "local _ = require(\"@shared/Common\")\n",
+    );
+
+    // Root importing place
+    write_file(
+        &dir.path().join("src/server/BadRoot.luau"),
+        "local _ = require(\"@lobby/server/Queue\")\n",
+    );
+
+    // Lobby importing arena + unconfigured group gameplay
+    write_file(
+        &dir.path().join("places/lobby/server/Queue.luau"),
+        "local _a = require(\"@arena/server/Match\")\nlocal _b = require(\"@gameplay/shared/Weapons\")\n",
+    );
+
+    let output = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+
+    assert!(output.diagnostics.has_errors());
+    assert!(output.emit_plan.is_empty());
+    assert!(output.emit_summary.is_none());
+
+    let mut counts = std::collections::HashMap::new();
+    for diag in output.diagnostics.items() {
+        *counts.entry(diag.code.as_str()).or_insert(0usize) += 1;
+        assert!(diag.file.is_some());
+        assert!(diag.span.is_some());
+    }
+
+    assert_eq!(counts.get(constants::DIAG_IMPORT_UNKNOWN_ALIAS), Some(&1));
+    assert_eq!(counts.get(constants::DIAG_IMPORT_NOT_FOUND), Some(&1));
+    // client->server (2) + shared->server (1) + preload->shared (1) = 4
+    assert_eq!(counts.get(constants::DIAG_IMPORT_CROSS_REALM), Some(&4));
+    // gameplay->arena (1) + root->lobby (1) + lobby->arena (1) + lobby->gameplay (1) = 4
+    assert_eq!(counts.get(constants::DIAG_IMPORT_CROSS_PLACE), Some(&4));
+}

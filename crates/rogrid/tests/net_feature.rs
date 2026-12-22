@@ -1,0 +1,391 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rogrid::compiler::{CompileOptions, compile};
+use rogrid::constants;
+use serde_json::Value;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rogrid-net-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_file(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+#[test]
+fn compiles_c2s_and_s2c_remotes_with_valid_strict_luau_output() {
+    let dir = TempDir::new("c2s-s2c");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"net-demo\"\n",
+    );
+
+    write_file(
+        &dir.path().join("src/shared/ShopTypes.luau"),
+        r#"--!strict
+export type Purchase = {
+    itemId: string,
+    qty: number,
+    tags: { string }?,
+}
+"#,
+    );
+
+    // Server uses Luau Modularity `export const` + private helper `getPrice`.
+    write_file(
+        &dir.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+local ShopTypes = require("@shared/ShopTypes")
+local Notifications = require("@net/client/Notifications")
+
+export const buy = rg.remote(function(player: Player, req: ShopTypes.Purchase): boolean
+    Notifications.toast.fire(player, "Bought", req.itemId)
+    Notifications.toast.fireAll("Sale", "Someone bought an item")
+    Notifications.toast.fireExcept(player, "Other", req.itemId)
+    return req.qty > 0
+end)
+
+export const equip = rg.remote(function(player: Player, itemId: string)
+    local _ = player
+    local _ = itemId
+end)
+
+export const aim = rg.remote({ unreliable = true }, function(player: Player, dir: Vector3)
+    local _ = player
+    local _ = dir
+end)
+
+export function getPrice(itemId: string): number
+    local _ = itemId
+    return 100
+end
+"#,
+    );
+
+    // Client uses classic `return { ... }` style to confirm both styles work.
+    write_file(
+        &dir.path().join("src/client/Notifications.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+
+return {
+    toast = rg.remote(function(title: string, body: string)
+        print(title, body)
+    end),
+    hitMarker = rg.remote({ unreliable = true }, function(pos: Vector3, crit: boolean)
+        print(pos, crit)
+    end),
+}
+"#,
+    );
+
+    write_file(
+        &dir.path().join("src/client/ShopUI.luau"),
+        r#"--!strict
+local Shop = require("@net/server/Shop")
+
+local bought: boolean = Shop.buy({ itemId = "potion", qty = 1, tags = { "heal" } })
+Shop.equip("sword")
+Shop.aim(Vector3.new(0, 0, -1))
+print(bought)
+"#,
+    );
+
+    let output = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+
+    assert!(!output.diagnostics.has_errors(), "{:?}", output.diagnostics);
+
+    // Every emitted `.luau` file (stubs, runtime, proxies, boot, compiled sources) must parse cleanly!
+    let mut luau_count = 0;
+    for (path, content) in output.emit_plan.files() {
+        if path.extension().and_then(|e| e.to_str()) == Some("luau") {
+            luau_count += 1;
+            let parsed = rogrid_luau::parse(content);
+            assert!(
+                !parsed.has_errors(),
+                "generated file `{}` had Luau syntax errors: {:?}\n---\n{content}",
+                path.display(),
+                parsed.errors
+            );
+            assert!(
+                !content.contains(":: any"),
+                "generated file `{}` must not use `:: any`",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        luau_count >= 10,
+        "expected >= 10 generated .luau files, got {luau_count}"
+    );
+
+    // Check .luaurc includes `@rogrid` and `@net` aliases
+    let luaurc: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(".luaurc")).unwrap()).unwrap();
+    assert_eq!(luaurc["aliases"]["rogrid"], "./.rogrid/stubs/rogrid");
+    assert_eq!(luaurc["aliases"]["net"], "./.rogrid/stubs/net");
+
+    // Check C->S editor stub strips `player: Player` and excludes private `getPrice`
+    let shop_stub =
+        fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Shop.luau")).unwrap();
+    assert!(shop_stub.contains(
+        "function Net.buy(req: { itemId: string, qty: number, tags: { string }? }): boolean"
+    ));
+    assert!(shop_stub.contains("function Net.equip(itemId: string): ()"));
+    assert!(shop_stub.contains("function Net.aim(dir: Vector3): ()"));
+    assert!(!shop_stub.contains("getPrice"));
+
+    // Check S->C editor stub exposes `.fire`, `.fireAll`, `.fireExcept`
+    let notif_stub = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/stubs/net/client/Notifications.luau"),
+    )
+    .unwrap();
+    assert!(
+        notif_stub
+            .contains("fire = function(target: PlayerTarget, title: string, body: string): ()")
+    );
+    assert!(notif_stub.contains("fireAll = function(title: string, body: string): ()"));
+    assert!(notif_stub.contains(
+        "fireExcept = function(excluded: PlayerTarget, title: string, body: string): ()"
+    ));
+
+    // Check server boot registers validators (including finite number & table record checks)
+    let server_boot = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(server_boot.contains("Runtime.registerServerRequest(\"@net/server/Shop:buy\""));
+    assert!(server_boot.contains("math.abs("));
+    assert!(server_boot.contains("Runtime.registerServerEvent(\"@net/server/Shop:aim\", true"));
+    assert!(
+        server_boot.contains("Runtime.ensureEvent(\"@net/client/Notifications:toast\", false)")
+    );
+
+    // Check client boot registers S->C handlers
+    let client_boot = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/_Boot.client.luau"),
+    )
+    .unwrap();
+    assert!(
+        client_boot
+            .contains("Runtime.registerClientEvent(\"@net/client/Notifications:toast\", false")
+    );
+    assert!(
+        client_boot
+            .contains("Runtime.registerClientEvent(\"@net/client/Notifications:hitMarker\", true")
+    );
+
+    // Check compiled client rewrote `@net/server/Shop` cleanly
+    let shop_ui_out = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/ShopUI.luau"),
+    )
+    .unwrap();
+    assert!(shop_ui_out.contains(
+        "local Shop = require(game:GetService(\"ReplicatedStorage\").RoGrid._Net.server.Shop)"
+    ));
+}
+
+#[test]
+fn multi_place_net_respects_place_and_realm_isolation() {
+    let dir = TempDir::new("net-multiplace");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        r#"
+[project]
+name = "multi-net"
+
+[places.lobby]
+[places.arena]
+"#,
+    );
+
+    write_file(
+        &dir.path().join("places/lobby/server/Queue.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+export const join = rg.remote(function(player: Player): boolean
+    return player ~= nil
+end)
+"#,
+    );
+
+    write_file(
+        &dir.path().join("places/lobby/client/LobbyUI.luau"),
+        r#"--!strict
+local Queue = require("@net/lobby/server/Queue")
+local _ = Queue.join()
+"#,
+    );
+
+    write_file(
+        &dir.path().join("places/arena/server/Match.luau"),
+        "return {}\n",
+    );
+
+    let ok = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
+
+    // Lobby gets Queue proxy; Arena does NOT!
+    assert!(
+        dir.path()
+            .join(".rogrid/places/lobby/out/ReplicatedStorage/RoGrid/_Net/lobby/server/Queue.luau")
+            .is_file()
+    );
+    assert!(
+        !dir.path()
+            .join(".rogrid/places/arena/out/ReplicatedStorage/RoGrid/_Net/lobby")
+            .exists()
+    );
+
+    // Now have Arena client illegally import Lobby's remote -> cross-place error!
+    write_file(
+        &dir.path().join("places/arena/client/BadArena.luau"),
+        "local _ = require(\"@net/lobby/server/Queue\")\n",
+    );
+    // And Lobby server illegally import its own client-facing `@net/lobby/server/Queue` -> cross-realm error!
+    write_file(
+        &dir.path().join("places/lobby/server/BadServer.luau"),
+        "local _ = require(\"@net/lobby/server/Queue\")\n",
+    );
+
+    let err = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: None,
+    })
+    .unwrap();
+    assert!(err.diagnostics.has_errors());
+    let codes: Vec<&str> = err
+        .diagnostics
+        .items()
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert!(codes.contains(&constants::DIAG_IMPORT_CROSS_PLACE));
+    assert!(codes.contains(&constants::DIAG_IMPORT_CROSS_REALM));
+}
+
+#[test]
+fn reports_net_validation_errors() {
+    let dir = TempDir::new("net-errors");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"net-err\"\n",
+    );
+
+    write_file(
+        &dir.path().join("src/server/Bad.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+
+export const noPlayer = rg.remote(function(itemId: string)
+    local _ = itemId
+end)
+
+export const missingType = rg.remote(function(player: Player, x)
+    local _ = player
+    local _ = x
+end)
+
+export const badUnreliable = rg.remote({ unreliable = true }, function(player: Player): boolean
+    local _ = player
+    return true
+end)
+
+export const badOption = rg.remote({ bogus = true }, function(player: Player)
+    local _ = player
+end)
+"#,
+    );
+
+    write_file(
+        &dir.path().join("src/client/BadClient.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+
+export const forbiddenReturn = rg.remote(function(msg: string): boolean
+    local _ = msg
+    return true
+end)
+"#,
+    );
+
+    write_file(
+        &dir.path().join("src/shared/BadShared.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+
+export const wrongRealm = rg.remote(function(x: number)
+    local _ = x
+end)
+"#,
+    );
+
+    let output = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: None,
+    })
+    .unwrap();
+
+    assert!(output.diagnostics.has_errors());
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for d in output.diagnostics.items() {
+        *counts.entry(d.code.as_str()).or_insert(0) += 1;
+    }
+
+    assert_eq!(
+        counts.get(constants::DIAG_NET_MISSING_PLAYER_PARAM),
+        Some(&1)
+    );
+    assert_eq!(counts.get(constants::DIAG_NET_MISSING_TYPE), Some(&1));
+    assert_eq!(counts.get(constants::DIAG_NET_UNRELIABLE_REQUEST), Some(&1));
+    assert_eq!(counts.get(constants::DIAG_NET_INVALID_OPTION), Some(&1));
+    assert_eq!(
+        counts.get(constants::DIAG_NET_CLIENT_REQUEST_FORBIDDEN),
+        Some(&1)
+    );
+    assert_eq!(counts.get(constants::DIAG_NET_INVALID_REALM), Some(&1));
+}

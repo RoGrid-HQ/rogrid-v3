@@ -1,0 +1,146 @@
+use crate::compiler::features::net::ir::{LuauType, RobloxType, escape_luau_string};
+
+/// Generates a self-contained `--!strict` Luau validator function for a list of payload parameters.
+///
+/// The emitted function signature is `function(...: unknown): boolean` (checking each positional
+/// argument against its resolved `LuauType`, including finite-number and table-shape checks).
+pub fn generate_args_validator(param_types: &[LuauType]) -> String {
+    if param_types.is_empty() {
+        return "function(): boolean return true end".to_string();
+    }
+
+    let mut out = String::new();
+    let param_names: Vec<String> = (0..param_types.len())
+        .map(|i| format!("a{i}: unknown"))
+        .collect();
+    out.push_str(&format!("function({}): boolean\n", param_names.join(", ")));
+
+    for (i, ty) in param_types.iter().enumerate() {
+        let var = format!("a{i}");
+        emit_check_statement(&mut out, ty, &var, 1, 0);
+    }
+
+    out.push_str("\treturn true\nend");
+    out
+}
+
+fn emit_check_statement(out: &mut String, ty: &LuauType, var: &str, indent: usize, depth: usize) {
+    let pad = "\t".repeat(indent);
+    if let Some(expr) = inline_predicate(ty, var) {
+        out.push_str(&format!("{pad}if not ({expr}) then return false end\n"));
+        return;
+    }
+
+    match ty {
+        LuauType::Optional(inner) => {
+            out.push_str(&format!("{pad}if {var} ~= nil then\n"));
+            emit_check_statement(out, inner, var, indent + 1, depth + 1);
+            out.push_str(&format!("{pad}end\n"));
+        }
+        LuauType::Array(elem) => {
+            let t_var = format!("_t{depth}");
+            let k_var = format!("_k{depth}");
+            let v_var = format!("_v{depth}");
+            out.push_str(&format!(
+                "{pad}if typeof({var}) ~= \"table\" then return false end\n"
+            ));
+            out.push_str(&format!(
+                "{pad}local {t_var} = {var} :: {{ [unknown]: unknown }}\n"
+            ));
+            out.push_str(&format!("{pad}local _n{depth} = 0\n"));
+            out.push_str(&format!("{pad}for {k_var}, {v_var} in {t_var} do\n"));
+            out.push_str(&format!(
+                "{pad}\tif typeof({k_var}) ~= \"number\" or {k_var} < 1 or math.floor({k_var}) ~= {k_var} then return false end\n"
+            ));
+            out.push_str(&format!("{pad}\t_n{depth} += 1\n"));
+            emit_check_statement(out, elem, &v_var, indent + 1, depth + 1);
+            out.push_str(&format!("{pad}end\n"));
+            out.push_str(&format!(
+                "{pad}if _n{depth} ~= #{t_var} then return false end\n"
+            ));
+        }
+        LuauType::Map { key, value } => {
+            let t_var = format!("_t{depth}");
+            let k_var = format!("_k{depth}");
+            let v_var = format!("_v{depth}");
+            out.push_str(&format!(
+                "{pad}if typeof({var}) ~= \"table\" then return false end\n"
+            ));
+            out.push_str(&format!(
+                "{pad}local {t_var} = {var} :: {{ [unknown]: unknown }}\n"
+            ));
+            out.push_str(&format!("{pad}for {k_var}, {v_var} in {t_var} do\n"));
+            emit_check_statement(out, key, &k_var, indent + 1, depth + 1);
+            emit_check_statement(out, value, &v_var, indent + 1, depth + 1);
+            out.push_str(&format!("{pad}end\n"));
+        }
+        LuauType::Record(fields) => {
+            let t_var = format!("_t{depth}");
+            out.push_str(&format!(
+                "{pad}if typeof({var}) ~= \"table\" then return false end\n"
+            ));
+            out.push_str(&format!(
+                "{pad}local {t_var} = {var} :: {{ [string]: unknown }}\n"
+            ));
+            for (idx, (field_name, field_ty)) in fields.iter().enumerate() {
+                let f_var = format!("_f{depth}_{idx}");
+                let escaped = escape_luau_string(field_name);
+                out.push_str(&format!("{pad}local {f_var} = {t_var}[\"{escaped}\"]\n"));
+                emit_check_statement(out, field_ty, &f_var, indent, depth + 1);
+            }
+        }
+        LuauType::Union(variants) => {
+            let ok_var = format!("_ok{depth}");
+            out.push_str(&format!("{pad}local {ok_var} = false\n"));
+            for variant in variants {
+                let check_fn = generate_single_validator_fn(variant, depth + 1);
+                out.push_str(&format!(
+                    "{pad}if not {ok_var} and ({check_fn})({var}) then {ok_var} = true end\n"
+                ));
+            }
+            out.push_str(&format!("{pad}if not {ok_var} then return false end\n"));
+        }
+        _ => unreachable!("handled by inline_predicate"),
+    }
+}
+
+fn generate_single_validator_fn(ty: &LuauType, depth: usize) -> String {
+    if let Some(expr) = inline_predicate(ty, "_u") {
+        return format!("function(_u: unknown): boolean return {expr} end");
+    }
+    let mut body = String::from("function(_u: unknown): boolean\n");
+    emit_check_statement(&mut body, ty, "_u", 1, depth);
+    body.push_str("\treturn true\nend");
+    body
+}
+
+fn inline_predicate(ty: &LuauType, var: &str) -> Option<String> {
+    match ty {
+        LuauType::String => Some(format!("typeof({var}) == \"string\"")),
+        LuauType::Number => Some(format!(
+            "typeof({var}) == \"number\" and {var} == {var} and math.abs({var} :: number) ~= math.huge"
+        )),
+        LuauType::Boolean => Some(format!("typeof({var}) == \"boolean\"")),
+        LuauType::Nil => Some(format!("{var} == nil")),
+        LuauType::LiteralString(s) => Some(format!("{var} == \"{}\"", escape_luau_string(s))),
+        LuauType::LiteralBool(b) => Some(format!("{var} == {b}")),
+        LuauType::Roblox(rt) => match rt {
+            RobloxType::Instance => Some(format!("typeof({var}) == \"Instance\"")),
+            RobloxType::Player => Some(format!(
+                "typeof({var}) == \"Instance\" and ({var} :: Instance):IsA(\"Player\")"
+            )),
+            other => Some(format!("typeof({var}) == \"{}\"", other.luau_name())),
+        },
+        LuauType::Optional(inner) => {
+            inline_predicate(inner, var).map(|inner_expr| format!("{var} == nil or ({inner_expr})"))
+        }
+        LuauType::Union(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(format!("({})", inline_predicate(item, var)?));
+            }
+            Some(parts.join(" or "))
+        }
+        LuauType::Array(_) | LuauType::Map { .. } | LuauType::Record(_) => None,
+    }
+}

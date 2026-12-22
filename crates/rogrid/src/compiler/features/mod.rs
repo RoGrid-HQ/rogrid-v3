@@ -1,0 +1,12 @@
+pub mod imports;
+pub mod net;
+
+use crate::compiler::feature::Feature;
+
+/// Single registry of active compiler features.
+///
+/// Every compiler feature lives in its own folder under `compiler/features/<name>/`,
+/// implements `Feature`, and is registered here.
+pub fn registered_features() -> Vec<Box<dyn Feature>> {
+    vec![Box::new(imports::ImportsFeature), Box::new(net::NetFeature)]
+}

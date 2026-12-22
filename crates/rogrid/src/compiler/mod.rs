@@ -1,0 +1,128 @@
+pub mod diagnostics;
+pub mod feature;
+pub mod features;
+pub mod ir;
+pub mod stages;
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use diagnostics::Diagnostics;
+use feature::Feature;
+use ir::{EmitPlan, ModuleIr, ProjectIr};
+use stages::emit::EmitSummary;
+
+use crate::config::{self, ConfigError};
+
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    pub root_dir: PathBuf,
+    pub out_dir: Option<PathBuf>,
+}
+
+pub struct CompileOutput {
+    pub project: ProjectIr,
+    pub emit_plan: EmitPlan,
+    pub diagnostics: Diagnostics,
+    pub emit_summary: Option<EmitSummary>,
+}
+
+#[derive(Debug)]
+pub enum CompileError {
+    Config(ConfigError),
+    Io(io::Error),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(err) => write!(f, "{err}"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+impl From<ConfigError> for CompileError {
+    fn from(err: ConfigError) -> Self {
+        Self::Config(err)
+    }
+}
+
+impl From<io::Error> for CompileError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Runs the full compiler pipeline using all registered features.
+pub fn compile(options: &CompileOptions) -> Result<CompileOutput, CompileError> {
+    let features = features::registered_features();
+    compile_with_features(options, &features)
+}
+
+/// Runs the compiler pipeline with an explicit list of features.
+pub fn compile_with_features(
+    options: &CompileOptions,
+    features: &[Box<dyn Feature>],
+) -> Result<CompileOutput, CompileError> {
+    let config = config::load(&options.root_dir)?;
+    let mut diagnostics = Diagnostics::new();
+
+    // Stage 1: Discover & Parse
+    let discovered = stages::discover::discover(&options.root_dir, &config, &mut diagnostics)?;
+    let parsed_files = stages::parse::parse_files(discovered.sources, &mut diagnostics);
+
+    // Stage 2: Extract (raw Luau ASTs are dropped right after this stage)
+    let mut project = ProjectIr::new(options.root_dir.clone(), config, discovered.scope_roots);
+    for parsed in &parsed_files {
+        project.modules.push(ModuleIr {
+            scope: parsed.source.scope.clone(),
+            realm: parsed.source.realm,
+            relative_path: parsed.source.relative_path.clone(),
+            module_path: parsed.source.module_path.clone(),
+            full_path: parsed.source.full_path.clone(),
+            source: parsed.source.contents.clone(),
+            lines: parsed.ast.lines,
+            hot_comments: parsed.ast.hot_comments.clone(),
+        });
+
+        for feature in features {
+            feature.extract(parsed, &mut project, &mut diagnostics);
+        }
+    }
+    drop(parsed_files);
+
+    // Stage 3: Validate
+    for feature in features {
+        feature.validate(&project, &mut diagnostics);
+    }
+
+    // Stage 4: Generate (only if no errors so far)
+    let mut emit_plan = EmitPlan::new();
+    if !diagnostics.has_errors() {
+        for feature in features {
+            feature.generate(&project, &mut emit_plan, &mut diagnostics);
+        }
+    }
+
+    // Stage 5: Emit (only if no errors and an output directory was requested)
+    let emit_summary = if !diagnostics.has_errors() {
+        if let Some(out_dir) = &options.out_dir {
+            Some(stages::emit::emit(&emit_plan, out_dir)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(CompileOutput {
+        project,
+        emit_plan,
+        diagnostics,
+        emit_summary,
+    })
+}
