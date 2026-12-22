@@ -10,13 +10,18 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::feature::Feature;
 use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
 
-/// Compiles `rg.remote(...)` C->S and S->C endpoints, generates automatic Luau runtime
-/// validators, `--!strict` `@rogrid` and `@net/*` editor stubs, and Roblox boot/proxy modules.
+/// Compiles `rg.remote(...)` networking endpoints: extracts endpoint signatures,
+/// validates boundary types & realm rules, and emits runtime validators, proxies,
+/// boot scripts, and `--!strict` `@rogrid` / `@net/*` editor stubs.
 pub struct NetFeature;
 
 impl Feature for NetFeature {
     fn name(&self) -> &'static str {
         "net"
+    }
+
+    fn init(&self, project: &mut ProjectIr) {
+        extract::init(project);
     }
 
     fn extract(&self, file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {

@@ -4,11 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::compiler::ir::Scope;
 use crate::constants;
+
+#[derive(Debug, Clone)]
+pub struct PlaceTarget<'a> {
+    pub place_name: Option<&'a str>,
+    pub project_name: String,
+    pub base_dir: PathBuf,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +90,17 @@ impl ProjectConfig {
             .unwrap_or(constants::DEFAULT_OUT_DIR)
     }
 
+    /// Returns the normalized relative output directory path (stripping leading `./`).
+    pub fn out_dir_path(&self) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in Path::new(self.out_dir_name()).components() {
+            if let Component::Normal(part) = component {
+                out.push(part);
+            }
+        }
+        out
+    }
+
     pub fn is_multi_place(&self) -> bool {
         !self.places.is_empty()
     }
@@ -91,6 +110,47 @@ impl ProjectConfig {
         self.places
             .values()
             .flat_map(|place| place.groups.iter().cloned())
+            .collect()
+    }
+
+    /// Zero-allocation check for whether `name` is referenced as a group by any place.
+    pub fn is_referenced_group(&self, name: &str) -> bool {
+        self.places
+            .values()
+            .any(|place| place.groups.iter().any(|g| g == name))
+    }
+
+    /// Returns `true` if `scope` is included in the given place target (`None` = single-place).
+    pub fn includes_scope(&self, scope: &Scope, place_name: Option<&str>) -> bool {
+        match (scope, place_name) {
+            (Scope::Root, _) => true,
+            (_, None) => false,
+            (Scope::Place(p), Some(target)) => p == target,
+            (Scope::Group(g), Some(target)) => self
+                .places
+                .get(target)
+                .is_some_and(|cfg| cfg.groups.iter().any(|group| group == g)),
+        }
+    }
+
+    /// Returns all output targets (1 for single-place, 1 per configured place for multi-place).
+    pub fn place_targets(&self) -> Vec<PlaceTarget<'_>> {
+        let out_root = self.out_dir_path();
+        if !self.is_multi_place() {
+            return vec![PlaceTarget {
+                place_name: None,
+                project_name: self.project.name.clone(),
+                base_dir: out_root,
+            }];
+        }
+
+        self.places
+            .keys()
+            .map(|place_name| PlaceTarget {
+                place_name: Some(place_name.as_str()),
+                project_name: format!("{}-{place_name}", self.project.name),
+                base_dir: out_root.join(constants::PLACES_DIR_NAME).join(place_name),
+            })
             .collect()
     }
 }

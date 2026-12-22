@@ -2,6 +2,9 @@ pub mod diagnostics;
 pub mod feature;
 pub mod features;
 pub mod ir;
+pub mod layout;
+pub mod luau;
+pub mod resolve;
 pub mod stages;
 
 use std::fmt;
@@ -77,16 +80,17 @@ pub fn compile_with_features(
 
     // Stage 2: Extract (raw Luau ASTs are dropped right after this stage)
     let mut project = ProjectIr::new(options.root_dir.clone(), config, discovered.scope_roots);
+    for feature in features {
+        feature.init(&mut project);
+    }
+
     for parsed in &parsed_files {
         project.modules.push(ModuleIr {
             scope: parsed.source.scope.clone(),
             realm: parsed.source.realm,
             relative_path: parsed.source.relative_path.clone(),
             module_path: parsed.source.module_path.clone(),
-            full_path: parsed.source.full_path.clone(),
             source: parsed.source.contents.clone(),
-            lines: parsed.ast.lines,
-            hot_comments: parsed.ast.hot_comments.clone(),
         });
 
         for feature in features {
@@ -94,6 +98,8 @@ pub fn compile_with_features(
         }
     }
     drop(parsed_files);
+
+    project.module_index = resolve::ModuleIndex::build(&project.modules);
 
     // Stage 3: Validate
     for feature in features {
@@ -111,7 +117,11 @@ pub fn compile_with_features(
     // Stage 5: Emit (only if no errors and an output directory was requested)
     let emit_summary = if !diagnostics.has_errors() {
         if let Some(out_dir) = &options.out_dir {
-            Some(stages::emit::emit(&emit_plan, out_dir)?)
+            Some(stages::emit::emit(
+                &emit_plan,
+                out_dir,
+                &project.config.out_dir_path(),
+            )?)
         } else {
             None
         }

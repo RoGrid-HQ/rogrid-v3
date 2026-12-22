@@ -5,45 +5,26 @@ use serde_json::{Map, Value, json};
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::imports::ir::ImportsIr;
-use crate::compiler::features::imports::resolve::{self, ModuleIndex, ResolvedTarget};
-use crate::compiler::features::imports::rewrite::{
-    TextEdit, apply_edits, format_roblox_require, service_subpath,
-};
+use crate::compiler::features::imports::rewrite::{TextEdit, apply_edits, format_roblox_require};
 use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Realm, Scope};
+use crate::compiler::layout::service_subpath;
+use crate::compiler::resolve::ResolvedTarget;
 use crate::constants;
 
 pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mut Diagnostics) {
     emit_luaurc(project, emit_plan);
 
     let imports_ir = project.features.get::<ImportsIr>();
-    let index = resolve::build_index(project);
 
-    let out_root = PathBuf::from(project.config.out_dir_name());
-
-    if !project.config.is_multi_place() {
+    for target in project.config.place_targets() {
         emit_place_build(
             project,
             imports_ir,
-            &index,
-            &project.config.project.name,
-            &out_root,
-            None,
+            &target.project_name,
+            &target.base_dir,
+            target.place_name,
             emit_plan,
         );
-    } else {
-        for place_name in project.config.places.keys() {
-            let place_out = out_root.join(constants::PLACES_DIR_NAME).join(place_name);
-            let project_name = format!("{}-{place_name}", project.config.project.name);
-            emit_place_build(
-                project,
-                imports_ir,
-                &index,
-                &project_name,
-                &place_out,
-                Some(place_name.as_str()),
-                emit_plan,
-            );
-        }
     }
 }
 
@@ -86,7 +67,6 @@ fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan) {
 fn emit_place_build(
     project: &ProjectIr,
     imports_ir: Option<&ImportsIr>,
-    index: &ModuleIndex<'_>,
     project_name: &str,
     base_dir: &Path,
     place_name: Option<&str>,
@@ -94,17 +74,22 @@ fn emit_place_build(
 ) {
     let is_multi_place = place_name.is_some();
     let out_dir = base_dir.join(constants::OUT_SUBDIR_NAME);
-    let mut active_realms: BTreeSet<Realm> = project.extra_active_realms.clone();
+    let mut active_realms: BTreeSet<Realm> = BTreeSet::new();
+
+    for (scope, realms) in &project.extra_active_realms {
+        if project.config.includes_scope(scope, place_name) {
+            active_realms.extend(realms.iter().copied());
+        }
+    }
 
     for module in &project.modules {
-        if !module_included_in_place(module, place_name, project) {
+        if !project.config.includes_scope(&module.scope, place_name) {
             continue;
         }
 
         active_realms.insert(module.realm);
 
-        let compiled_source =
-            rewrite_module_source(module, imports_ir, index, project, is_multi_place);
+        let compiled_source = rewrite_module_source(module, imports_ir, project, is_multi_place);
         let dest = out_dir
             .join(realm_service_path(module.realm))
             .join(constants::ROGRID_SERVICE_FOLDER)
@@ -119,27 +104,9 @@ fn emit_place_build(
     emit_plan.insert(base_dir.join(constants::ROJO_PROJECT_FILE_NAME), serialized);
 }
 
-fn module_included_in_place(
-    module: &ModuleIr,
-    place_name: Option<&str>,
-    project: &ProjectIr,
-) -> bool {
-    match (&module.scope, place_name) {
-        (Scope::Root, _) => true,
-        (_, None) => false,
-        (Scope::Place(p), Some(target)) => p == target,
-        (Scope::Group(g), Some(target)) => project
-            .config
-            .places
-            .get(target)
-            .is_some_and(|cfg| cfg.groups.iter().any(|group| group == g)),
-    }
-}
-
 fn rewrite_module_source(
     module: &ModuleIr,
     imports_ir: Option<&ImportsIr>,
-    index: &ModuleIndex<'_>,
     project: &ProjectIr,
     is_multi_place: bool,
 ) -> String {
@@ -150,7 +117,7 @@ fn rewrite_module_source(
 
     let mut edits = Vec::new();
     for req in &mod_imports.requires {
-        if let Ok(resolved) = index.resolve(module, &req.target, project) {
+        if let Ok(resolved) = project.resolve_module(module, &req.target) {
             let replacement = match resolved {
                 ResolvedTarget::Module(target_idx) => {
                     let target = &project.modules[target_idx];

@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 
-use rogrid_luau::{HotComment, ParseOutput};
+use rogrid_luau::ParseOutput;
 
+use crate::compiler::resolve::{ModuleIndex, ResolveError, ResolvedTarget};
 use crate::config::ProjectConfig;
 use crate::constants;
 
@@ -89,10 +90,7 @@ pub struct ModuleIr {
     pub realm: Realm,
     pub relative_path: PathBuf,
     pub module_path: PathBuf,
-    pub full_path: PathBuf,
     pub source: String,
-    pub lines: usize,
-    pub hot_comments: Vec<HotComment>,
 }
 
 /// Typed per-feature IR container so each compiler feature can store its own
@@ -153,14 +151,17 @@ pub struct ProjectIr {
     /// Resolved code root directory (relative to `root_dir`) for each active scope.
     pub scope_roots: BTreeMap<Scope, PathBuf>,
     pub modules: Vec<ModuleIr>,
+    /// Pre-built module lookup index (populated once right after Stage 2 `extract`).
+    pub module_index: ModuleIndex,
     /// Extra `.luaurc` aliases contributed by features (e.g. `rogrid`, `net`).
     pub luaurc_aliases: BTreeMap<String, PathBuf>,
     /// Virtual alias prefixes claimed by features so missing paths report `not-found`.
     pub virtual_alias_prefixes: BTreeSet<String>,
     /// Virtual modules registered by features, keyed by exact require string.
     pub virtual_modules: BTreeMap<String, VirtualModule>,
-    /// Extra realms that features emit runtime/bootstrap files into so `default.project.json` mounts them.
-    pub extra_active_realms: BTreeSet<Realm>,
+    /// Extra realms (scoped to the feature owner's `Scope`) that features emit
+    /// runtime/bootstrap files into so `default.project.json` mounts them per place.
+    pub extra_active_realms: BTreeMap<Scope, BTreeSet<Realm>>,
     pub features: FeatureStore,
 }
 
@@ -175,12 +176,28 @@ impl ProjectIr {
             config,
             scope_roots,
             modules: Vec::new(),
+            module_index: ModuleIndex::default(),
             luaurc_aliases: BTreeMap::new(),
             virtual_alias_prefixes: BTreeSet::new(),
             virtual_modules: BTreeMap::new(),
-            extra_active_realms: BTreeSet::new(),
+            extra_active_realms: BTreeMap::new(),
             features: FeatureStore::new(),
         }
+    }
+
+    pub fn add_active_realm(&mut self, scope: Scope, realm: Realm) {
+        self.extra_active_realms
+            .entry(scope)
+            .or_default()
+            .insert(realm);
+    }
+
+    pub fn resolve_module<'p>(
+        &'p self,
+        importer: &ModuleIr,
+        raw_target: &str,
+    ) -> Result<ResolvedTarget<'p>, ResolveError> {
+        self.module_index.resolve(importer, raw_target, self)
     }
 }
 

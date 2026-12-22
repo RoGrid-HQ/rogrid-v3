@@ -84,22 +84,13 @@ public:
 
     bool visit(Luau::AstExprCall* call) override
     {
-        if (!call->self && call->args.size == 1)
+        if (const auto* str = rogrid_luau::tryExtractRequireTarget(call))
         {
-            if (auto* global = call->func ? call->func->as<Luau::AstExprGlobal>() : nullptr)
-            {
-                if (global->name == "require")
-                {
-                    if (auto* str = call->args.data[0] ? call->args.data[0]->as<Luau::AstExprConstantString>() : nullptr)
-                    {
-                        RoGridLuauRequireCall item{};
-                        item.call_span = convertSpan(call->location);
-                        item.arg_span = convertSpan(str->location);
-                        requireCalls.push_back(item);
-                        requireStrings.push_back(storeString(ownedStrings, str->value.data, str->value.size));
-                    }
-                }
-            }
+            RoGridLuauRequireCall item{};
+            item.call_span = convertSpan(call->location);
+            item.arg_span = convertSpan(str->location);
+            requireCalls.push_back(item);
+            requireStrings.push_back(storeString(ownedStrings, str->value.data, str->value.size));
         }
         return true;
     }

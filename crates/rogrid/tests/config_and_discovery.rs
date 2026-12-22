@@ -1,47 +1,12 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
+use std::path::PathBuf;
+
+use common::{TempDir, write_file};
 use rogrid::compiler::ir::{Realm, Scope};
 use rogrid::compiler::{CompileError, CompileOptions, compile};
 use rogrid::config;
 use rogrid::constants;
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rogrid-cfg-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-}
 
 #[test]
 fn parses_single_and_multi_place_configs() {
@@ -279,4 +244,25 @@ fn reports_ambiguous_src_and_missing_scope_dirs() {
     .err()
     .expect("expected missing config error");
     assert!(matches!(err, CompileError::Config(_)));
+}
+
+#[test]
+fn rejects_reserved_alias_and_internal_scope_names() {
+    for reserved in ["rogrid", "net", "self", "core", "_Net", "_Runtime", "_priv"] {
+        let toml = format!("[project]\nname = \"x\"\n[places.{reserved}]\n");
+        assert!(
+            config::parse_str(&toml).is_err(),
+            "expected place `{reserved}` to be rejected"
+        );
+
+        let group_toml =
+            format!("[project]\nname = \"x\"\n[places.lobby]\ngroups = [\"{reserved}\"]\n");
+        assert!(
+            config::parse_str(&group_toml).is_err(),
+            "expected group `{reserved}` to be rejected"
+        );
+    }
+
+    let cfg = config::parse_str("[project]\nname = \"x\"\nout = \"./dist\"\n").unwrap();
+    assert_eq!(cfg.out_dir_path(), std::path::Path::new("dist"));
 }

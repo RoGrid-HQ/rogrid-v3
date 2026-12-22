@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use rogrid_luau::Span;
 
-use crate::compiler::ir::{Realm, Scope};
+use crate::compiler::ir::Scope;
+use crate::compiler::luau;
 
 /// Feature-local syntactic type expression converted from `rogrid_luau::AstType`
 /// during Stage 2 (`extract`) so raw parser ASTs never leak past `extract`.
@@ -34,8 +35,8 @@ pub enum TypeExpr {
         span: Span,
     },
     Table {
-        props: Vec<(String, TypeExpr, Span)>,
-        indexer: Option<Box<(TypeExpr, TypeExpr, Span)>>,
+        props: Vec<(String, TypeExpr)>,
+        indexer: Option<Box<(TypeExpr, TypeExpr)>>,
         span: Span,
     },
     Unsupported {
@@ -131,7 +132,7 @@ impl LuauType {
             Self::Boolean => "boolean".to_string(),
             Self::Nil => "nil".to_string(),
             Self::Roblox(rt) => rt.luau_name().to_string(),
-            Self::LiteralString(s) => format!("\"{}\"", escape_luau_string(s)),
+            Self::LiteralString(s) => format!("\"{}\"", luau::escape_string(s)),
             Self::LiteralBool(b) => b.to_string(),
             Self::Optional(inner) => match inner.as_ref() {
                 Self::Union(_) => format!("({})?", inner.to_luau_type()),
@@ -152,7 +153,9 @@ impl LuauType {
                 } else {
                     let parts = fields
                         .iter()
-                        .map(|(k, v)| format!("{k}: {}", v.to_luau_type()))
+                        .map(|(k, v)| {
+                            format!("{}: {}", luau::format_table_type_key(k), v.to_luau_type())
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("{{ {parts} }}")
@@ -160,21 +163,6 @@ impl LuauType {
             }
         }
     }
-}
-
-pub fn escape_luau_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +187,7 @@ pub enum EndpointKind {
 pub struct EndpointOptions {
     pub unreliable: bool,
     pub await_void: bool,
+    pub has_check: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -220,14 +209,17 @@ pub struct EndpointIr {
 }
 
 impl EndpointIr {
+    pub fn has_non_void_return(&self) -> bool {
+        !self.return_types.is_empty()
+            && !matches!(self.return_types.as_slice(), [TypeExpr::Nil { .. }])
+    }
+
     /// Computes whether this endpoint is a yielding Request or a one-way Event.
     pub fn kind(&self) -> EndpointKind {
         if self.direction == EndpointDirection::ServerToClient {
             return EndpointKind::Event;
         }
-        let has_non_void_return = !self.return_types.is_empty()
-            && !matches!(self.return_types.as_slice(), [TypeExpr::Nil { .. }]);
-        if has_non_void_return || self.options.await_void {
+        if self.has_non_void_return() || self.options.await_void {
             EndpointKind::Request
         } else {
             EndpointKind::Event
@@ -237,10 +229,6 @@ impl EndpointIr {
 
 #[derive(Debug, Clone)]
 pub struct NetModuleIr {
-    pub relative_path: PathBuf,
-    pub scope: Scope,
-    pub realm: Realm,
-    pub module_path: PathBuf,
     /// Virtual import specifier, e.g. `@net/server/Shop` or `@net/lobby/server/Queue`.
     pub net_specifier: String,
     /// Relative path inside `<out>/stubs/net/` and `<Service>/_Net/`, e.g. `server/Shop`.
@@ -253,5 +241,7 @@ pub struct NetModuleIr {
 pub struct NetIr {
     pub type_aliases: BTreeMap<PathBuf, BTreeMap<String, TypeAliasIr>>,
     pub require_bindings: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    /// Scopes containing at least one module that imports `@rogrid` (even without remotes).
+    pub rogrid_importer_scopes: BTreeSet<Scope>,
     pub modules: BTreeMap<PathBuf, NetModuleIr>,
 }

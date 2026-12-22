@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use crate::compiler::diagnostics::{Diagnostic, Severity};
+use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::{CompileOptions, CompileOutput, compile};
 
 pub fn current_project_dir() -> Result<PathBuf, ExitCode> {
@@ -50,12 +51,22 @@ pub fn run_compile(root_dir: &Path, emit: bool) -> Result<CompileOutput, ExitCod
     let module_count = output.project.modules.len();
 
     if let Some(summary) = output.emit_summary {
-        println!(
-            "rogrid: built {module_count} module{} ({} written, {} unchanged) in {elapsed_ms}ms",
-            if module_count == 1 { "" } else { "s" },
-            summary.written,
-            summary.unchanged
-        );
+        if summary.removed > 0 {
+            println!(
+                "rogrid: built {module_count} module{} ({} written, {} unchanged, {} removed) in {elapsed_ms}ms",
+                if module_count == 1 { "" } else { "s" },
+                summary.written,
+                summary.unchanged,
+                summary.removed
+            );
+        } else {
+            println!(
+                "rogrid: built {module_count} module{} ({} written, {} unchanged) in {elapsed_ms}ms",
+                if module_count == 1 { "" } else { "s" },
+                summary.written,
+                summary.unchanged
+            );
+        }
     } else {
         println!(
             "rogrid: checked {module_count} module{} with 0 errors in {elapsed_ms}ms",
@@ -75,11 +86,11 @@ pub fn format_diagnostic(diag: &Diagnostic) -> String {
     let location = match (&diag.file, diag.span) {
         (Some(file), Some(span)) => format!(
             "{}:{}:{}",
-            file.display(),
+            display_forward_slashes(file),
             span.begin.line + 1,
             span.begin.column + 1
         ),
-        (Some(file), None) => file.display().to_string(),
+        (Some(file), None) => display_forward_slashes(file),
         (None, _) => String::new(),
     };
 

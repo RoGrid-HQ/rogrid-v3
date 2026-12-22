@@ -129,9 +129,12 @@ fn ensure_default_flags_initialized() {
     INIT_FLAGS.call_once(|| {
         for &(name, value) in constants::DEFAULT_PARSER_BOOL_FLAGS {
             // SAFETY: `name` points to valid UTF-8 bytes of length `name.len()`.
-            unsafe {
-                ffi::rogrid_luau_set_bool_flag(name.as_ptr(), name.len(), value);
-            }
+            let applied =
+                unsafe { ffi::rogrid_luau_set_bool_flag(name.as_ptr(), name.len(), value) };
+            assert!(
+                applied,
+                "failed to set Luau parser bool flag `{name}` (flag missing in vendored Luau)"
+            );
         }
     });
 }
@@ -215,7 +218,8 @@ pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
 
         let details: ModuleDetails =
             if let Some(json_str) = bytes_to_string(res.details_json_ptr, res.details_json_len) {
-                serde_json::from_str(&json_str).unwrap_or_default()
+                serde_json::from_str(&json_str)
+                    .expect("failed to deserialize module details JSON from rogrid-luau C++ bridge")
             } else {
                 ModuleDetails::default()
             };

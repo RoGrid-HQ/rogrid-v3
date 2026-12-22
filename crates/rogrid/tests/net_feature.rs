@@ -1,47 +1,12 @@
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::{TempDir, write_file};
 use rogrid::compiler::{CompileOptions, compile};
 use rogrid::constants;
 use serde_json::Value;
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rogrid-net-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-}
 
 #[test]
 fn compiles_c2s_and_s2c_remotes_with_valid_strict_luau_output() {
@@ -338,6 +303,10 @@ end)
 export const badOption = rg.remote({ bogus = true }, function(player: Player)
     local _ = player
 end)
+
+export const badCheckLiteral = rg.remote({ check = true }, function(player: Player)
+    local _ = player
+end)
 "#,
     );
 
@@ -346,9 +315,17 @@ end)
         r#"--!strict
 local rg = require("@rogrid")
 
+local function always(_: Player): boolean
+    return true
+end
+
 export const forbiddenReturn = rg.remote(function(msg: string): boolean
     local _ = msg
     return true
+end)
+
+export const forbiddenCheck = rg.remote({ check = always }, function(msg: string)
+    local _ = msg
 end)
 "#,
     );
@@ -382,10 +359,280 @@ end)
     );
     assert_eq!(counts.get(constants::DIAG_NET_MISSING_TYPE), Some(&1));
     assert_eq!(counts.get(constants::DIAG_NET_UNRELIABLE_REQUEST), Some(&1));
-    assert_eq!(counts.get(constants::DIAG_NET_INVALID_OPTION), Some(&1));
+    assert_eq!(counts.get(constants::DIAG_NET_INVALID_OPTION), Some(&2));
     assert_eq!(
         counts.get(constants::DIAG_NET_CLIENT_REQUEST_FORBIDDEN),
         Some(&1)
     );
+    assert_eq!(
+        counts.get(constants::DIAG_NET_CLIENT_CHECK_FORBIDDEN),
+        Some(&1)
+    );
     assert_eq!(counts.get(constants::DIAG_NET_INVALID_REALM), Some(&1));
+}
+
+#[test]
+fn compiles_server_remotes_with_single_and_list_checks() {
+    let dir = TempDir::new("net-checks");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"net-checks\"\n",
+    );
+
+    write_file(
+        &dir.path().join("src/server/Admin.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+
+local function isAdmin(player: Player): boolean
+    return player.UserId == 1
+end
+
+local function cooldown(seconds: number)
+    local _ = seconds
+    return function(player: Player): boolean
+        local _ = player
+        return true
+    end
+end
+
+local function validAmount(_player: Player, amount: number): boolean
+    return amount > 0
+end
+
+export const kick = rg.remote({ check = isAdmin }, function(player: Player, target: Player)
+    local _ = player
+    local _ = target
+end)
+
+export const grant = rg.remote(
+    { check = { isAdmin, cooldown(0.5), validAmount } },
+    function(player: Player, amount: number): boolean
+        local _ = player
+        return amount > 0
+    end
+)
+
+export const ping = rg.remote(
+    { unreliable = true, check = cooldown(0.1) },
+    function(player: Player, seq: number)
+        local _ = player
+        local _ = seq
+    end
+)
+"#,
+    );
+
+    let output = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(
+        !output.diagnostics.has_errors(),
+        "unexpected errors: {:?}",
+        output.diagnostics.items()
+    );
+
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    assert!(stub.contains("export type Check<A...>"));
+    assert!(stub.contains("check: (Check<A...> | { Check<A...> })?"));
+    assert!(!stub.contains(":: any"));
+    let parsed_stub = rogrid_luau::parse(&stub);
+    assert!(
+        !parsed_stub.has_errors(),
+        "stub parse errors: {:?}",
+        parsed_stub.errors
+    );
+
+    let runtime = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/_Runtime.luau"),
+    )
+    .unwrap();
+    assert!(runtime.contains("runChecks(checks, player, ...)"));
+    assert!(runtime.contains("RoGrid: check failed for "));
+    assert!(!runtime.contains(":: any"));
+    let parsed_runtime = rogrid_luau::parse(&runtime);
+    assert!(
+        !parsed_runtime.has_errors(),
+        "runtime parse errors: {:?}",
+        parsed_runtime.errors
+    );
+}
+
+#[test]
+fn covers_net_audit_edge_cases_and_invariants() {
+    // 1. Importing `@rogrid` without declaring remotes still emits `_Runtime.luau` and mounts ReplicatedStorage.
+    let rogrid_only = TempDir::new("rogrid-only");
+    write_file(
+        &rogrid_only.path().join("rogrid.toml"),
+        "[project]\nname = \"rogrid-only\"\n",
+    );
+    write_file(
+        &rogrid_only.path().join("src/server/OnlyImport.luau"),
+        "--!strict\nlocal rg = require(\"@rogrid\")\nexport type MyCheck = rg.Check<(Player)>\nreturn {}\n",
+    );
+    let out = compile(&CompileOptions {
+        root_dir: rogrid_only.path().to_path_buf(),
+        out_dir: Some(rogrid_only.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+    assert!(
+        rogrid_only
+            .path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/_Runtime.luau")
+            .exists()
+    );
+    let proj_json: Value = serde_json::from_str(
+        &fs::read_to_string(rogrid_only.path().join(".rogrid/default.project.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(proj_json["tree"].get("ReplicatedStorage").is_some());
+
+    // 2. Parent + child net modules emit `init.luau` cleanly without sibling collisions;
+    //    dense array validator uses `_max` and rejects `math.huge`; boot uses `do local _m = ... end`.
+    let nested = TempDir::new("net-nested");
+    write_file(
+        &nested.path().join("rogrid.toml"),
+        "[project]\nname = \"nested\"\n[places.lobby]\n[places.arena]\n",
+    );
+    write_file(
+        &nested.path().join("places/lobby/server/shop/init.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+export const list = rg.remote(function(player: Player, tags: { string }): boolean
+    local _ = player
+    return #tags >= 0
+end)
+"#,
+    );
+    write_file(
+        &nested.path().join("places/lobby/server/shop/Items.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+export const inspect = rg.remote(function(player: Player, id: string)
+    local _ = player
+    local _ = id
+end)
+"#,
+    );
+    write_file(
+        &nested.path().join("places/arena/shared/Pure.luau"),
+        "--!strict\nreturn { x = 1 }\n",
+    );
+
+    let nested_out = compile(&CompileOptions {
+        root_dir: nested.path().to_path_buf(),
+        out_dir: Some(nested.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(
+        !nested_out.diagnostics.has_errors(),
+        "{:?}",
+        nested_out.diagnostics
+    );
+
+    // Lobby gets parent `shop/init.luau` + child `shop/Items.luau`, NO `_Boot.client.luau` (0 S->C remotes).
+    assert!(
+        nested
+            .path()
+            .join(
+                ".rogrid/places/lobby/out/ReplicatedStorage/RoGrid/_Net/lobby/server/shop/init.luau"
+            )
+            .exists()
+    );
+    assert!(
+        nested
+            .path()
+            .join(".rogrid/places/lobby/out/ReplicatedStorage/RoGrid/_Net/lobby/server/shop/Items.luau")
+            .exists()
+    );
+    assert!(
+        !nested
+            .path()
+            .join(".rogrid/places/lobby/out/StarterPlayer/StarterPlayerScripts/RoGrid/_Boot.client.luau")
+            .exists()
+    );
+
+    // Arena has NO remotes and NO `@rogrid` imports -> gets NO `_Runtime.luau` or `_Boot.*.luau`.
+    assert!(
+        !nested
+            .path()
+            .join(".rogrid/places/arena/out/ReplicatedStorage/RoGrid/_Runtime.luau")
+            .exists()
+    );
+    assert!(
+        !nested
+            .path()
+            .join(".rogrid/places/arena/out/ServerScriptService/RoGrid/_Boot.server.luau")
+            .exists()
+    );
+
+    // Verify dense array validator (`_max` + `math.huge`) and `do local _m = ... end` in server boot.
+    let server_boot = fs::read_to_string(
+        nested
+            .path()
+            .join(".rogrid/places/lobby/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(server_boot.contains("do\n\tlocal _m = require("));
+    assert!(server_boot.contains("local _max0 = 0"));
+    assert!(server_boot.contains("_k0 == math.huge"));
+    assert!(server_boot.contains("if _n0 ~= _max0 then return false end"));
+
+    // 3. Edge-case diagnostics: duplicate endpoint, positional option, variadic return,
+    //    conflicting record intersection, and `{ check = nil }` allowed on client.
+    let errs = TempDir::new("net-edge-errs");
+    write_file(
+        &errs.path().join("rogrid.toml"),
+        "[project]\nname = \"edge-errs\"\n",
+    );
+    write_file(
+        &errs.path().join("src/server/Edge.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+
+type Conflict = { x: string } & { x: number }
+
+local M = {}
+M.dup = rg.remote(function(player: Player) local _ = player end)
+M.dup = rg.remote(function(player: Player) local _ = player end)
+M.positional = rg.remote({ true }, function(player: Player) local _ = player end)
+M.varRet = rg.remote(function(player: Player): ...number local _ = player return 1 end)
+M.badInter = rg.remote(function(player: Player, c: Conflict) local _ = player local _ = c end)
+return M
+"#,
+    );
+    write_file(
+        &errs.path().join("src/client/NilCheck.luau"),
+        r#"--!strict
+local rg = require("@rogrid")
+export const okNilCheck = rg.remote({ check = nil }, function(msg: string) local _ = msg end)
+"#,
+    );
+
+    let err_out = compile(&CompileOptions {
+        root_dir: errs.path().to_path_buf(),
+        out_dir: None,
+    })
+    .unwrap();
+    assert!(err_out.diagnostics.has_errors());
+    let codes: Vec<&str> = err_out
+        .diagnostics
+        .items()
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert!(codes.contains(&constants::DIAG_NET_DUPLICATE_ENDPOINT));
+    assert!(codes.contains(&constants::DIAG_NET_INVALID_OPTION));
+    assert!(
+        codes
+            .iter()
+            .filter(|&&c| c == constants::DIAG_NET_UNSUPPORTED_TYPE)
+            .count()
+            >= 2
+    );
+    assert!(!codes.contains(&constants::DIAG_NET_CLIENT_CHECK_FORBIDDEN));
 }

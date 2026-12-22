@@ -22,7 +22,8 @@ pub const REALM_PRELOAD: &str = "preload";
 /// All supported realm directory names in deterministic order.
 pub const REALM_DIR_NAMES: &[&str] = &[REALM_SERVER, REALM_CLIENT, REALM_SHARED, REALM_PRELOAD];
 
-/// Names reserved so place/group identifiers cannot collide with realms or layout dirs.
+/// Names reserved so place/group identifiers cannot collide with realms, layout dirs,
+/// virtual aliases, or compiler-generated folders/modules.
 pub const RESERVED_SCOPE_NAMES: &[&str] = &[
     REALM_SERVER,
     REALM_CLIENT,
@@ -31,10 +32,20 @@ pub const RESERVED_SCOPE_NAMES: &[&str] = &[
     SRC_DIR_NAME,
     PLACES_DIR_NAME,
     GROUPS_DIR_NAME,
+    ALIAS_ROGRID,
+    ALIAS_NET,
+    ALIAS_SELF,
+    MULTI_PLACE_CORE_FOLDER,
+    GENERATED_NET_DIR,
+    GENERATED_RUNTIME_MODULE,
 ];
 
 /// File extension for Luau source files discovered by the compiler.
 pub const LUAU_EXTENSION: &str = "luau";
+pub const LUAU_DOT_EXTENSION: &str = ".luau";
+
+/// Built-in Luau relative child alias for `init.luau` modules.
+pub const ALIAS_SELF: &str = "self";
 
 /// Init module filename in Luau/Rojo folder modules.
 pub const LUAU_INIT_FILE: &str = "init.luau";
@@ -78,6 +89,7 @@ pub const DIAG_IMPORT_UNKNOWN_ALIAS: &str = "import/unknown-alias";
 pub const DIAG_IMPORT_NOT_FOUND: &str = "import/not-found";
 pub const DIAG_IMPORT_CROSS_REALM: &str = "import/cross-realm";
 pub const DIAG_IMPORT_CROSS_PLACE: &str = "import/cross-place";
+pub const DIAG_IMPORT_DUPLICATE_MODULE: &str = "import/duplicate-module";
 
 /// Networking feature constants (aliases, method names, generated paths, diagnostics).
 pub const ALIAS_ROGRID: &str = "rogrid";
@@ -85,6 +97,7 @@ pub const ALIAS_NET: &str = "net";
 pub const NET_METHOD_REMOTE: &str = "remote";
 pub const NET_OPT_UNRELIABLE: &str = "unreliable";
 pub const NET_OPT_AWAIT: &str = "await";
+pub const NET_OPT_CHECK: &str = "check";
 pub const STUBS_DIR_NAME: &str = "stubs";
 pub const GENERATED_RUNTIME_MODULE: &str = "_Runtime";
 pub const GENERATED_NET_DIR: &str = "_Net";
@@ -96,7 +109,9 @@ pub const DIAG_NET_INVALID_REMOTE: &str = "net/invalid-remote";
 pub const DIAG_NET_INVALID_OPTION: &str = "net/invalid-option";
 pub const DIAG_NET_MISSING_PLAYER_PARAM: &str = "net/missing-player-param";
 pub const DIAG_NET_CLIENT_REQUEST_FORBIDDEN: &str = "net/client-request-forbidden";
+pub const DIAG_NET_CLIENT_CHECK_FORBIDDEN: &str = "net/client-check-forbidden";
 pub const DIAG_NET_UNRELIABLE_REQUEST: &str = "net/unreliable-request";
 pub const DIAG_NET_MISSING_TYPE: &str = "net/missing-type";
 pub const DIAG_NET_UNSUPPORTED_TYPE: &str = "net/unsupported-type";
 pub const DIAG_NET_INVALID_REALM: &str = "net/invalid-realm";
+pub const DIAG_NET_DUPLICATE_ENDPOINT: &str = "net/duplicate-endpoint";

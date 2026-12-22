@@ -1,8 +1,7 @@
 mod codegen;
 mod extract;
-pub mod ir;
-pub(crate) mod resolve;
-pub(crate) mod rewrite;
+mod ir;
+mod rewrite;
 mod validate;
 
 use crate::compiler::diagnostics::Diagnostics;

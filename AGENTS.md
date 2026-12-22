@@ -47,8 +47,10 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 ## Compiler Architecture
 
 - Keep the base compiler (`crates/rogrid/src/compiler/stages/`) lean and feature-agnostic.
-- Every compiler feature lives in its own isolated folder under `crates/rogrid/src/compiler/features/<name>/`, implements the `Feature` trait (`extract`, `validate`, `generate`), and is registered in `compiler/features/mod.rs`.
+- Every compiler feature lives in its own isolated folder under `crates/rogrid/src/compiler/features/<name>/`, implements the `Feature` trait (`init`, `extract`, `validate`, `generate`), and is registered in `compiler/features/mod.rs`.
+- Features must not import from another feature's internals; shared feature-agnostic helpers belong under `crates/rogrid/src/compiler/` (e.g. `layout.rs`, `luau.rs`, `resolve.rs`).
 - Raw Luau ASTs must not leak past the `extract` stage; validation, codegen, and stubs operate on typed IR and emit into `EmitPlan` rather than writing to disk directly.
+- All generated Luau (runtime, proxies, boot scripts, and stubs) must be `--!strict` with zero `:: any` casts and stay `O(1)` in root-scope locals (e.g. wrap per-module boot blocks in `do ... end`).
 
 ## Pre-1.0 Policy (Temporary — remove at v1.0)
 

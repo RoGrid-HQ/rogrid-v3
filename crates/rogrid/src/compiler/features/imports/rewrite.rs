@@ -1,29 +1,15 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rogrid_luau::{Position, Span};
 
-use crate::compiler::features::imports::resolve::{is_init_file, logical_key};
-use crate::compiler::ir::{ModuleIr, Realm, Scope};
+use crate::compiler::ir::{ModuleIr, Realm};
+use crate::compiler::layout::{is_init_file, logical_key, path_segments, service_subpath};
+use crate::compiler::luau;
 use crate::constants;
 
 pub struct TextEdit {
     pub span: Span,
     pub replacement: String,
-}
-
-/// Returns a module's path inside `<Service>/RoGrid/`.
-pub fn service_subpath(module: &ModuleIr, is_multi_place: bool) -> PathBuf {
-    if !is_multi_place {
-        return module.module_path.clone();
-    }
-
-    match &module.scope {
-        Scope::Root => PathBuf::from(constants::MULTI_PLACE_CORE_FOLDER).join(&module.module_path),
-        Scope::Group(group) => PathBuf::from(constants::GROUPS_DIR_NAME)
-            .join(group)
-            .join(&module.module_path),
-        Scope::Place(place) => PathBuf::from(place).join(&module.module_path),
-    }
 }
 
 /// Builds a valid Roblox Luau `require(...)` call expression from `importer` to `target`.
@@ -42,17 +28,9 @@ pub fn format_roblox_require(
 
     // Cross-realm validated requires always target `Realm::Shared` (`ReplicatedStorage`).
     debug_assert_eq!(target.realm, Realm::Shared);
-    let mut expr = format!(
-        "game:GetService(\"{}\").{}",
-        constants::SERVICE_REPLICATED_STORAGE,
-        constants::ROGRID_SERVICE_FOLDER
-    );
-
     let logical = logical_key(&target_subpath);
-    for segment in path_segments(&logical) {
-        append_luau_index(&mut expr, &segment);
-    }
-
+    let segments = path_segments(&logical);
+    let expr = luau::service_instance_expr(constants::SERVICE_REPLICATED_STORAGE, &segments);
     format!("require({expr})")
 }
 
@@ -68,7 +46,7 @@ pub fn compute_relative_luau_require(from_file: &Path, to_file: &Path) -> String
         && to_parts[..from_dir_parts.len()] == from_dir_parts[..]
     {
         let child_path = to_parts[from_dir_parts.len()..].join("/");
-        return format!("@self/{child_path}");
+        return format!("@{}/{child_path}", constants::ALIAS_SELF);
     }
 
     // In Luau require-by-string, `Foo/init.luau` represents `Foo`, so `./` starts
@@ -141,69 +119,6 @@ fn position_to_byte(line_starts: &[usize], source_len: usize, pos: Position) -> 
     let line_start = *line_starts.get(pos.line as usize)?;
     let offset = line_start.checked_add(pos.column as usize)?;
     (offset <= source_len).then_some(offset)
-}
-
-fn path_segments(path: &Path) -> Vec<String> {
-    path.components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn append_luau_index(buf: &mut String, name: &str) {
-    if is_luau_identifier(name) {
-        buf.push('.');
-        buf.push_str(name);
-    } else {
-        buf.push_str("[\"");
-        for ch in name.chars() {
-            match ch {
-                '\\' => buf.push_str("\\\\"),
-                '"' => buf.push_str("\\\""),
-                other => buf.push(other),
-            }
-        }
-        buf.push_str("\"]");
-    }
-}
-
-fn is_luau_identifier(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return false;
-    }
-    !matches!(
-        s,
-        "and"
-            | "break"
-            | "do"
-            | "else"
-            | "elseif"
-            | "end"
-            | "false"
-            | "for"
-            | "function"
-            | "if"
-            | "in"
-            | "local"
-            | "nil"
-            | "not"
-            | "or"
-            | "repeat"
-            | "return"
-            | "then"
-            | "true"
-            | "until"
-            | "while"
-    )
 }
 
 #[cfg(test)]

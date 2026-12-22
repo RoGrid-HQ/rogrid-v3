@@ -1,39 +1,14 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::TempDir;
 use rogrid::compiler::diagnostics::Diagnostics;
 use rogrid::compiler::feature::Feature;
 use rogrid::compiler::ir::{EmitPlan, ParsedFile, ProjectIr, Realm, Scope};
-use rogrid::compiler::{CompileOptions, compile_with_features};
+use rogrid::compiler::{CompileOptions, compile, compile_with_features};
 use rogrid::constants;
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rogrid-test-{label}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn write_minimal_config(dir: &Path) {
     fs::write(
@@ -229,4 +204,46 @@ fn validation_errors_block_generate_and_emit() {
     assert!(output.emit_plan.is_empty());
     assert!(output.emit_summary.is_none());
     assert!(!out_dir.exists());
+}
+
+#[test]
+fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
+    let dir = TempDir::new("empty-and-prune");
+    write_minimal_config(dir.path());
+
+    // 0 .luau files still emits `.luaurc` with `@rogrid`/`@net` and `@rogrid` stub!
+    let empty_out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(!empty_out.diagnostics.has_errors());
+    assert!(dir.path().join(".luaurc").exists());
+    assert!(dir.path().join(".rogrid/stubs/rogrid/init.luau").exists());
+
+    // Add a module, compile, then delete it and verify stale output is pruned.
+    let mod_path = dir.path().join("src/server/Temp.luau");
+    fs::create_dir_all(mod_path.parent().unwrap()).unwrap();
+    fs::write(&mod_path, "--!strict\nreturn {}\n").unwrap();
+
+    let first = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(!first.diagnostics.has_errors());
+    let emitted = dir
+        .path()
+        .join(".rogrid/out/ServerScriptService/RoGrid/Temp.luau");
+    assert!(emitted.exists());
+
+    fs::remove_file(&mod_path).unwrap();
+    let second = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(!second.diagnostics.has_errors());
+    assert!(!emitted.exists());
+    assert!(second.emit_summary.unwrap().removed >= 1);
 }

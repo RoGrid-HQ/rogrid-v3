@@ -7,7 +7,11 @@ use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
 pub trait Feature {
     fn name(&self) -> &'static str;
 
-    /// Stage 2: Extract feature-specific IR from a parsed Luau file.
+    /// Stage 2a: Register project-wide defaults (virtual aliases, base stubs) before
+    /// per-file extraction runs, including for empty projects with zero `.luau` files.
+    fn init(&self, _project: &mut ProjectIr) {}
+
+    /// Stage 2b: Extract feature-specific IR from a parsed Luau file.
     /// Raw Luau ASTs are only accessible in this stage.
     fn extract(
         &self,

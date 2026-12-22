@@ -84,13 +84,14 @@ pub struct ExportedCall {
 pub enum CallArg {
     Function {
         params: Vec<ParamDecl>,
-        has_return_annotation: bool,
         return_types: Vec<AstType>,
         is_vararg: bool,
         span: Span,
     },
     Table {
         fields: Vec<TableField>,
+        #[serde(default)]
+        non_record_spans: Vec<Span>,
         span: Span,
     },
     Other {
@@ -115,6 +116,7 @@ pub struct TableField {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiteralValue {
+    Nil,
     Bool { value: bool },
     Number { value: Option<f64> },
     String { value: String },

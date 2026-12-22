@@ -86,6 +86,14 @@ fn validate_scope_name(kind: &str, name: &str) -> Result<(), ConfigError> {
         });
     }
 
+    if name.starts_with('_') {
+        return Err(ConfigError::Validation {
+            message: format!(
+                "{kind} name `{name}` cannot start with `_` (reserved for RoGrid internals)"
+            ),
+        });
+    }
+
     if constants::RESERVED_SCOPE_NAMES.contains(&name) {
         return Err(ConfigError::Validation {
             message: format!("{kind} name `{name}` is reserved"),

@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use crate::compiler::diagnostics::Diagnostics;
-use crate::compiler::features::imports::resolve::logical_key;
-use crate::compiler::features::imports::rewrite::service_subpath;
 use crate::compiler::features::net::ir::{
-    EndpointDirection, EndpointKind, LuauType, NetIr, NetModuleIr, escape_luau_string,
+    EndpointDirection, EndpointKind, LuauType, NetIr, NetModuleIr,
 };
 use crate::compiler::features::net::{stubs, types, validators};
-use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Scope};
+use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr};
+use crate::compiler::layout::{logical_key, path_segments, service_subpath};
+use crate::compiler::luau;
 use crate::constants;
 
 pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mut Diagnostics) {
@@ -17,25 +17,50 @@ pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mu
 
     stubs::emit_stubs(project, net_ir, emit_plan);
 
-    if net_ir.modules.is_empty() {
-        return;
+    for target in project.config.place_targets() {
+        emit_place_net_runtime(
+            project,
+            net_ir,
+            &target.base_dir,
+            target.place_name,
+            emit_plan,
+        );
     }
+}
 
-    let out_root = PathBuf::from(project.config.out_dir_name());
+/// Shared Luau type declarations for `Check<A...>` and `RemoteOptions<A...>` used by both
+/// `@rogrid` stubs and `_Runtime.luau`.
+pub(crate) fn rogrid_remote_types_decl() -> String {
+    format!(
+        r#"export type Check<A...> = (A...) -> boolean
 
-    if !project.config.is_multi_place() {
-        emit_place_net_runtime(project, net_ir, &out_root, None, emit_plan);
+export type RemoteOptions<A...> = {{
+	{unreliable}: boolean?,
+	{await_opt}: boolean?,
+	{check}: (Check<A...> | {{ Check<A...> }})?,
+}}
+"#,
+        unreliable = constants::NET_OPT_UNRELIABLE,
+        await_opt = constants::NET_OPT_AWAIT,
+        check = constants::NET_OPT_CHECK,
+    )
+}
+
+/// Shared strict Luau overload type for `rg.remote`.
+pub(crate) fn remote_export_signature() -> &'static str {
+    "(<A..., R...>(handler: (A...) -> R...) -> (A...) -> R...)\n\t\t& (<A..., R...>(options: RemoteOptions<A...>, handler: (A...) -> R...) -> (A...) -> R...)"
+}
+
+/// Resolves whether a net module path should be emitted as `<rel>/init.luau` (when another
+/// net module sits underneath it) or `<rel>.luau`.
+pub(crate) fn net_module_file_path(rel_path: &Path, all_paths: &[&Path]) -> PathBuf {
+    let has_child = all_paths
+        .iter()
+        .any(|other| *other != rel_path && other.starts_with(rel_path));
+    if has_child {
+        rel_path.join(constants::LUAU_INIT_FILE)
     } else {
-        for place_name in project.config.places.keys() {
-            let place_out = out_root.join(constants::PLACES_DIR_NAME).join(place_name);
-            emit_place_net_runtime(
-                project,
-                net_ir,
-                &place_out,
-                Some(place_name.as_str()),
-                emit_plan,
-            );
-        }
+        rel_path.with_extension(constants::LUAU_EXTENSION)
     }
 }
 
@@ -48,7 +73,26 @@ fn emit_place_net_runtime(
 ) {
     let is_multi_place = place_name.is_some();
     let out_dir = base_dir.join(constants::OUT_SUBDIR_NAME);
-    let index = types::build_index(project);
+
+    let mut active_net_modules: Vec<(&ModuleIr, &NetModuleIr)> = Vec::new();
+    for module in &project.modules {
+        let Some(net_mod) = net_ir.modules.get(&module.relative_path) else {
+            continue;
+        };
+        if !project.config.includes_scope(&module.scope, place_name) {
+            continue;
+        }
+        active_net_modules.push((module, net_mod));
+    }
+
+    let has_rogrid_importer = net_ir
+        .rogrid_importer_scopes
+        .iter()
+        .any(|scope| project.config.includes_scope(scope, place_name));
+
+    if active_net_modules.is_empty() && !has_rogrid_importer {
+        return;
+    }
 
     // 1. Emit shared `_Runtime.luau` into ReplicatedStorage/RoGrid/_Runtime.luau
     let runtime_path = out_dir
@@ -61,63 +105,61 @@ fn emit_place_net_runtime(
         ));
     emit_plan.insert(runtime_path, runtime_module_source());
 
-    let mut active_net_modules: Vec<(&ModuleIr, &NetModuleIr)> = Vec::new();
-    for module in &project.modules {
-        let Some(net_mod) = net_ir.modules.get(&module.relative_path) else {
-            continue;
-        };
-        if !scope_included_in_place(&module.scope, place_name, project) {
-            continue;
-        }
-        active_net_modules.push((module, net_mod));
+    if active_net_modules.is_empty() {
+        return;
     }
 
     // 2. Emit generated `_Net/<...>.luau` proxy modules
+    let active_paths: Vec<&Path> = active_net_modules
+        .iter()
+        .map(|(_, net_mod)| net_mod.net_rel_path.as_path())
+        .collect();
+
     for (_, net_mod) in &active_net_modules {
         let proxy_path = out_dir
             .join(constants::SERVICE_REPLICATED_STORAGE)
             .join(constants::ROGRID_SERVICE_FOLDER)
             .join(constants::GENERATED_NET_DIR)
-            .join(
-                net_mod
-                    .net_rel_path
-                    .with_extension(constants::LUAU_EXTENSION),
-            );
+            .join(net_module_file_path(&net_mod.net_rel_path, &active_paths));
         emit_plan.insert(proxy_path, build_proxy_module(net_mod));
     }
 
-    // 3. Emit `_Boot.server.luau` and `_Boot.client.luau`
+    // 3. Emit `_Boot.server.luau` (registers C->S handlers & pre-creates S->C remotes)
     let server_boot_path = out_dir
         .join(constants::SERVICE_SERVER_SCRIPT_SERVICE)
         .join(constants::ROGRID_SERVICE_FOLDER)
         .join(constants::GENERATED_SERVER_BOOT_FILE);
     emit_plan.insert(
         server_boot_path,
-        build_server_boot(&active_net_modules, project, net_ir, &index, is_multi_place),
+        build_server_boot(&active_net_modules, project, net_ir, is_multi_place),
     );
 
-    let client_boot_path = out_dir
-        .join(constants::SERVICE_STARTER_PLAYER)
-        .join(constants::SERVICE_STARTER_PLAYER_SCRIPTS)
-        .join(constants::ROGRID_SERVICE_FOLDER)
-        .join(constants::GENERATED_CLIENT_BOOT_FILE);
-    emit_plan.insert(
-        client_boot_path,
-        build_client_boot(&active_net_modules, is_multi_place),
-    );
+    // 4. Emit `_Boot.client.luau` only when this place actually has S->C endpoints
+    let has_any_s2c = active_net_modules.iter().any(|(_, net_mod)| {
+        net_mod
+            .endpoints
+            .iter()
+            .any(|ep| ep.direction == EndpointDirection::ServerToClient)
+    });
+    if has_any_s2c {
+        let client_boot_path = out_dir
+            .join(constants::SERVICE_STARTER_PLAYER)
+            .join(constants::SERVICE_STARTER_PLAYER_SCRIPTS)
+            .join(constants::ROGRID_SERVICE_FOLDER)
+            .join(constants::GENERATED_CLIENT_BOOT_FILE);
+        emit_plan.insert(
+            client_boot_path,
+            build_client_boot(&active_net_modules, is_multi_place),
+        );
+    }
 }
 
-fn scope_included_in_place(scope: &Scope, place_name: Option<&str>, project: &ProjectIr) -> bool {
-    match (scope, place_name) {
-        (Scope::Root, _) => true,
-        (_, None) => false,
-        (Scope::Place(p), Some(target)) => p == target,
-        (Scope::Group(g), Some(target)) => project
-            .config
-            .places
-            .get(target)
-            .is_some_and(|cfg| cfg.groups.iter().any(|group| group == g)),
-    }
+fn runtime_require_line() -> String {
+    let expr = luau::service_instance_expr(
+        constants::SERVICE_REPLICATED_STORAGE,
+        &[constants::GENERATED_RUNTIME_MODULE.to_string()],
+    );
+    format!("local Runtime = require({expr})\n\n")
 }
 
 fn endpoint_wire_id(net_mod: &NetModuleIr, ep_name: &str) -> String {
@@ -125,34 +167,33 @@ fn endpoint_wire_id(net_mod: &NetModuleIr, ep_name: &str) -> String {
 }
 
 fn build_proxy_module(net_mod: &NetModuleIr) -> String {
-    let mut out = format!(
-        "--!strict\n-- Generated by RoGrid. Do not edit manually.\n\nlocal Runtime = require(game:GetService(\"{}\").{}.{})\n\nlocal Net = {{}}\n\n",
-        constants::SERVICE_REPLICATED_STORAGE,
-        constants::ROGRID_SERVICE_FOLDER,
-        constants::GENERATED_RUNTIME_MODULE,
-    );
+    let mut out = String::from(luau::GENERATED_HEADER);
+    out.push_str(&runtime_require_line());
+    out.push_str("local Net = {}\n\n");
 
     for ep in &net_mod.endpoints {
-        let id = escape_luau_string(&endpoint_wire_id(net_mod, &ep.name));
+        let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
+        let mut target = String::from("Net");
+        luau::append_index(&mut target, &ep.name);
+
         match ep.direction {
             EndpointDirection::ClientToServer => match ep.kind() {
                 EndpointKind::Request => {
                     out.push_str(&format!(
-                        "Net.{} = Runtime.makeServerRequestCaller(\"{id}\")\n",
-                        ep.name
+                        "{target} = Runtime.makeServerRequestCaller(\"{id}\")\n"
                     ));
                 }
                 EndpointKind::Event => {
                     out.push_str(&format!(
-                        "Net.{} = Runtime.makeServerEventCaller(\"{id}\", {})\n",
-                        ep.name, ep.options.unreliable
+                        "{target} = Runtime.makeServerEventCaller(\"{id}\", {})\n",
+                        ep.options.unreliable
                     ));
                 }
             },
             EndpointDirection::ServerToClient => {
                 out.push_str(&format!(
-                    "Net.{} = Runtime.makeClientEventProxy(\"{id}\", {})\n",
-                    ep.name, ep.options.unreliable
+                    "{target} = Runtime.makeClientEventProxy(\"{id}\", {})\n",
+                    ep.options.unreliable
                 ));
             }
         }
@@ -166,17 +207,12 @@ fn build_server_boot(
     active_modules: &[(&ModuleIr, &NetModuleIr)],
     project: &ProjectIr,
     net_ir: &NetIr,
-    index: &crate::compiler::features::imports::resolve::ModuleIndex<'_>,
     is_multi_place: bool,
 ) -> String {
-    let mut out = format!(
-        "--!strict\n-- Generated by RoGrid. Do not edit manually.\n\nlocal Runtime = require(game:GetService(\"{}\").{}.{})\n\n",
-        constants::SERVICE_REPLICATED_STORAGE,
-        constants::ROGRID_SERVICE_FOLDER,
-        constants::GENERATED_RUNTIME_MODULE,
-    );
+    let mut out = String::from(luau::GENERATED_HEADER);
+    out.push_str(&runtime_require_line());
 
-    for (idx, (module, net_mod)) in active_modules.iter().enumerate() {
+    for (module, net_mod) in active_modules {
         let has_c2s = net_mod
             .endpoints
             .iter()
@@ -187,50 +223,46 @@ fn build_server_boot(
             .any(|ep| ep.direction == EndpointDirection::ServerToClient);
 
         if has_c2s {
-            let mod_var = format!("_m{idx}");
-            let req_expr = build_service_require_expr(
-                constants::SERVICE_SERVER_SCRIPT_SERVICE,
-                module,
-                is_multi_place,
-            );
-            out.push_str(&format!("local {mod_var} = require({req_expr})\n"));
+            let subpath = service_subpath(module, is_multi_place);
+            let logical = logical_key(&subpath);
+            let segments = path_segments(&logical);
+            let req_expr =
+                luau::service_instance_expr(constants::SERVICE_SERVER_SCRIPT_SERVICE, &segments);
+
+            // Wrap each module in `do ... end` so root-scope local usage stays O(1)
+            // and never hits Luau's 200-local-variable limit.
+            out.push_str("do\n");
+            out.push_str(&format!("\tlocal _m = require({req_expr})\n"));
 
             for ep in &net_mod.endpoints {
                 if ep.direction != EndpointDirection::ClientToServer {
                     continue;
                 }
 
-                let id = escape_luau_string(&endpoint_wire_id(net_mod, &ep.name));
-                let param_types: Vec<LuauType> = ep
-                    .params
-                    .iter()
-                    .skip(1)
-                    .map(|p| {
-                        p.ty.as_ref()
-                            .and_then(|e| {
-                                types::resolve_type(e, module, project, net_ir, index).ok()
-                            })
-                            .unwrap_or(LuauType::Nil)
-                    })
-                    .collect();
+                let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
+                let sig = types::resolve_endpoint_signature(ep, module, project, net_ir);
+                let param_types: Vec<LuauType> =
+                    sig.payload_params.into_iter().map(|(_, ty)| ty).collect();
                 let validator_src = validators::generate_args_validator(&param_types);
+
+                let mut handler_expr = String::from("_m");
+                luau::append_index(&mut handler_expr, &ep.name);
 
                 match ep.kind() {
                     EndpointKind::Request => {
                         out.push_str(&format!(
-                            "Runtime.registerServerRequest(\"{id}\", {validator_src}, {mod_var}.{})\n",
-                            ep.name
+                            "\tRuntime.registerServerRequest(\"{id}\", {validator_src}, {handler_expr})\n"
                         ));
                     }
                     EndpointKind::Event => {
                         out.push_str(&format!(
-                            "Runtime.registerServerEvent(\"{id}\", {}, {validator_src}, {mod_var}.{})\n",
-                            ep.options.unreliable, ep.name
+                            "\tRuntime.registerServerEvent(\"{id}\", {}, {validator_src}, {handler_expr})\n",
+                            ep.options.unreliable
                         ));
                     }
                 }
             }
-            out.push('\n');
+            out.push_str("end\n\n");
         }
 
         if has_s2c {
@@ -239,7 +271,7 @@ fn build_server_boot(
                 if ep.direction != EndpointDirection::ServerToClient {
                     continue;
                 }
-                let id = escape_luau_string(&endpoint_wire_id(net_mod, &ep.name));
+                let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
                 out.push_str(&format!(
                     "Runtime.ensureEvent(\"{id}\", {})\n",
                     ep.options.unreliable
@@ -253,14 +285,10 @@ fn build_server_boot(
 }
 
 fn build_client_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_place: bool) -> String {
-    let mut out = format!(
-        "--!strict\n-- Generated by RoGrid. Do not edit manually.\n\nlocal Runtime = require(game:GetService(\"{}\").{}.{})\n\n",
-        constants::SERVICE_REPLICATED_STORAGE,
-        constants::ROGRID_SERVICE_FOLDER,
-        constants::GENERATED_RUNTIME_MODULE,
-    );
+    let mut out = String::from(luau::GENERATED_HEADER);
+    out.push_str(&runtime_require_line());
 
-    for (idx, (module, net_mod)) in active_modules.iter().enumerate() {
+    for (module, net_mod) in active_modules {
         let has_s2c = net_mod
             .endpoints
             .iter()
@@ -269,74 +297,92 @@ fn build_client_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_plac
             continue;
         }
 
-        let mod_var = format!("_m{idx}");
         let subpath = service_subpath(module, is_multi_place);
         let logical = logical_key(&subpath);
-        let mut req_expr = String::from("script.Parent");
-        for comp in logical.components() {
-            if let std::path::Component::Normal(seg) = comp {
-                let s = seg.to_string_lossy();
-                req_expr.push_str(&format!(":WaitForChild(\"{}\")", escape_luau_string(&s)));
-            }
-        }
+        let segments = path_segments(&logical);
 
-        out.push_str(&format!("local {mod_var} = require({req_expr})\n"));
+        // `_Boot.client.luau` sits inside `StarterPlayerScripts/RoGrid/`, so Luau
+        // require-by-string (`require("./...")`) resolves sibling/nested client modules
+        // with full `--!strict` types.
+        let req_expr = if segments.is_empty() {
+            "script.Parent".to_string()
+        } else {
+            format!("\"./{}\"", luau::escape_string(&segments.join("/")))
+        };
+
+        out.push_str("do\n");
+        out.push_str(&format!("\tlocal _m = require({req_expr})\n"));
         for ep in &net_mod.endpoints {
             if ep.direction != EndpointDirection::ServerToClient {
                 continue;
             }
-            let id = escape_luau_string(&endpoint_wire_id(net_mod, &ep.name));
+            let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
+            let mut handler_expr = String::from("_m");
+            luau::append_index(&mut handler_expr, &ep.name);
             out.push_str(&format!(
-                "Runtime.registerClientEvent(\"{id}\", {}, {mod_var}.{})\n",
-                ep.options.unreliable, ep.name
+                "\tRuntime.registerClientEvent(\"{id}\", {}, {handler_expr})\n",
+                ep.options.unreliable
             ));
         }
-        out.push('\n');
+        out.push_str("end\n\n");
     }
 
     out
 }
 
-fn build_service_require_expr(service: &str, module: &ModuleIr, is_multi_place: bool) -> String {
-    let subpath = service_subpath(module, is_multi_place);
-    let logical = logical_key(&subpath);
-    let mut expr = format!(
-        "game:GetService(\"{service}\").{}",
-        constants::ROGRID_SERVICE_FOLDER
-    );
-    for comp in logical.components() {
-        if let std::path::Component::Normal(seg) = comp {
-            let s = seg.to_string_lossy();
-            if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && s.chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            {
-                expr.push('.');
-                expr.push_str(&s);
-            } else {
-                expr.push_str(&format!("[\"{}\"]", escape_luau_string(&s)));
-            }
-        }
-    }
-    expr
-}
-
 fn runtime_module_source() -> String {
+    let types_decl = rogrid_remote_types_decl();
+    let remote_sig = remote_export_signature();
     format!(
-        r#"--!strict
--- Generated by RoGrid. Do not edit manually.
-
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
+        r#"{header}local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("{replicated_storage}")
 local RunService = game:GetService("RunService")
 
-export type RemoteOptions = {{
-	{unreliable}: boolean?,
-	{await_opt}: boolean?,
-}}
-
+{types_decl}
 export type PlayerTarget = Player | {{ Player }}
+
+type RuntimeCheckFn = (...unknown) -> boolean
+type ErasedServerEventHandler = (Player, ...unknown) -> ()
+type ErasedServerRequestHandler = (Player, ...unknown) -> ...unknown
+type ErasedClientEventHandler = (...unknown) -> ()
+
+local handlerChecks: {{ [unknown]: {{ RuntimeCheckFn }} }} = {{}}
+
+local function normalizeChecks(checkOpt: unknown): {{ RuntimeCheckFn }}?
+	if typeof(checkOpt) == "function" then
+		return {{ checkOpt :: RuntimeCheckFn }}
+	elseif typeof(checkOpt) == "table" then
+		local tbl = checkOpt :: {{ [unknown]: unknown }}
+		local list: {{ RuntimeCheckFn }} = {{}}
+		local count = 0
+		for _ in tbl do
+			count += 1
+		end
+		for i = 1, count do
+			local fn = tbl[i]
+			if typeof(fn) ~= "function" then
+				error("RoGrid: `{check}` table must be a list of functions")
+			end
+			table.insert(list, fn :: RuntimeCheckFn)
+		end
+		return list
+	elseif checkOpt ~= nil then
+		error("RoGrid: `{check}` must be a function or list of functions")
+	end
+	return nil
+end
+
+local function runChecks(checks: {{ RuntimeCheckFn }}?, player: Player, ...: unknown): boolean
+	if checks == nil then
+		return true
+	end
+	for _, checkFn in checks do
+		if not checkFn(player, ...) then
+			return false
+		end
+	end
+	return true
+end
 
 local function getRemotesFolder(): Folder
 	local existing = ReplicatedStorage:FindFirstChild("{remotes_folder}")
@@ -390,61 +436,76 @@ local function ensureFunction(id: string): RemoteFunction
 	return waited
 end
 
-local function {remote}<T>(first: T | RemoteOptions, second: T?): T
+local function {remote}<A..., R...>(
+	first: ((A...) -> R...) | RemoteOptions<A...>,
+	second: ((A...) -> R...)?
+): (A...) -> R...
 	if second ~= nil then
+		local opts = first :: RemoteOptions<A...>
+		local checks = normalizeChecks(opts.{check})
+		if checks ~= nil and #checks > 0 then
+			handlerChecks[second] = checks
+		end
 		return second
 	end
-	return first :: T
+	return first :: (A...) -> R...
 end
 
-local function registerServerEvent(
+local function registerServerEvent<A...>(
 	id: string,
 	unreliable: boolean,
 	validator: (...unknown) -> boolean,
-	handler: (Player, ...unknown) -> ()
+	handler: (Player, A...) -> ()
 )
 	local ev = ensureEvent(id, unreliable)
+	local checks = handlerChecks[handler]
+	local erasedHandler = (handler :: unknown) :: ErasedServerEventHandler
+	local function onEvent(player: Player, ...: unknown)
+		if not validator(...) then
+			return
+		end
+		if not runChecks(checks, player, ...) then
+			return
+		end
+		erasedHandler(player, ...)
+	end
 	if ev:IsA("UnreliableRemoteEvent") then
-		ev.OnServerEvent:Connect(function(player: Player, ...: unknown)
-			if not validator(...) then
-				return
-			end
-			handler(player, ...)
-		end)
+		ev.OnServerEvent:Connect(onEvent)
 	elseif ev:IsA("RemoteEvent") then
-		ev.OnServerEvent:Connect(function(player: Player, ...: unknown)
-			if not validator(...) then
-				return
-			end
-			handler(player, ...)
-		end)
+		ev.OnServerEvent:Connect(onEvent)
 	end
 end
 
-local function registerServerRequest(
+local function registerServerRequest<A..., R...>(
 	id: string,
 	validator: (...unknown) -> boolean,
-	handler: (Player, ...unknown) -> ...unknown
+	handler: (Player, A...) -> R...
 )
 	local fn = ensureFunction(id)
+	local checks = handlerChecks[handler]
+	local erasedHandler = (handler :: unknown) :: ErasedServerRequestHandler
 	fn.OnServerInvoke = function(player: Player, ...: unknown): ...unknown
 		if not validator(...) then
 			error("RoGrid: invalid arguments for " .. id)
 		end
-		return handler(player, ...)
+		if not runChecks(checks, player, ...) then
+			error("RoGrid: check failed for " .. id)
+		end
+		return erasedHandler(player, ...)
 	end
 end
 
-local function registerClientEvent(
+local function registerClientEvent<A...>(
 	id: string,
 	unreliable: boolean,
-	handler: (...unknown) -> ()
+	handler: (A...) -> ()
 )
 	local ev = ensureEvent(id, unreliable)
+	local erasedHandler = (handler :: unknown) :: ErasedClientEventHandler
 	if ev:IsA("UnreliableRemoteEvent") then
-		ev.OnClientEvent:Connect(handler)
+		ev.OnClientEvent:Connect(erasedHandler)
 	elseif ev:IsA("RemoteEvent") then
-		ev.OnClientEvent:Connect(handler)
+		ev.OnClientEvent:Connect(erasedHandler)
 	end
 end
 
@@ -514,7 +575,7 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 end
 
 return {{
-	{remote} = {remote} :: (<T>(handler: T) -> T) & (<T>(options: RemoteOptions, handler: T) -> T),
+	{remote} = {remote} :: {remote_sig},
 	ensureEvent = ensureEvent,
 	registerServerEvent = registerServerEvent,
 	registerServerRequest = registerServerRequest,
@@ -524,8 +585,9 @@ return {{
 	makeClientEventProxy = makeClientEventProxy,
 }}
 "#,
-        unreliable = constants::NET_OPT_UNRELIABLE,
-        await_opt = constants::NET_OPT_AWAIT,
+        header = luau::GENERATED_HEADER,
+        replicated_storage = constants::SERVICE_REPLICATED_STORAGE,
+        check = constants::NET_OPT_CHECK,
         remote = constants::NET_METHOD_REMOTE,
         remotes_folder = constants::ROBLOX_REMOTES_FOLDER,
     )

@@ -1,46 +1,11 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
+use std::fs;
+
+use common::{TempDir, write_file};
 use rogrid::compiler::{CompileOptions, compile};
 use rogrid::constants;
 use serde_json::Value;
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rogrid-imports-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-}
 
 #[test]
 fn single_place_emits_luaurc_rojo_project_and_rewritten_sources() {
@@ -322,4 +287,28 @@ local _d = require("@shared/Missing")
     assert_eq!(counts.get(constants::DIAG_IMPORT_CROSS_REALM), Some(&4));
     // gameplay->arena (1) + root->lobby (1) + lobby->arena (1) + lobby->gameplay (1) = 4
     assert_eq!(counts.get(constants::DIAG_IMPORT_CROSS_PLACE), Some(&4));
+}
+
+#[test]
+fn reports_duplicate_logical_module_key_collision() {
+    let dir = TempDir::new("dup-logical-key");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"dup-key\"\n",
+    );
+    write_file(&dir.path().join("src/shared/Foo.luau"), "return {}\n");
+    write_file(&dir.path().join("src/shared/Foo/init.luau"), "return {}\n");
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: None,
+    })
+    .unwrap();
+    assert!(out.diagnostics.has_errors());
+    assert!(
+        out.diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_IMPORT_DUPLICATE_MODULE)
+    );
 }

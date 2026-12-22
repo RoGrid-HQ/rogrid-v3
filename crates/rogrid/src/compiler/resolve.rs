@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::compiler::ir::{ModuleIr, ProjectIr, Realm, Scope, VirtualModule};
+use crate::compiler::layout::{is_init_file, logical_key};
 use crate::config::ProjectConfig;
 use crate::constants;
 
@@ -25,34 +26,47 @@ pub struct ResolveError {
     pub message: String,
 }
 
-/// Lookup index built once per validation/codegen pass from `ProjectIr.modules`.
-pub struct ModuleIndex<'a> {
-    /// Maps normalized logical module key (without `.luau`, `/init.luau` collapsed to parent dir)
-    /// relative to project root -> index into `ProjectIr.modules`.
+/// Feature-agnostic module lookup index built once after Stage 2 (`extract`).
+#[derive(Debug, Default)]
+pub struct ModuleIndex {
+    /// Normalized logical module key relative to project root -> index into `ProjectIr.modules`.
     by_project_key: HashMap<PathBuf, usize>,
-    /// Maps `(Scope, Realm, logical_module_key)` -> index into `ProjectIr.modules`.
+    /// `(Scope, Realm, logical_module_key)` -> index into `ProjectIr.modules`.
     by_scoped_key: HashMap<(Scope, Realm, PathBuf), usize>,
-    modules: &'a [ModuleIr],
+    /// Pairs of `(first_idx, duplicate_idx)` that resolved to the same logical key
+    /// (e.g. `Foo.luau` alongside `Foo/init.luau`).
+    duplicates: Vec<(usize, usize)>,
 }
 
-impl<'a> ModuleIndex<'a> {
-    pub fn build(modules: &'a [ModuleIr]) -> Self {
+impl ModuleIndex {
+    pub fn build(modules: &[ModuleIr]) -> Self {
         let mut by_project_key = HashMap::with_capacity(modules.len());
         let mut by_scoped_key = HashMap::with_capacity(modules.len());
+        let mut duplicates = Vec::new();
 
         for (idx, module) in modules.iter().enumerate() {
             let project_key = logical_key(&module.relative_path);
-            by_project_key.insert(project_key, idx);
+            if let Some(&first_idx) = by_project_key.get(&project_key) {
+                duplicates.push((first_idx, idx));
+            } else {
+                by_project_key.insert(project_key, idx);
+            }
 
             let scoped_key = logical_key(&module.module_path);
-            by_scoped_key.insert((module.scope.clone(), module.realm, scoped_key), idx);
+            by_scoped_key
+                .entry((module.scope.clone(), module.realm, scoped_key))
+                .or_insert(idx);
         }
 
         Self {
             by_project_key,
             by_scoped_key,
-            modules,
+            duplicates,
         }
+    }
+
+    pub fn duplicates(&self) -> &[(usize, usize)] {
+        &self.duplicates
     }
 
     pub fn resolve<'p>(
@@ -89,7 +103,7 @@ impl<'a> ModuleIndex<'a> {
             });
         };
 
-        let target = &self.modules[target_idx];
+        let target = &project.modules[target_idx];
         check_scope_access(
             importer,
             &target.scope,
@@ -114,12 +128,13 @@ impl<'a> ModuleIndex<'a> {
         };
 
         // `@self/...` resolves children of an `init.luau` module.
-        if alias == "self" {
+        if alias == constants::ALIAS_SELF {
             if !is_init_file(&importer.relative_path) {
                 return Err(ResolveError {
                     kind: ResolveErrorKind::NotFound,
                     message: format!(
-                        "`{raw_target}` uses `@self`, which is only valid inside an `{}` module",
+                        "`{raw_target}` uses `@{}`, which is only valid inside an `{}` module",
+                        constants::ALIAS_SELF,
                         constants::LUAU_INIT_FILE
                     ),
                 });
@@ -148,8 +163,7 @@ impl<'a> ModuleIndex<'a> {
         }
 
         // Group alias: `@<group>/<realm>/...`
-        let referenced_groups = config.referenced_groups();
-        if referenced_groups.contains(alias) {
+        if config.is_referenced_group(alias) {
             return self.resolve_scoped_realm_alias(
                 Scope::Group(alias.to_string()),
                 remainder,
@@ -334,23 +348,8 @@ fn check_realm_access(importer: &ModuleIr, target: &ModuleIr) -> Result<(), Reso
     Ok(())
 }
 
-pub fn is_init_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == constants::LUAU_INIT_FILE)
-}
-
-/// Converts `a/b/Foo.luau` -> `a/b/Foo` and `a/b/init.luau` -> `a/b`.
-pub fn logical_key(path: &Path) -> PathBuf {
-    if is_init_file(path) {
-        return path.parent().unwrap_or(Path::new("")).to_path_buf();
-    }
-    path.with_extension("")
-}
-
 fn strip_luau_ext(s: &str) -> &str {
-    let suffix = format!(".{}", constants::LUAU_EXTENSION);
-    s.strip_suffix(&suffix).unwrap_or(s)
+    s.strip_suffix(constants::LUAU_DOT_EXTENSION).unwrap_or(s)
 }
 
 fn normalize_path(path: &Path) -> Option<PathBuf> {
@@ -380,8 +379,4 @@ pub fn diagnostic_code(kind: ResolveErrorKind) -> &'static str {
         ResolveErrorKind::CrossRealm => constants::DIAG_IMPORT_CROSS_REALM,
         ResolveErrorKind::CrossPlace => constants::DIAG_IMPORT_CROSS_PLACE,
     }
-}
-
-pub fn build_index(project: &ProjectIr) -> ModuleIndex<'_> {
-    ModuleIndex::build(&project.modules)
 }

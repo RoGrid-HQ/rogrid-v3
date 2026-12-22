@@ -1,20 +1,66 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::compiler::features::imports::resolve::{self, ModuleIndex, ResolvedTarget};
-use crate::compiler::features::net::ir::{LuauType, NetIr, RobloxType, TypeExpr};
+use crate::compiler::features::net::ir::{
+    EndpointDirection, EndpointIr, LuauType, NetIr, RobloxType, TypeExpr,
+};
 use crate::compiler::ir::{ModuleIr, ProjectIr};
+use crate::compiler::resolve::ResolvedTarget;
 use crate::constants;
+
+pub struct ResolvedSignature {
+    /// Payload parameters (`player` stripped on Client -> Server endpoints).
+    pub payload_params: Vec<(String, LuauType)>,
+    pub return_types: Vec<LuauType>,
+}
+
+/// Resolves an endpoint's validated payload parameter and return types once for codegen/stubs.
+pub fn resolve_endpoint_signature(
+    ep: &EndpointIr,
+    module: &ModuleIr,
+    project: &ProjectIr,
+    net_ir: &NetIr,
+) -> ResolvedSignature {
+    let skip = usize::from(ep.direction == EndpointDirection::ClientToServer);
+    let payload_params = ep
+        .params
+        .iter()
+        .skip(skip)
+        .map(|p| {
+            let ty =
+                p.ty.as_ref()
+                    .map(|e| {
+                        resolve_type(e, module, project, net_ir)
+                            .expect("endpoint parameter type was validated in Stage 3")
+                    })
+                    .expect("endpoint parameter annotation was validated in Stage 3");
+            (p.name.clone(), ty)
+        })
+        .collect();
+
+    let return_types = ep
+        .return_types
+        .iter()
+        .map(|e| {
+            resolve_type(e, module, project, net_ir)
+                .expect("endpoint return type was validated in Stage 3")
+        })
+        .collect();
+
+    ResolvedSignature {
+        payload_params,
+        return_types,
+    }
+}
 
 pub fn resolve_type(
     expr: &TypeExpr,
     module: &ModuleIr,
     project: &ProjectIr,
     net_ir: &NetIr,
-    index: &ModuleIndex<'_>,
 ) -> Result<LuauType, String> {
     let mut visiting = BTreeSet::new();
-    resolve_inner(expr, module, project, net_ir, index, &mut visiting, 0)
+    resolve_inner(expr, module, project, net_ir, &mut visiting, 0)
 }
 
 fn resolve_inner(
@@ -22,8 +68,7 @@ fn resolve_inner(
     module: &ModuleIr,
     project: &ProjectIr,
     net_ir: &NetIr,
-    index: &ModuleIndex<'_>,
-    visiting: &mut BTreeSet<(String, String)>,
+    visiting: &mut BTreeSet<(PathBuf, String)>,
     depth: usize,
 ) -> Result<LuauType, String> {
     if depth > constants::MAX_TYPE_RESOLUTION_DEPTH {
@@ -43,7 +88,6 @@ fn resolve_inner(
             module,
             project,
             net_ir,
-            index,
             visiting,
             depth,
         ),
@@ -52,16 +96,8 @@ fn resolve_inner(
             let mut has_nil = false;
 
             for ty in types {
-                let item = resolve_inner(ty, module, project, net_ir, index, visiting, depth + 1)?;
-                match item {
-                    LuauType::Nil => has_nil = true,
-                    LuauType::Optional(inner) => {
-                        has_nil = true;
-                        resolved.push(*inner);
-                    }
-                    LuauType::Union(nested) => resolved.extend(nested),
-                    other => resolved.push(other),
-                }
+                let item = resolve_inner(ty, module, project, net_ir, visiting, depth + 1)?;
+                push_union_item(item, &mut resolved, &mut has_nil);
             }
 
             if resolved.is_empty() {
@@ -81,16 +117,22 @@ fn resolve_inner(
             }
         }
         TypeExpr::Intersection { types, .. } => {
-            let mut merged_fields = Vec::new();
+            let mut merged_fields: Vec<(String, LuauType)> = Vec::new();
             for ty in types {
-                let item = resolve_inner(ty, module, project, net_ir, index, visiting, depth + 1)?;
+                let item = resolve_inner(ty, module, project, net_ir, visiting, depth + 1)?;
                 match item {
                     LuauType::Record(fields) => {
                         for (k, v) in fields {
                             if let Some((_, existing)) =
-                                merged_fields.iter_mut().find(|(ek, _)| ek == &k)
+                                merged_fields.iter().find(|(ek, _)| ek == &k)
                             {
-                                *existing = v;
+                                if existing != &v {
+                                    return Err(format!(
+                                        "conflicting field `{k}` in record intersection (`{}` vs `{}`)",
+                                        existing.to_luau_type(),
+                                        v.to_luau_type()
+                                    ));
+                                }
                             } else {
                                 merged_fields.push((k, v));
                             }
@@ -110,25 +152,9 @@ fn resolve_inner(
             if props.is_empty()
                 && let Some(idx) = indexer
             {
-                let (key_expr, val_expr, _) = idx.as_ref();
-                let key = resolve_inner(
-                    key_expr,
-                    module,
-                    project,
-                    net_ir,
-                    index,
-                    visiting,
-                    depth + 1,
-                )?;
-                let value = resolve_inner(
-                    val_expr,
-                    module,
-                    project,
-                    net_ir,
-                    index,
-                    visiting,
-                    depth + 1,
-                )?;
+                let (key_expr, val_expr) = idx.as_ref();
+                let key = resolve_inner(key_expr, module, project, net_ir, visiting, depth + 1)?;
+                let value = resolve_inner(val_expr, module, project, net_ir, visiting, depth + 1)?;
                 if key == LuauType::Number {
                     return Ok(LuauType::Array(Box::new(value)));
                 }
@@ -146,16 +172,9 @@ fn resolve_inner(
             }
 
             let mut fields = Vec::with_capacity(props.len());
-            for (name, prop_expr, _) in props {
-                let prop_ty = resolve_inner(
-                    prop_expr,
-                    module,
-                    project,
-                    net_ir,
-                    index,
-                    visiting,
-                    depth + 1,
-                )?;
+            for (name, prop_expr) in props {
+                let prop_ty =
+                    resolve_inner(prop_expr, module, project, net_ir, visiting, depth + 1)?;
                 fields.push((name.clone(), prop_ty));
             }
             Ok(LuauType::Record(fields))
@@ -163,15 +182,29 @@ fn resolve_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn push_union_item(item: LuauType, out: &mut Vec<LuauType>, has_nil: &mut bool) {
+    match item {
+        LuauType::Nil => *has_nil = true,
+        LuauType::Optional(inner) => {
+            *has_nil = true;
+            push_union_item(*inner, out, has_nil);
+        }
+        LuauType::Union(nested) => {
+            for sub in nested {
+                push_union_item(sub, out, has_nil);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
 fn resolve_reference(
     prefix: Option<&str>,
     name: &str,
     module: &ModuleIr,
     project: &ProjectIr,
     net_ir: &NetIr,
-    index: &ModuleIndex<'_>,
-    visiting: &mut BTreeSet<(String, String)>,
+    visiting: &mut BTreeSet<(PathBuf, String)>,
     depth: usize,
 ) -> Result<LuauType, String> {
     if let Some(module_binding) = prefix {
@@ -185,7 +218,7 @@ fn resolve_reference(
             ));
         };
 
-        let target_idx = match index.resolve(module, target_req, project) {
+        let target_idx = match project.resolve_module(module, target_req) {
             Ok(ResolvedTarget::Module(idx)) => idx,
             _ => {
                 return Err(format!(
@@ -220,7 +253,6 @@ fn resolve_reference(
             target_mod,
             project,
             net_ir,
-            index,
             visiting,
             depth,
         );
@@ -250,7 +282,6 @@ fn resolve_reference(
             module,
             project,
             net_ir,
-            index,
             visiting,
             depth,
         );
@@ -267,29 +298,16 @@ fn expand_alias(
     owner_module: &ModuleIr,
     project: &ProjectIr,
     net_ir: &NetIr,
-    index: &ModuleIndex<'_>,
-    visiting: &mut BTreeSet<(String, String)>,
+    visiting: &mut BTreeSet<(PathBuf, String)>,
     depth: usize,
 ) -> Result<LuauType, String> {
-    let key = (owner_path.display().to_string(), name.to_string());
+    let key = (owner_path.to_path_buf(), name.to_string());
     if !visiting.insert(key.clone()) {
         return Err(format!(
             "cyclic type alias `{name}` is not supported on network boundaries"
         ));
     }
-    let result = resolve_inner(
-        ty,
-        owner_module,
-        project,
-        net_ir,
-        index,
-        visiting,
-        depth + 1,
-    );
+    let result = resolve_inner(ty, owner_module, project, net_ir, visiting, depth + 1);
     visiting.remove(&key);
     result
-}
-
-pub fn build_index(project: &ProjectIr) -> ModuleIndex<'_> {
-    resolve::build_index(project)
 }
