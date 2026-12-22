@@ -113,16 +113,6 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
                     diagnostics,
                 );
             }
-            constants::STATE_METHOD_SHOW_ALL | constants::STATE_METHOD_HIDE_ALL => {
-                validate_visibility_call(
-                    call,
-                    file.source.realm,
-                    &file.source.relative_path,
-                    1,
-                    2,
-                    diagnostics,
-                );
-            }
             _ => {}
         }
     }

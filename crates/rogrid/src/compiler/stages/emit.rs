@@ -1,8 +1,13 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
+
+use serde::{Deserialize, Serialize};
 
 use crate::compiler::ir::EmitPlan;
+use crate::compiler::layout::display_forward_slashes;
+use crate::constants;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EmitSummary {
@@ -11,9 +16,22 @@ pub struct EmitSummary {
     pub removed: usize,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct OutManifest {
+    #[serde(default)]
+    external_files: BTreeSet<String>,
+}
+
 /// Writes `EmitPlan` entries under `out_dir`, skipping unchanged files, and prunes
-/// stale generated files under `out_dir.join(managed_out_dir)` no longer in `plan`.
+/// stale generated files under `out_dir.join(managed_out_dir)` plus stale external
+/// files (such as `.luaurc` files) previously created by RoGrid.
 pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Result<EmitSummary> {
+    let managed_root = out_dir.join(managed_out_dir);
+    let manifest_rel = managed_out_dir.join(constants::OUT_MANIFEST_FILE_NAME);
+    let manifest_path = out_dir.join(&manifest_rel);
+
+    let prev_manifest = verify_and_load_manifest(&managed_root, &manifest_path, managed_out_dir)?;
+
     let mut summary = EmitSummary::default();
 
     for (relative_path, contents) in plan.files() {
@@ -34,17 +52,106 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
         summary.written += 1;
     }
 
-    let managed_root = out_dir.join(managed_out_dir);
+    let current_external: BTreeSet<String> = plan
+        .files()
+        .keys()
+        .filter(|rel| !rel.starts_with(managed_out_dir))
+        .map(|rel| display_forward_slashes(rel))
+        .collect();
+
+    fs::create_dir_all(&managed_root)?;
+    let manifest = OutManifest {
+        external_files: current_external.clone(),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|err| io::Error::other(format!("serialize manifest: {err}")))?
+        + "\n";
+    if fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest_json.as_str()) {
+        fs::write(&manifest_path, manifest_json)?;
+    }
+
     if managed_root.is_dir() {
-        prune_stale_entries(&managed_root, out_dir, plan, &mut summary)?;
+        prune_stale_entries(&managed_root, out_dir, &manifest_rel, plan, &mut summary)?;
+    }
+
+    for stale_rel in prev_manifest.external_files.difference(&current_external) {
+        let rel_path = Path::new(stale_rel);
+        if !is_safe_relative_path(rel_path) {
+            continue;
+        }
+        let stale_path = out_dir.join(rel_path);
+        if stale_path.is_file() {
+            fs::remove_file(&stale_path)?;
+            summary.removed += 1;
+        }
     }
 
     Ok(summary)
 }
 
+fn verify_and_load_manifest(
+    managed_root: &Path,
+    manifest_path: &Path,
+    managed_out_dir: &Path,
+) -> io::Result<OutManifest> {
+    if !managed_root.exists() {
+        return Ok(OutManifest::default());
+    }
+
+    if !managed_root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write to `{}`: path exists and is not a directory",
+                display_forward_slashes(managed_out_dir)
+            ),
+        ));
+    }
+
+    if manifest_path.is_file() {
+        let raw = fs::read_to_string(manifest_path)?;
+        return serde_json::from_str(&raw).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to parse RoGrid manifest `{}`: {err}",
+                    display_forward_slashes(
+                        &managed_out_dir.join(constants::OUT_MANIFEST_FILE_NAME)
+                    )
+                ),
+            )
+        });
+    }
+
+    let is_empty = fs::read_dir(managed_root)?.next().is_none();
+    if !is_empty {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write to `{}`: directory is not empty and was not created by RoGrid",
+                display_forward_slashes(managed_out_dir)
+            ),
+        ));
+    }
+
+    Ok(OutManifest::default())
+}
+
+fn is_safe_relative_path(path: &Path) -> bool {
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
 fn prune_stale_entries(
     dir: &Path,
     out_dir: &Path,
+    manifest_rel: &Path,
     plan: &EmitPlan,
     summary: &mut EmitSummary,
 ) -> io::Result<bool> {
@@ -56,7 +163,7 @@ fn prune_stale_entries(
         let file_type = entry.file_type()?;
 
         if file_type.is_dir() {
-            if prune_stale_entries(&path, out_dir, plan, summary)? {
+            if prune_stale_entries(&path, out_dir, manifest_rel, plan, summary)? {
                 has_remaining = true;
             } else {
                 fs::remove_dir(&path)?;
@@ -65,7 +172,9 @@ fn prune_stale_entries(
             let rel = path
                 .strip_prefix(out_dir)
                 .expect("managed entry must reside under out_dir");
-            if !plan.files().contains_key(rel) {
+            if rel == manifest_rel {
+                has_remaining = true;
+            } else if !plan.files().contains_key(rel) {
                 fs::remove_file(&path)?;
                 summary.removed += 1;
             } else {

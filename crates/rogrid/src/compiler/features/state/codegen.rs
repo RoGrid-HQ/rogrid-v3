@@ -3,7 +3,8 @@ use std::path::Path;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::StateIr;
 use crate::compiler::features::state::stubs;
-use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr};
+use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Realm};
+use crate::compiler::layout::realm_rogrid_dir;
 use crate::compiler::luau;
 use crate::constants;
 
@@ -54,14 +55,11 @@ fn emit_place_state_runtime(
     }
 
     // 1. Emit shared `_StateRuntime.luau` into ReplicatedStorage/RoGrid/_StateRuntime.luau
-    let runtime_path = out_dir
-        .join(constants::SERVICE_REPLICATED_STORAGE)
-        .join(constants::ROGRID_SERVICE_FOLDER)
-        .join(format!(
-            "{}.{}",
-            constants::GENERATED_STATE_RUNTIME_MODULE,
-            constants::LUAU_EXTENSION
-        ));
+    let runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
+        "{}.{}",
+        constants::GENERATED_STATE_RUNTIME_MODULE,
+        constants::LUAU_EXTENSION
+    ));
     emit_plan.insert(runtime_path, state_runtime_source());
 
     if active_decl_modules.is_empty() {
@@ -69,21 +67,16 @@ fn emit_place_state_runtime(
     }
 
     // 2. Emit `_StateBoot.server.luau` (loads server state modules & starts Heartbeat replication)
-    let server_boot_path = out_dir
-        .join(constants::SERVICE_SERVER_SCRIPT_SERVICE)
-        .join(constants::ROGRID_SERVICE_FOLDER)
-        .join(constants::GENERATED_STATE_SERVER_BOOT_FILE);
+    let server_boot_path =
+        realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_STATE_SERVER_BOOT_FILE);
     emit_plan.insert(
         server_boot_path,
         build_server_boot(&active_decl_modules, is_multi_place),
     );
 
     // 3. Emit `_StateBoot.client.luau` (connects client sync listener & requests initial snapshot)
-    let client_boot_path = out_dir
-        .join(constants::SERVICE_STARTER_PLAYER)
-        .join(constants::SERVICE_STARTER_PLAYER_SCRIPTS)
-        .join(constants::ROGRID_SERVICE_FOLDER)
-        .join(constants::GENERATED_STATE_CLIENT_BOOT_FILE);
+    let client_boot_path =
+        realm_rogrid_dir(&out_dir, Realm::Client).join(constants::GENERATED_STATE_CLIENT_BOOT_FILE);
     emit_plan.insert(client_boot_path, build_client_boot());
 }
 
@@ -123,17 +116,18 @@ fn build_client_boot() -> String {
 
 fn state_runtime_source() -> String {
     let types_decl = stubs::rogrid_state_types_decl();
+    let remotes_folder_fn = luau::remotes_folder_helper_fn();
     format!(
-        r##"{header}local Players = game:GetService("Players")
+        r##"{header}local Players = game:GetService("{players_service}")
 local ReplicatedStorage = game:GetService("{replicated_storage}")
-local RunService = game:GetService("RunService")
+local RunService = game:GetService("{run_service}")
 
 {types_decl}
 local DELETE_TOKEN = "{delete_token}"
 local MAP_TAG = "{map_tag}"
 
 type ViewerSet = {{
-	showAll: boolean,
+	defaultPublic: boolean,
 	players: {{ [Player]: boolean }},
 	teams: {{ [Team]: boolean }},
 	excludedPlayers: {{ [Player]: boolean }},
@@ -320,7 +314,10 @@ local function decodeWire(value: unknown): unknown
 	if tbl[MAP_TAG] == true and typeof(tbl.entries) == "table" then
 		local out: {{ [unknown]: unknown }} = {{}}
 		for _, pair in tbl.entries :: {{ {{ unknown }} }} do
-			out[pair[1]] = decodeWire(pair[2])
+			local key = pair[1]
+			if key ~= nil then
+				out[key] = decodeWire(pair[2])
+			end
 		end
 		return out
 	end
@@ -358,9 +355,9 @@ local function applyPatch(prev: unknown, patch: unknown): unknown
 	return deepFreeze(nextTbl)
 end
 
-local function makeViewerSet(defaultShowAll: boolean): ViewerSet
+local function makeViewerSet(defaultPublic: boolean): ViewerSet
 	return {{
-		showAll = defaultShowAll,
+		defaultPublic = defaultPublic,
 		players = {{}},
 		teams = {{}},
 		excludedPlayers = {{}},
@@ -368,35 +365,35 @@ local function makeViewerSet(defaultShowAll: boolean): ViewerSet
 	}}
 end
 
+local function isViewerSetEmpty(viewers: ViewerSet): boolean
+	return next(viewers.players) == nil
+		and next(viewers.teams) == nil
+		and next(viewers.excludedPlayers) == nil
+		and next(viewers.excludedTeams) == nil
+end
+
 local function canView(viewers: ViewerSet, player: Player): boolean
 	local team = player.Team
+	if viewers.defaultPublic then
+		if viewers.excludedPlayers[player] then
+			return false
+		end
+		if team ~= nil and viewers.excludedTeams[team] then
+			return false
+		end
+		return true
+	end
 	if team ~= nil and viewers.teams[team] then
 		return true
 	end
-	if viewers.players[player] then
-		return true
-	end
-	if not viewers.showAll then
-		return false
-	end
-	if viewers.excludedPlayers[player] then
-		return false
-	end
-	if team ~= nil and viewers.excludedTeams[team] then
-		return false
-	end
-	return true
+	return viewers.players[player] == true
 end
 
 local function setPlayerAccess(viewers: ViewerSet, player: Player, allow: boolean)
-	if allow then
-		viewers.players[player] = true
-		viewers.excludedPlayers[player] = nil
+	if viewers.defaultPublic then
+		viewers.excludedPlayers[player] = if allow then nil else true
 	else
-		viewers.players[player] = nil
-		if viewers.showAll then
-			viewers.excludedPlayers[player] = true
-		end
+		viewers.players[player] = if allow then true else nil
 	end
 end
 
@@ -405,14 +402,10 @@ local function applyViewerChange(viewers: ViewerSet, target: ViewerTarget, allow
 		if target:IsA("Player") then
 			setPlayerAccess(viewers, target, allow)
 		elseif target:IsA("Team") then
-			if allow then
-				viewers.teams[target] = true
-				viewers.excludedTeams[target] = nil
+			if viewers.defaultPublic then
+				viewers.excludedTeams[target] = if allow then nil else true
 			else
-				viewers.teams[target] = nil
-				if viewers.showAll then
-					viewers.excludedTeams[target] = true
-				end
+				viewers.teams[target] = if allow then true else nil
 			end
 		else
 			error("RoGrid: state viewer target must be a Player, {{ Player }}, or Team")
@@ -430,21 +423,7 @@ local function applyViewerChange(viewers: ViewerSet, target: ViewerTarget, allow
 	end
 end
 
-local function getRemotesFolder(): Folder
-	local existing = ReplicatedStorage:FindFirstChild("{remotes_folder}")
-	if existing and existing:IsA("Folder") then
-		return existing
-	end
-	if RunService:IsServer() then
-		local folder = Instance.new("Folder")
-		folder.Name = "{remotes_folder}"
-		folder.Parent = ReplicatedStorage
-		return folder
-	end
-	local waited = ReplicatedStorage:WaitForChild("{remotes_folder}")
-	assert(waited:IsA("Folder"), "RoGrid: expected {remotes_folder} to be a Folder")
-	return waited
-end
+{remotes_folder_fn}
 
 local function ensureStateRemote(): RemoteEvent
 	local folder = getRemotesFolder()
@@ -643,52 +622,15 @@ local function setVisibility(
 		assert(map ~= nil, "RoGrid: missing dict key viewers")
 		local viewers = map[second]
 		if viewers == nil then
-			if not allow and not store.public then
+			if allow == store.public then
 				return
 			end
 			viewers = makeViewerSet(store.public)
 			map[second] = viewers
 		end
 		applyViewerChange(viewers, third, allow)
-	else
-		error("RoGrid: `State." .. methodName .. "` only supports `global` and `dict` states")
-	end
-end
-
-local function setVisibilityAll(handle: unknown, key: DictKey?, allow: boolean, methodName: string)
-	assertServer(methodName)
-	local store = getStoreForVisibility(handle, methodName)
-	if store.kind == "global" then
-		if key ~= nil then
-			error("RoGrid: `State." .. methodName .. "` on a global state takes `(store)` without a key")
-		end
-		local viewers = store.globalViewers
-		assert(viewers ~= nil, "RoGrid: missing global viewers")
-		viewers.showAll = allow
-		table.clear(viewers.excludedPlayers)
-		table.clear(viewers.excludedTeams)
-		if not allow then
-			table.clear(viewers.players)
-			table.clear(viewers.teams)
-		end
-	elseif store.kind == "dict" then
-		if key == nil then
-			error("RoGrid: `State." .. methodName .. "` on a dict requires `(dict, key)`")
-		end
-		local map = store.keyViewers
-		assert(map ~= nil, "RoGrid: missing dict key viewers")
-		if allow then
-			local viewers = map[key]
-			if viewers == nil then
-				viewers = makeViewerSet(true)
-				map[key] = viewers
-			else
-				viewers.showAll = true
-				table.clear(viewers.excludedPlayers)
-				table.clear(viewers.excludedTeams)
-			end
-		else
-			map[key] = makeViewerSet(false)
+		if isViewerSetEmpty(viewers) then
+			map[second] = nil
 		end
 	else
 		error("RoGrid: `State." .. methodName .. "` only supports `global` and `dict` states")
@@ -701,14 +643,6 @@ end
 
 local function {hide}(store: unknown, second: ViewerTarget | DictKey, third: ViewerTarget?)
 	setVisibility(store, second, third, false, "{hide}")
-end
-
-local function {show_all}(store: unknown, key: DictKey?)
-	setVisibilityAll(store, key, true, "{show_all}")
-end
-
-local function {hide_all}(store: unknown, key: DictKey?)
-	setVisibilityAll(store, key, false, "{hide_all}")
 end
 
 local function diffSingleStore(
@@ -825,8 +759,15 @@ local function collectPlayerDelta(player: Player): {{ [string]: unknown }}?
 			for key in entry.rows do
 				if backing[key] == nil then
 					entry.rows[key] = nil
-					keyedDelta[key] = DELETE_TOKEN
-					hasKeyedChange = true
+					-- Disconnected Player instances serialize as nil over RemoteEvents;
+					-- clients remove leaving players directly via `Players.PlayerRemoving`.
+					local isDisconnectedPlayer = typeof(key) == "Instance"
+						and (key :: Instance):IsA("Player")
+						and (key :: Instance).Parent == nil
+					if not isDisconnectedPlayer then
+						keyedDelta[key] = DELETE_TOKEN
+						hasKeyedChange = true
+					end
 				end
 			end
 
@@ -842,19 +783,6 @@ local function collectPlayerDelta(player: Player): {{ [string]: unknown }}?
 	return packet
 end
 
-local function flushReplication(remote: RemoteEvent)
-	for player in subscribedPlayers do
-		if player.Parent == nil then
-			subscribedPlayers[player] = nil
-		else
-			local packet = collectPlayerDelta(player)
-			if packet ~= nil then
-				remote:FireClient(player, encodeWire(packet))
-			end
-		end
-	end
-end
-
 local function cleanupPlayer(player: Player)
 	subscribedPlayers[player] = nil
 	for _, store in storesByName do
@@ -863,9 +791,21 @@ local function cleanupPlayer(player: Player)
 			store.globalViewers.excludedPlayers[player] = nil
 		end
 		if store.keyViewers ~= nil then
-			for _, kv in store.keyViewers do
+			local emptyKeys: {{ unknown }}? = nil
+			for key, kv in store.keyViewers do
 				kv.players[player] = nil
 				kv.excludedPlayers[player] = nil
+				if isViewerSetEmpty(kv) then
+					if emptyKeys == nil then
+						emptyKeys = {{}}
+					end
+					table.insert(emptyKeys :: {{ unknown }}, key)
+				end
+			end
+			if emptyKeys ~= nil then
+				for _, key in emptyKeys do
+					store.keyViewers[key] = nil
+				end
 			end
 		end
 		if store.globalSent ~= nil then
@@ -889,6 +829,28 @@ local function cleanupPlayer(player: Player)
 			end
 		end
 	end)
+end
+
+local function flushReplication(remote: RemoteEvent)
+	local disconnected: {{ Player }}? = nil
+	for player in subscribedPlayers do
+		if player.Parent == nil then
+			if disconnected == nil then
+				disconnected = {{}}
+			end
+			table.insert(disconnected :: {{ Player }}, player)
+		else
+			local packet = collectPlayerDelta(player)
+			if packet ~= nil then
+				remote:FireClient(player, encodeWire(packet))
+			end
+		end
+	end
+	if disconnected ~= nil then
+		for _, player in disconnected do
+			cleanupPlayer(player)
+		end
+	end
 end
 
 local function startServer()
@@ -915,7 +877,7 @@ local function startServer()
 	Players.PlayerRemoving:Connect(cleanupPlayer)
 
 	remote.OnServerEvent:Connect(function(player: Player)
-		if subscribedPlayers[player] then
+		if player.Parent == nil or subscribedPlayers[player] then
 			return
 		end
 		subscribedPlayers[player] = true
@@ -941,6 +903,23 @@ local function startClient()
 
 	local remote = ensureStateRemote()
 
+	Players.PlayerRemoving:Connect(function(leavingPlayer: Player)
+		for name, current in State do
+			if typeof(current) == "table" then
+				local tbl = current :: {{ [unknown]: unknown }}
+				if tbl[leavingPlayer] ~= nil then
+					local nextTbl: {{ [unknown]: unknown }} = {{}}
+					for k, v in tbl do
+						if k ~= leavingPlayer then
+							nextTbl[k] = v
+						end
+					end
+					State[name] = deepFreeze(nextTbl)
+				end
+			end
+		end
+	end)
+
 	remote.OnClientEvent:Connect(function(rawPacket: unknown)
 		local decoded = decodeWire(rawPacket)
 		if typeof(decoded) ~= "table" then
@@ -960,27 +939,24 @@ State.{global} = ({global} :: unknown) :: {global_sig}
 State.{player} = ({player} :: unknown) :: {player_sig}
 State.{dict} = ({dict} :: unknown) :: {dict_sig}
 State.{show} = ({show} :: unknown) :: {show_sig}
-State.{show_all} = ({show_all} :: unknown) :: {show_all_sig}
 State.{hide} = ({hide} :: unknown) :: {show_sig}
-State.{hide_all} = ({hide_all} :: unknown) :: {show_all_sig}
 State.{start_server} = startServer
 State.{start_client} = startClient
 
 return State
 "##,
         header = luau::GENERATED_HEADER,
+        players_service = constants::SERVICE_PLAYERS,
         replicated_storage = constants::SERVICE_REPLICATED_STORAGE,
+        run_service = constants::SERVICE_RUN_SERVICE,
         delete_token = constants::STATE_DELETE_TOKEN,
         map_tag = constants::STATE_MAP_TAG,
-        remotes_folder = constants::ROBLOX_REMOTES_FOLDER,
         state_remote = constants::ROBLOX_STATE_REMOTE,
         global = constants::STATE_METHOD_GLOBAL,
         player = constants::STATE_METHOD_PLAYER,
         dict = constants::STATE_METHOD_DICT,
         show = constants::STATE_METHOD_SHOW,
-        show_all = constants::STATE_METHOD_SHOW_ALL,
         hide = constants::STATE_METHOD_HIDE,
-        hide_all = constants::STATE_METHOD_HIDE_ALL,
         private = constants::STATE_OPT_PRIVATE,
         public = constants::STATE_OPT_PUBLIC,
         start_server = constants::STATE_INTERNAL_START_SERVER,
@@ -989,6 +965,5 @@ return State
         player_sig = stubs::player_signature(),
         dict_sig = stubs::dict_signature(),
         show_sig = stubs::show_hide_signature(),
-        show_all_sig = stubs::show_hide_all_signature(),
     )
 }

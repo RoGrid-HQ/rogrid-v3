@@ -576,19 +576,33 @@ bool parseMemberCallOnBindings(
     if (!idx || !idx->expr || !idx->index.value)
         return false;
 
-    const auto* localObj = idx->expr->as<Luau::AstExprLocal>();
-    if (!localObj || !localObj->local)
-        return false;
+    const Luau::AstExpr* objExpr = unwrapGroup(idx->expr);
+    if (const auto* localObj = objExpr ? objExpr->as<Luau::AstExprLocal>() : nullptr)
+    {
+        if (!localObj->local)
+            return false;
 
-    auto it = trackedLocals.find(localObj->local);
-    if (it == trackedLocals.end())
-        return false;
+        auto it = trackedLocals.find(localObj->local);
+        if (it == trackedLocals.end())
+            return false;
 
-    outObject = localObj->local->name.value;
-    outMethod = idx->index.value;
-    outRequireTarget = it->second;
-    outCall = call;
-    return true;
+        outObject = localObj->local->name.value;
+        outMethod = idx->index.value;
+        outRequireTarget = it->second;
+        outCall = call;
+        return true;
+    }
+
+    if (const auto* reqStr = tryExtractRequireTarget(objExpr))
+    {
+        outObject.clear();
+        outMethod = idx->index.value;
+        outRequireTarget.assign(reqStr->value.data, reqStr->value.size);
+        outCall = call;
+        return true;
+    }
+
+    return false;
 }
 
 void recordTopLevelMemberCall(
@@ -681,41 +695,33 @@ struct ExportedCallCandidate
     std::string exportName;
     std::string objectName;
     std::string methodName;
+    std::string requireTarget;
     const Luau::AstExprCall* call;
 };
 
 void tryCollectMemberCall(
     const std::string& exportName,
     const Luau::AstExpr* expr,
+    const std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals,
     std::vector<ExportedCallCandidate>& out
 )
 {
-    const auto* call = expr ? expr->as<Luau::AstExprCall>() : nullptr;
-    if (!call || call->self || !call->func)
+    std::string objName;
+    std::string methodName;
+    std::string reqTarget;
+    const Luau::AstExprCall* call = nullptr;
+    const Luau::AstType* unusedAssertion = nullptr;
+    if (!parseMemberCallOnBindings(expr, trackedLocals, objName, methodName, reqTarget, call, unusedAssertion))
         return;
 
-    const auto* idx = call->func->as<Luau::AstExprIndexName>();
-    if (!idx || !idx->expr)
-        return;
-
-    const char* objName = nullptr;
-    if (const auto* localObj = idx->expr->as<Luau::AstExprLocal>())
-    {
-        if (localObj->local)
-            objName = localObj->local->name.value;
-    }
-    else if (const auto* globalObj = idx->expr->as<Luau::AstExprGlobal>())
-    {
-        objName = globalObj->name.value;
-    }
-
-    if (!objName || !idx->index.value)
-        return;
-
-    out.push_back({exportName, objName, idx->index.value, call});
+    out.push_back({exportName, std::move(objName), std::move(methodName), std::move(reqTarget), call});
 }
 
-void collectTableExports(const Luau::AstExprTable* tbl, std::vector<ExportedCallCandidate>& out)
+void collectTableExports(
+    const Luau::AstExprTable* tbl,
+    const std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals,
+    std::vector<ExportedCallCandidate>& out
+)
 {
     if (!tbl)
         return;
@@ -728,7 +734,7 @@ void collectTableExports(const Luau::AstExprTable* tbl, std::vector<ExportedCall
         if (!keyStr)
             continue;
         std::string exportName(keyStr->value.data, keyStr->value.size);
-        tryCollectMemberCall(exportName, item.value, out);
+        tryCollectMemberCall(exportName, item.value, trackedLocals, out);
     }
 }
 
@@ -736,6 +742,7 @@ void collectTableExports(const Luau::AstExprTable* tbl, std::vector<ExportedCall
 
 const Luau::AstExprConstantString* tryExtractRequireTarget(const Luau::AstExpr* expr)
 {
+    expr = unwrapGroup(expr);
     const auto* call = expr ? expr->as<Luau::AstExprCall>() : nullptr;
     if (!call || call->self || call->args.size != 1 || !call->func)
         return nullptr;
@@ -806,11 +813,11 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                 // Record `export const foo = obj.method(...)` / `export local foo = obj.method(...)`
                 if (local->isExported)
                 {
-                    tryCollectMemberCall(var->name.value, val, exportedCalls);
+                    tryCollectMemberCall(var->name.value, val, requireBindingLocals, exportedCalls);
                 }
                 else if (const auto* tbl = val->as<Luau::AstExprTable>())
                 {
-                    collectTableExports(tbl, localTableCandidates[var]);
+                    collectTableExports(tbl, requireBindingLocals, localTableCandidates[var]);
                     for (const Luau::AstExprTable::Item& item : tbl->items)
                     {
                         recordTopLevelMemberCall(
@@ -869,6 +876,7 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                         tryCollectMemberCall(
                             idx->index.value,
                             assign->values.data[i],
+                            requireBindingLocals,
                             localTableCandidates[localVar->local]
                         );
                     }
@@ -881,7 +889,7 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
             {
                 if (const auto* tbl = ret->list.data[0]->as<Luau::AstExprTable>())
                 {
-                    collectTableExports(tbl, exportedCalls);
+                    collectTableExports(tbl, requireBindingLocals, exportedCalls);
                     for (const Luau::AstExprTable::Item& item : tbl->items)
                     {
                         recordTopLevelMemberCall(
@@ -963,6 +971,8 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
         w.string(ec.objectName.data(), ec.objectName.size());
         w.raw(",\"method\":");
         w.string(ec.methodName.data(), ec.methodName.size());
+        w.raw(",\"require_target\":");
+        w.string(ec.requireTarget.data(), ec.requireTarget.size());
         w.raw(",\"args\":[");
         for (size_t a = 0; a < ec.call->args.size; ++a)
         {

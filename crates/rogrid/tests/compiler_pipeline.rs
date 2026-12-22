@@ -235,8 +235,17 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     let emitted = dir
         .path()
         .join(".rogrid/out/ServerScriptService/RoGrid/Temp.luau");
+    let server_luaurc = dir.path().join("src/server/.luaurc");
     assert!(emitted.exists());
+    assert!(server_luaurc.exists());
+    assert!(
+        dir.path()
+            .join(".rogrid")
+            .join(constants::OUT_MANIFEST_FILE_NAME)
+            .is_file()
+    );
 
+    // Deleting the last server file prunes both stale compiled output and leftover `src/server/.luaurc`.
     fs::remove_file(&mod_path).unwrap();
     let second = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
@@ -245,5 +254,44 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     .unwrap();
     assert!(!second.diagnostics.has_errors());
     assert!(!emitted.exists());
-    assert!(second.emit_summary.unwrap().removed >= 1);
+    assert!(!server_luaurc.exists());
+    assert!(second.emit_summary.unwrap().removed >= 2);
+}
+
+#[test]
+fn refuses_non_empty_unmanaged_out_dir_and_allows_empty_dir() {
+    let dir = TempDir::new("unsafe-out-dir");
+    fs::write(
+        dir.path().join(constants::CONFIG_FILE_NAME),
+        "[project]\nname = \"safe-out\"\nout = \"assets\"\n",
+    )
+    .unwrap();
+
+    let assets_dir = dir.path().join("assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+    let user_file = assets_dir.join("important.txt");
+    fs::write(&user_file, "do not delete").unwrap();
+
+    let err = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .err()
+    .expect("expected refusal for non-empty non-RoGrid out directory");
+    assert!(
+        err.to_string()
+            .contains("directory is not empty and was not created by RoGrid"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read_to_string(&user_file).unwrap(), "do not delete");
+
+    // Once emptied, RoGrid claims the folder with its manifest and builds cleanly.
+    fs::remove_file(&user_file).unwrap();
+    let ok = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
+    assert!(assets_dir.join(constants::OUT_MANIFEST_FILE_NAME).is_file());
 }

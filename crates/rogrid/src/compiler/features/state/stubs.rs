@@ -81,10 +81,6 @@ pub(crate) fn show_hide_signature() -> &'static str {
     "((store: unknown, target: ViewerTarget) -> ())\n\t\t& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())"
 }
 
-pub(crate) fn show_hide_all_signature() -> &'static str {
-    "((store: unknown) -> ())\n\t\t& ((store: unknown, key: DictKey) -> ())"
-}
-
 fn build_server_stub(project: &ProjectIr, decls: &[&StateDeclIr]) -> String {
     let types_decl = rogrid_state_types_decl();
     let mut out = String::from(luau::GENERATED_HEADER);
@@ -108,15 +104,7 @@ local function {show}(store: unknown, second: ViewerTarget | DictKey, third: Vie
 	error("RoGrid editor stub: cannot execute directly")
 end
 
-local function {show_all}(store: unknown, key: DictKey?): ()
-	error("RoGrid editor stub: cannot execute directly")
-end
-
 local function {hide}(store: unknown, second: ViewerTarget | DictKey, third: ViewerTarget?): ()
-	error("RoGrid editor stub: cannot execute directly")
-end
-
-local function {hide_all}(store: unknown, key: DictKey?): ()
 	error("RoGrid editor stub: cannot execute directly")
 end
 
@@ -125,22 +113,17 @@ return {{
 	{player} = ({player} :: unknown) :: {player_sig},
 	{dict} = ({dict} :: unknown) :: {dict_sig},
 	{show} = ({show} :: unknown) :: {show_sig},
-	{show_all} = ({show_all} :: unknown) :: {show_all_sig},
 	{hide} = ({hide} :: unknown) :: {show_sig},
-	{hide_all} = ({hide_all} :: unknown) :: {show_all_sig},
 "#,
         global = constants::STATE_METHOD_GLOBAL,
         player = constants::STATE_METHOD_PLAYER,
         dict = constants::STATE_METHOD_DICT,
         show = constants::STATE_METHOD_SHOW,
-        show_all = constants::STATE_METHOD_SHOW_ALL,
         hide = constants::STATE_METHOD_HIDE,
-        hide_all = constants::STATE_METHOD_HIDE_ALL,
         global_sig = global_signature(),
         player_sig = player_signature(),
         dict_sig = dict_signature(),
         show_sig = show_hide_signature(),
-        show_all_sig = show_hide_all_signature(),
     ));
 
     for decl in decls {

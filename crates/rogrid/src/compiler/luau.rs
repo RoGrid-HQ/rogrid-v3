@@ -107,3 +107,25 @@ pub fn server_module_instance_expr(module: &ModuleIr, is_multi_place: bool) -> S
     let segments = path_segments(&logical);
     service_instance_expr(constants::SERVICE_SERVER_SCRIPT_SERVICE, &segments)
 }
+
+/// Emits the shared strict Luau `getRemotesFolder()` helper used by generated runtimes.
+pub fn remotes_folder_helper_fn() -> String {
+    format!(
+        r#"local function getRemotesFolder(): Folder
+	local existing = ReplicatedStorage:FindFirstChild("{remotes_folder}")
+	if existing and existing:IsA("Folder") then
+		return existing
+	end
+	if RunService:IsServer() then
+		local folder = Instance.new("Folder")
+		folder.Name = "{remotes_folder}"
+		folder.Parent = ReplicatedStorage
+		return folder
+	end
+	local waited = ReplicatedStorage:WaitForChild("{remotes_folder}")
+	assert(waited:IsA("Folder"), "RoGrid: expected {remotes_folder} to be a Folder")
+	return waited
+end"#,
+        remotes_folder = constants::ROBLOX_REMOTES_FOLDER,
+    )
+}

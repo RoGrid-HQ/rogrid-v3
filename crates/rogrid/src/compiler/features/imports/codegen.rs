@@ -7,7 +7,7 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::imports::ir::ImportsIr;
 use crate::compiler::features::imports::rewrite::{TextEdit, apply_edits, format_roblox_require};
 use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Realm, Scope};
-use crate::compiler::layout::{path_segments, service_subpath};
+use crate::compiler::layout::{path_segments, realm_rogrid_dir, service_subpath};
 use crate::compiler::resolve::ResolvedTarget;
 use crate::constants;
 
@@ -163,10 +163,8 @@ fn emit_place_build(
         active_realms.insert(module.realm);
 
         let compiled_source = rewrite_module_source(module, imports_ir, project, is_multi_place);
-        let dest = out_dir
-            .join(realm_service_path(module.realm))
-            .join(constants::ROGRID_SERVICE_FOLDER)
-            .join(service_subpath(module, is_multi_place));
+        let dest =
+            realm_rogrid_dir(&out_dir, module.realm).join(service_subpath(module, is_multi_place));
 
         emit_plan.insert(dest, compiled_source);
     }
@@ -298,16 +296,6 @@ fn service_mount(class_name: &str, rogrid_path: &str) -> Value {
         json!({ "$path": rogrid_path }),
     );
     Value::Object(obj)
-}
-
-fn realm_service_path(realm: Realm) -> PathBuf {
-    match realm {
-        Realm::Server => PathBuf::from(constants::SERVICE_SERVER_SCRIPT_SERVICE),
-        Realm::Shared => PathBuf::from(constants::SERVICE_REPLICATED_STORAGE),
-        Realm::Client => PathBuf::from(constants::SERVICE_STARTER_PLAYER)
-            .join(constants::SERVICE_STARTER_PLAYER_SCRIPTS),
-        Realm::Preload => PathBuf::from(constants::SERVICE_REPLICATED_FIRST),
-    }
 }
 
 fn format_luaurc_path(rel: &Path) -> String {

@@ -40,6 +40,7 @@ local plots = State.dict("plots", { level = 1, locked = false })
 type ScoreMap = { [Team]: { points: number } }
 local scores: ScoreMap = State.dict("scores", { points = 0 })
 local slots = State.dict("slots", { public = true }, { item = "" }) :: { [number]: { item: string } }
+local inlineGlobal = require("@rogrid/state").global("inlineGlobal", { ok = true })
 
 -- Shadowing `State` with another local must not be mistaken for `@rogrid/state`.
 local function shadowed()
@@ -55,16 +56,13 @@ export function tick(player: Player, team: Team)
 	plots.A = { level = 1, locked = false }
 	scores[team] = { points = 10 }
 	slots[1] = { item = "Sword" }
+	inlineGlobal.ok = false
 
 	State.show(plots, "A", player)
 	State.show(plots, "A", team)
-	State.showAll(plots, "A")
 	State.hide(plots, "A", player)
-	State.hideAll(plots, "A")
 	State.show(admin, player)
-	State.showAll(admin)
 	State.hide(admin, player)
-	State.hideAll(admin)
 	local _ = shadowed()
 end
 "#,
@@ -190,6 +188,9 @@ end
     );
     assert!(server_stub.contains("scores = (nil :: unknown) :: { [Team]: { points: number } }"));
     assert!(server_stub.contains("slots = (nil :: unknown) :: { [number]: { item: string } }"));
+    assert!(server_stub.contains("inlineGlobal = (nil :: unknown) :: { ok: boolean }"));
+    assert!(!server_stub.contains("showAll"));
+    assert!(!server_stub.contains("hideAll"));
 
     let client_stub =
         fs::read_to_string(dir.path().join(".rogrid/stubs/client/rogrid/state.luau")).unwrap();
@@ -207,6 +208,7 @@ end
     );
     assert!(client_stub.contains("read scores: { read [Team]: { read points: number } }?"));
     assert!(client_stub.contains("read slots: { read [number]: { read item: string } }?"));
+    assert!(client_stub.contains("read inlineGlobal: { read ok: boolean }?"));
     assert!(!client_stub.contains("notARealState"));
 
     // Check generated runtime and boot scripts.
@@ -220,11 +222,17 @@ end
     assert!(runtime_src.contains(constants::STATE_MAP_TAG));
     assert!(runtime_src.contains("encodeWire"));
     assert!(runtime_src.contains("decodeWire"));
+    assert!(runtime_src.contains("if key ~= nil then"));
+    assert!(runtime_src.contains("Players.PlayerRemoving:Connect(function(leavingPlayer: Player)"));
+    assert!(runtime_src.contains("if player.Parent == nil or subscribedPlayers[player] then"));
+    assert!(runtime_src.contains("isViewerSetEmpty"));
     assert!(runtime_src.contains("buffer.create"));
     assert!(runtime_src.contains("task.defer"));
     assert!(runtime_src.contains("__len = function"));
     assert!(runtime_src.contains("select(\"#\", ...)"));
     assert!(runtime_src.contains("keyViewers[key] = nil"));
+    assert!(!runtime_src.contains("showAll"));
+    assert!(!runtime_src.contains("hideAll"));
 
     let server_boot = fs::read_to_string(
         dir.path()

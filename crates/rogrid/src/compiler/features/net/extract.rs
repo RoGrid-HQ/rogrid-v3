@@ -61,31 +61,25 @@ pub fn init(project: &mut ProjectIr) {
 
 pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
     let net_spec = constants::ROGRID_NET_SPECIFIER;
-    let mut imports_net = file.ast.requires.iter().any(|r| r.target == net_spec);
-
-    let net_ir = project.features.get_or_default::<NetIr>();
-
-    let mut net_bindings = BTreeSet::new();
-    for rb in &file.ast.require_bindings {
-        if rb.target == net_spec {
-            net_bindings.insert(rb.binding.clone());
-            imports_net = true;
-        }
-    }
+    let imports_net = file.ast.requires.iter().any(|r| r.target == net_spec)
+        || file
+            .ast
+            .require_bindings
+            .iter()
+            .any(|rb| rb.target == net_spec);
 
     if imports_net {
+        let net_ir = project.features.get_or_default::<NetIr>();
         net_ir.net_importer_scopes.insert(file.source.scope.clone());
         project.add_active_realm(file.source.scope.clone(), Realm::Shared);
-    }
-
-    if net_bindings.is_empty() {
-        return;
     }
 
     let mut endpoints = Vec::new();
     let mut seen_names = BTreeSet::new();
     for call in &file.ast.exported_calls {
-        if !net_bindings.contains(&call.object) || call.method != constants::NET_METHOD_REMOTE {
+        if call.require_target.as_deref() != Some(net_spec)
+            || call.method != constants::NET_METHOD_REMOTE
+        {
             continue;
         }
 

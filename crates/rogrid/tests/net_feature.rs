@@ -151,18 +151,38 @@ print(bought)
         "fireExcept = function(excluded: PlayerTarget, title: string, body: string): ()"
     ));
 
-    // Check server boot registers validators (including finite number & table record checks)
+    // Check server boot pre-creates all remotes before requiring user modules and
+    // registers validators (including `do ... end` scoped fields & finite number checks).
     let server_boot = fs::read_to_string(
         dir.path()
             .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
     )
     .unwrap();
+    let ensure_buy_pos = server_boot
+        .find("Runtime.ensureFunction(\"@net/server/Shop:buy\")")
+        .expect("ensureFunction for buy");
+    let ensure_toast_pos = server_boot
+        .find("Runtime.ensureEvent(\"@net/client/Notifications:toast\", false)")
+        .expect("ensureEvent for toast");
+    let first_user_req_pos = server_boot
+        .find("local _m = require(")
+        .expect("user module require");
+    assert!(ensure_buy_pos < first_user_req_pos);
+    assert!(ensure_toast_pos < first_user_req_pos);
     assert!(server_boot.contains("Runtime.registerServerRequest(\"@net/server/Shop:buy\""));
     assert!(server_boot.contains("math.abs("));
+    assert!(server_boot.contains("\t\tdo\n\t\t\tlocal _f0 = _t0[\"itemId\"]"));
     assert!(server_boot.contains("Runtime.registerServerEvent(\"@net/server/Shop:aim\", true"));
-    assert!(
-        server_boot.contains("Runtime.ensureEvent(\"@net/client/Notifications:toast\", false)")
-    );
+
+    // Check `_Runtime.luau` lazily resolves and caches remotes instead of stalling require().
+    let runtime_src = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/_Runtime.luau"),
+    )
+    .unwrap();
+    assert!(runtime_src.contains("local cached: BaseRemoteEvent? = nil"));
+    assert!(runtime_src.contains("local cached: RemoteFunction? = nil"));
+    assert!(runtime_src.contains("ensureFunction = ensureFunction,"));
 
     // Check client boot registers S->C handlers
     let client_boot = fs::read_to_string(
@@ -635,4 +655,47 @@ export const okNilCheck = rg.remote({ check = nil }, function(msg: string) local
             >= 2
     );
     assert!(!codes.contains(&constants::DIAG_NET_CLIENT_CHECK_FORBIDDEN));
+
+    // 4. Exact binding tracking: shadowed `local rg = ...` is ignored, while inline
+    //    `require("@rogrid/net").remote(...)` is extracted cleanly.
+    let shadow = TempDir::new("net-shadow-and-inline");
+    write_file(
+        &shadow.path().join("rogrid.toml"),
+        "[project]\nname = \"shadow-net\"\n",
+    );
+    write_file(
+        &shadow.path().join("src/server/Ping.luau"),
+        r#"--!strict
+local rg = require("@rogrid/net")
+local _ = rg
+
+local rg = {
+    remote = function(fn: () -> ())
+        return fn
+    end,
+}
+
+export const fake = rg.remote(function() end)
+export const realPing = require("@rogrid/net").remote(function(player: Player, seq: number): number
+    local _ = player
+    return seq
+end)
+"#,
+    );
+
+    let shadow_out = compile(&CompileOptions {
+        root_dir: shadow.path().to_path_buf(),
+        out_dir: Some(shadow.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(
+        !shadow_out.diagnostics.has_errors(),
+        "{:?}",
+        shadow_out.diagnostics
+    );
+
+    let ping_stub =
+        fs::read_to_string(shadow.path().join(".rogrid/stubs/net/server/Ping.luau")).unwrap();
+    assert!(ping_stub.contains("function Net.realPing(seq: number): number"));
+    assert!(!ping_stub.contains("fake"));
 }

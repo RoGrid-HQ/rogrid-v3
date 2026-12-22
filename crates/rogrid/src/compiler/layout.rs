@@ -47,21 +47,24 @@ pub fn display_forward_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Returns the compiled Roblox service output directory for a realm: `<out_dir>/<Service>/RoGrid`.
+pub fn realm_rogrid_dir(out_dir: &Path, realm: Realm) -> PathBuf {
+    let service = match realm {
+        Realm::Server => PathBuf::from(constants::SERVICE_SERVER_SCRIPT_SERVICE),
+        Realm::Shared => PathBuf::from(constants::SERVICE_REPLICATED_STORAGE),
+        Realm::Client => PathBuf::from(constants::SERVICE_STARTER_PLAYER)
+            .join(constants::SERVICE_STARTER_PLAYER_SCRIPTS),
+        Realm::Preload => PathBuf::from(constants::SERVICE_REPLICATED_FIRST),
+    };
+    out_dir.join(service).join(constants::ROGRID_SERVICE_FOLDER)
+}
+
 /// Describes one directory where `@rogrid/<pillar>.luau` editor stubs should be emitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoGridStubTarget {
     pub scope: Scope,
     pub realm: Option<Realm>,
     pub dir: PathBuf,
-}
-
-impl RoGridStubTarget {
-    pub fn place_name(&self) -> Option<&str> {
-        match &self.scope {
-            Scope::Place(name) => Some(name.as_str()),
-            Scope::Root | Scope::Group(_) => None,
-        }
-    }
 }
 
 /// Computes the canonical `@rogrid` stub directory for a `(scope, realm)` pair.

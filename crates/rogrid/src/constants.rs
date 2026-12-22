@@ -36,9 +36,6 @@ pub const RESERVED_SCOPE_NAMES: &[&str] = &[
     ALIAS_NET,
     ALIAS_SELF,
     MULTI_PLACE_CORE_FOLDER,
-    GENERATED_NET_DIR,
-    GENERATED_RUNTIME_MODULE,
-    GENERATED_STATE_RUNTIME_MODULE,
 ];
 
 /// File extension for Luau source files discovered by the compiler.
@@ -55,9 +52,11 @@ pub const LUAU_INIT_FILE: &str = "init.luau";
 pub const LUAURC_FILE_NAME: &str = ".luaurc";
 pub const LUAU_LANGUAGE_MODE: &str = "strict";
 
-/// Generated Rojo/Argon project manifest filename and compiled subfolder name.
+/// Generated Rojo/Argon project manifest filename, compiled subfolder name, and RoGrid
+/// output directory ownership manifest.
 pub const ROJO_PROJECT_FILE_NAME: &str = "default.project.json";
 pub const OUT_SUBDIR_NAME: &str = "out";
+pub const OUT_MANIFEST_FILE_NAME: &str = ".rogrid-manifest.json";
 
 /// Managed folder name inside each Roblox service (`ServerScriptService/RoGrid`, etc.).
 pub const ROGRID_SERVICE_FOLDER: &str = "RoGrid";
@@ -65,12 +64,14 @@ pub const ROGRID_SERVICE_FOLDER: &str = "RoGrid";
 /// Subfolder for root-shared modules inside each service in multi-place builds.
 pub const MULTI_PLACE_CORE_FOLDER: &str = "core";
 
-/// Roblox service names mapped from RoGrid realms.
+/// Roblox service names mapped from RoGrid realms and used in generated runtimes.
 pub const SERVICE_SERVER_SCRIPT_SERVICE: &str = "ServerScriptService";
 pub const SERVICE_REPLICATED_STORAGE: &str = "ReplicatedStorage";
 pub const SERVICE_STARTER_PLAYER: &str = "StarterPlayer";
 pub const SERVICE_STARTER_PLAYER_SCRIPTS: &str = "StarterPlayerScripts";
 pub const SERVICE_REPLICATED_FIRST: &str = "ReplicatedFirst";
+pub const SERVICE_PLAYERS: &str = "Players";
+pub const SERVICE_RUN_SERVICE: &str = "RunService";
 
 /// Directory names skipped during source discovery by default.
 pub const DEFAULT_IGNORED_DIRS: &[&str] = &[".git", ".rogrid", "node_modules", "target"];
@@ -125,9 +126,7 @@ pub const STATE_METHOD_GLOBAL: &str = "global";
 pub const STATE_METHOD_PLAYER: &str = "player";
 pub const STATE_METHOD_DICT: &str = "dict";
 pub const STATE_METHOD_SHOW: &str = "show";
-pub const STATE_METHOD_SHOW_ALL: &str = "showAll";
 pub const STATE_METHOD_HIDE: &str = "hide";
-pub const STATE_METHOD_HIDE_ALL: &str = "hideAll";
 pub const STATE_OPT_PUBLIC: &str = "public";
 pub const STATE_OPT_PRIVATE: &str = "private";
 pub const STATE_RESERVED_NAMES: &[&str] = &[
@@ -135,9 +134,7 @@ pub const STATE_RESERVED_NAMES: &[&str] = &[
     STATE_METHOD_PLAYER,
     STATE_METHOD_DICT,
     STATE_METHOD_SHOW,
-    STATE_METHOD_SHOW_ALL,
     STATE_METHOD_HIDE,
-    STATE_METHOD_HIDE_ALL,
     STATE_INTERNAL_START_SERVER,
     STATE_INTERNAL_START_CLIENT,
 ];

@@ -9,7 +9,7 @@ use crate::compiler::feature::Feature;
 use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
 
 /// Compiles `@rogrid/state` declarations (`State.global`, `State.player`, `State.dict`)
-/// and visibility controls (`State.show`, `State.showAll`, `State.hide`, `State.hideAll`):
+/// and visibility controls (`State.show`, `State.hide`):
 /// validates state names, options, and value/key types, and emits the `--!strict` runtime,
 /// server/client boot scripts, and per-realm `@rogrid/state` editor stubs.
 pub struct StateFeature;

@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::cli::output;
@@ -83,13 +84,22 @@ fn event_is_relevant(event: &notify::Result<Event>, watch_root: &Path, out_dir_r
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
     }
+    let is_structural = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
     event
         .paths
         .iter()
-        .any(|path| path_is_relevant(path, watch_root, out_dir_rel))
+        .any(|path| path_is_relevant(path, watch_root, out_dir_rel, is_structural))
 }
 
-fn path_is_relevant(path: &Path, watch_root: &Path, out_dir_rel: &Path) -> bool {
+fn path_is_relevant(
+    path: &Path,
+    watch_root: &Path,
+    out_dir_rel: &Path,
+    is_structural: bool,
+) -> bool {
     let Ok(rel) = path.strip_prefix(watch_root) else {
         return false;
     };
@@ -113,12 +123,27 @@ fn path_is_relevant(path: &Path, watch_root: &Path, out_dir_rel: &Path) -> bool 
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext == constants::LUAU_EXTENSION);
 
-    is_config || is_luau
+    if is_config || is_luau {
+        return true;
+    }
+
+    if is_structural {
+        let is_hidden = rel
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'));
+        if !is_hidden && (path.is_dir() || rel.extension().is_none()) {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::event::{RemoveKind, RenameMode};
 
     #[test]
     fn ignores_normalized_out_dir_and_access_events() {
@@ -128,22 +153,32 @@ mod tests {
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/dist/out/ServerScriptService/RoGrid/Shop.luau"),
             root,
-            out_dir
+            out_dir,
+            false
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/src/server/Shop.luau"),
             root,
-            out_dir
+            out_dir,
+            false
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/rogrid.toml"),
             root,
-            out_dir
+            out_dir,
+            false
         ));
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/.luaurc"),
             root,
-            out_dir
+            out_dir,
+            true
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/src/server/.luaurc"),
+            root,
+            out_dir,
+            true
         ));
 
         let access_event = Ok(Event {
@@ -152,5 +187,26 @@ mod tests {
             attrs: Default::default(),
         });
         assert!(!event_is_relevant(&access_event, root, out_dir));
+
+        let dir_remove = Ok(Event {
+            kind: EventKind::Remove(RemoveKind::Folder),
+            paths: vec![PathBuf::from("/tmp/proj/places/lobby")],
+            attrs: Default::default(),
+        });
+        assert!(event_is_relevant(&dir_remove, root, out_dir));
+
+        let dir_rename = Ok(Event {
+            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            paths: vec![PathBuf::from("/tmp/proj/src/server/combat")],
+            attrs: Default::default(),
+        });
+        assert!(event_is_relevant(&dir_rename, root, out_dir));
+
+        let non_luau_delete = Ok(Event {
+            kind: EventKind::Remove(RemoveKind::File),
+            paths: vec![PathBuf::from("/tmp/proj/README.md")],
+            attrs: Default::default(),
+        });
+        assert!(!event_is_relevant(&non_luau_delete, root, out_dir));
     }
 }

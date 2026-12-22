@@ -75,6 +75,8 @@ pub struct ExportedCall {
     pub export_name: String,
     pub object: String,
     pub method: String,
+    #[serde(default)]
+    pub require_target: Option<String>,
     pub args: Vec<CallArg>,
     pub span: Span,
 }
