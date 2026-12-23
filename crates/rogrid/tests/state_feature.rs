@@ -117,6 +117,7 @@ end
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
 
@@ -348,6 +349,7 @@ if State.arenaMatch then print(State.arenaMatch.timeLeft) end
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
 
@@ -495,6 +497,7 @@ export const x = State
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -591,6 +594,7 @@ end
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
 

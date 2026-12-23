@@ -162,3 +162,41 @@ pub const DIAG_STATE_DUPLICATE_NAME: &str = "state/duplicate-name";
 pub const DIAG_STATE_INVALID_OPTION: &str = "state/invalid-option";
 pub const DIAG_STATE_UNSUPPORTED_TYPE: &str = "state/unsupported-type";
 pub const DIAG_STATE_INVALID_KEY_TYPE: &str = "state/invalid-key-type";
+
+/// Dev-only Rojo metadata filename and instance attribute names stamped on
+/// `ReplicatedStorage/RoGrid` during `rogrid dev` so the Studio plugin identifies
+/// the active project and place cleanly in both single-place and multi-place repos.
+pub const ROJO_META_FILE_NAME: &str = "init.meta.json";
+pub const ATTR_ROGRID_PROJECT: &str = "RoGridProject";
+pub const ATTR_ROGRID_PLACE: &str = "RoGridPlace";
+
+/// Studio Companion Plugin packaging and installation constants.
+pub const PLUGIN_FILENAME: &str = "RoGrid.rbxmx";
+pub const PLUGIN_ROOT_NAME: &str = "RoGrid";
+pub const PLUGIN_INIT_FILE: &str = "init.server.luau";
+pub const PLUGIN_MARKER: &str = "rogrid-companion-plugin";
+pub const PLUGIN_DIR_ENV: &str = "ROGRID_PLUGINS_DIR";
+pub const PLUGIN_INSTALL_RETRY_ATTEMPTS: usize = 5;
+pub const PLUGIN_INSTALL_RETRY_DELAY_MS: u64 = 100;
+
+/// Local Companion HTTP + WebSocket hub constants and limits.
+pub const COMPANION_PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_COMPANION_PORT: u16 = 34873;
+pub const COMPANION_WS_PATH: &str = "/v1/ws";
+pub const COMPANION_LOCKFILE_NAME: &str = "companion.json";
+pub const COMPANION_MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const COMPANION_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const COMPANION_MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const COMPANION_MAX_CONNECTIONS: usize = 32;
+pub const COMPANION_MAX_SESSIONS: usize = 64;
+pub const COMPANION_HTTP_TIMEOUT_SECS: u64 = 5;
+pub const COMPANION_WS_READ_TIMEOUT_MS: u64 = 250;
+pub const COMPANION_ACCEPT_POLL_MS: u64 = 25;
+pub const COMPANION_ACCEPT_ERR_BACKOFF_MS: u64 = 50;
+pub const COMPANION_SESSION_STALE_MS: u64 = 30_000;
+pub const COMPANION_TOKEN_BYTES: usize = 32;
+
+/// Stdio MCP server constants.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MCP_SERVER_NAME: &str = "rogrid";
+pub const MCP_HTTP_TIMEOUT_SECS: u64 = 5;

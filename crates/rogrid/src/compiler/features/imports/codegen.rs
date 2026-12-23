@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::imports::ir::ImportsIr;
 use crate::compiler::features::imports::rewrite::{TextEdit, apply_edits, format_roblox_require};
-use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Realm, Scope};
+use crate::compiler::ir::{EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm, Scope};
 use crate::compiler::layout::{path_segments, realm_rogrid_dir, service_subpath};
 use crate::compiler::resolve::ResolvedTarget;
 use crate::constants;
@@ -169,10 +169,43 @@ fn emit_place_build(
         emit_plan.insert(dest, compiled_source);
     }
 
+    if project.emit_mode == EmitMode::Dev {
+        active_realms.insert(Realm::Shared);
+        emit_dev_place_metadata(project, &out_dir, place_name, emit_plan);
+    }
+
     let project_json = build_rojo_project(project_name, &active_realms);
     let serialized =
         serde_json::to_string_pretty(&project_json).expect("serialize default.project.json") + "\n";
     emit_plan.insert(base_dir.join(constants::ROJO_PROJECT_FILE_NAME), serialized);
+}
+
+fn emit_dev_place_metadata(
+    project: &ProjectIr,
+    out_dir: &Path,
+    place_name: Option<&str>,
+    emit_plan: &mut EmitPlan,
+) {
+    let mut attrs = Map::new();
+    attrs.insert(
+        constants::ATTR_ROGRID_PROJECT.into(),
+        json!({ "String": project.config.project.name }),
+    );
+    if let Some(place) = place_name {
+        attrs.insert(
+            constants::ATTR_ROGRID_PLACE.into(),
+            json!({ "String": place }),
+        );
+    }
+
+    let meta = json!({
+        "properties": {
+            "Attributes": Value::Object(attrs),
+        },
+    });
+    let serialized = serde_json::to_string_pretty(&meta).expect("serialize init.meta.json") + "\n";
+    let dest = realm_rogrid_dir(out_dir, Realm::Shared).join(constants::ROJO_META_FILE_NAME);
+    emit_plan.insert(dest, serialized);
 }
 
 fn rewrite_module_source(

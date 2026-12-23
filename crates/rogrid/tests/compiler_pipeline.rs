@@ -108,6 +108,7 @@ end
     let options = CompileOptions {
         root_dir: project_dir.path().to_path_buf(),
         out_dir: Some(out_dir.clone()),
+        ..Default::default()
     };
 
     let first = compile_with_features(&options, &features).unwrap();
@@ -158,6 +159,7 @@ fn syntax_errors_block_generate_and_emit() {
     let options = CompileOptions {
         root_dir: project_dir.path().to_path_buf(),
         out_dir: Some(out_dir.clone()),
+        ..Default::default()
     };
 
     let output = compile_with_features(&options, &features).unwrap();
@@ -196,6 +198,7 @@ fn validation_errors_block_generate_and_emit() {
     let options = CompileOptions {
         root_dir: project_dir.path().to_path_buf(),
         out_dir: Some(out_dir.clone()),
+        ..Default::default()
     };
 
     let output = compile_with_features(&options, &features).unwrap();
@@ -215,6 +218,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     let empty_out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(!empty_out.diagnostics.has_errors());
@@ -229,6 +233,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     let first = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(!first.diagnostics.has_errors());
@@ -250,6 +255,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     let second = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(!second.diagnostics.has_errors());
@@ -275,6 +281,7 @@ fn refuses_non_empty_unmanaged_out_dir_and_allows_empty_dir() {
     let err = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .err()
     .expect("expected refusal for non-empty non-RoGrid out directory");
@@ -290,6 +297,7 @@ fn refuses_non_empty_unmanaged_out_dir_and_allows_empty_dir() {
     let ok = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);

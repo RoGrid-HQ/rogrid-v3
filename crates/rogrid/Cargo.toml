@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 clap.workspace = true
+ctrlc.workspace = true
+getrandom.workspace = true
 notify.workspace = true
 rogrid-luau.workspace = true
 serde.workspace = true

@@ -8,10 +8,18 @@ use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::cli::output;
+use crate::companion::CompanionServer;
+use crate::compiler::EmitMode;
 use crate::config;
 use crate::constants;
+use crate::plugin;
 
-pub fn run() -> ExitCode {
+enum DevEvent {
+    Fs(notify::Result<Event>),
+    Shutdown,
+}
+
+pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
     let Ok(root_dir) = output::current_project_dir() else {
         return ExitCode::FAILURE;
     };
@@ -20,13 +28,31 @@ pub fn run() -> ExitCode {
     let watch_root = fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
     let mut out_dir_rel = load_out_dir_rel(&root_dir);
 
-    if let Ok(out) = output::run_compile(&root_dir, true) {
+    let initial_compile = output::run_compile_report(&root_dir, true, EmitMode::Dev);
+    if let Ok(ref out) = initial_compile {
         out_dir_rel = out.project.config.out_dir_path();
+    } else if let Err(ref err) = initial_compile {
+        eprintln!("error: {err}");
     }
 
-    let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+    let companion = if no_companion {
+        None
+    } else {
+        sync_outdated_plugins();
+        start_companion(&root_dir, port, &initial_compile)
+    };
+
+    let (tx, rx) = mpsc::channel::<DevEvent>();
+    let shutdown_tx = tx.clone();
+    if let Err(err) = ctrlc::set_handler(move || {
+        let _ = shutdown_tx.send(DevEvent::Shutdown);
+    }) {
+        eprintln!("warning: failed to install Ctrl+C handler: {err}");
+    }
+
+    let fs_tx = tx;
     let mut watcher = match notify::recommended_watcher(move |res| {
-        let _ = tx.send(res);
+        let _ = fs_tx.send(DevEvent::Fs(res));
     }) {
         Ok(watcher) => watcher,
         Err(err) => {
@@ -45,15 +71,25 @@ pub fn run() -> ExitCode {
     let debounce = Duration::from_millis(constants::DEFAULT_WATCH_DEBOUNCE_MS);
 
     while let Ok(first) = rx.recv() {
-        if !event_is_relevant(&first, &watch_root, &out_dir_rel) {
-            continue;
+        match first {
+            DevEvent::Shutdown => break,
+            DevEvent::Fs(event) => {
+                if !event_is_relevant(&event, &watch_root, &out_dir_rel) {
+                    continue;
+                }
+            }
         }
 
         // Wait until no relevant events arrive for `debounce` (bounded by a single deadline).
+        let mut shutdown_requested = false;
         let mut deadline = Instant::now() + debounce;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match rx.recv_timeout(remaining) {
-                Ok(next) => {
+                Ok(DevEvent::Shutdown) => {
+                    shutdown_requested = true;
+                    break;
+                }
+                Ok(DevEvent::Fs(next)) => {
                     if event_is_relevant(&next, &watch_root, &out_dir_rel) {
                         deadline = Instant::now() + debounce;
                     }
@@ -61,14 +97,74 @@ pub fn run() -> ExitCode {
                 Err(_) => break,
             }
         }
+        if shutdown_requested {
+            break;
+        }
 
         out_dir_rel = load_out_dir_rel(&root_dir);
-        if let Ok(out) = output::run_compile(&root_dir, true) {
-            out_dir_rel = out.project.config.out_dir_path();
+        match output::run_compile_report(&root_dir, true, EmitMode::Dev) {
+            Ok(out) => {
+                out_dir_rel = out.project.config.out_dir_path();
+                if let Some(ref server) = companion {
+                    server.state().update_from_compile(&out);
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                if let Some(ref server) = companion {
+                    server.state().update_compile_error(&err.to_string());
+                }
+            }
         }
     }
 
+    drop(companion);
     ExitCode::SUCCESS
+}
+
+fn sync_outdated_plugins() {
+    for outcome in plugin::sync_installed_if_outdated() {
+        match outcome {
+            Ok(path) => println!("rogrid: auto-updated Studio plugin -> {}", path.display()),
+            Err(err) => eprintln!("warning: failed to auto-update Studio plugin: {err}"),
+        }
+    }
+}
+
+fn start_companion(
+    root_dir: &Path,
+    port: Option<u16>,
+    initial_compile: &Result<crate::compiler::CompileOutput, crate::compiler::CompileError>,
+) -> Option<CompanionServer> {
+    let cfg = match initial_compile {
+        Ok(out) => out.project.config.clone(),
+        Err(_) => match config::load(root_dir) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("warning: companion server not started ({err})");
+                return None;
+            }
+        },
+    };
+
+    let requested_port = port.unwrap_or(constants::DEFAULT_COMPANION_PORT);
+    match CompanionServer::start(root_dir, &cfg, requested_port) {
+        Ok(server) => {
+            match initial_compile {
+                Ok(out) => server.state().update_from_compile(out),
+                Err(err) => server.state().update_compile_error(&err.to_string()),
+            }
+            println!(
+                "rogrid: Studio Companion listening on ws://127.0.0.1:{}/v1/ws",
+                server.port()
+            );
+            Some(server)
+        }
+        Err(err) => {
+            eprintln!("warning: {err}");
+            None
+        }
+    }
 }
 
 fn load_out_dir_rel(root_dir: &Path) -> PathBuf {

@@ -1,0 +1,178 @@
+--!strict
+
+local HttpService = game:GetService("HttpService")
+
+local Config = require("./config")
+local Types = require("./types")
+
+export type ServerInfo = Types.ServerInfo
+export type StudioIdentity = Types.StudioIdentity
+
+export type ServerMessage = {
+	type: string,
+	server: ServerInfo?,
+}
+
+export type SocketCallbacks = {
+	onOpen: () -> (),
+	onMessage: (message: ServerMessage) -> (),
+	onClosed: (reason: string?) -> (),
+}
+
+export type SocketHandle = {
+	send: (payload: { [string]: unknown }) -> boolean,
+	close: () -> (),
+}
+
+local Transport = {}
+
+function Transport.isLoopbackHost(host: string): boolean
+	return host == "127.0.0.1" or host == "localhost"
+end
+
+local function parseServerInfo(raw: unknown): ServerInfo?
+	if type(raw) ~= "table" then
+		return nil
+	end
+
+	local data = raw :: { [string]: unknown }
+	local places: { string } = {}
+	if type(data.places) == "table" then
+		for _, item in data.places :: { unknown } do
+			if type(item) == "string" then
+				table.insert(places, item)
+			end
+		end
+	end
+
+	local compileStatus: Types.CompileStatus = "unknown"
+	if data.compileStatus == "ok" then
+		compileStatus = "ok"
+	elseif data.compileStatus == "error" then
+		compileStatus = "error"
+	end
+
+	return {
+		project = if type(data.project) == "string" then data.project else nil,
+		places = places,
+		compileStatus = compileStatus,
+		errorCount = if type(data.errorCount) == "number" then data.errorCount else 0,
+	}
+end
+
+function Transport.connectWebSocket(host: string, port: number, callbacks: SocketCallbacks): (SocketHandle?, string?)
+	local url = string.format("ws://%s:%d%s", host, port, Config.WS_PATH)
+	local ok, clientOrErr = pcall(function()
+		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket, {
+			Url = url,
+		})
+	end)
+
+	if not ok or not clientOrErr then
+		return nil, tostring(clientOrErr)
+	end
+
+	local client = clientOrErr
+	local closed = false
+	local conns: { RBXScriptConnection } = {}
+
+	local function cleanup(notifyReason: string?, shouldNotify: boolean)
+		if closed then
+			return
+		end
+		closed = true
+		for _, conn in conns do
+			conn:Disconnect()
+		end
+		table.clear(conns)
+		pcall(function()
+			client:Close()
+		end)
+		if shouldNotify then
+			callbacks.onClosed(notifyReason)
+		end
+	end
+
+	table.insert(
+		conns,
+		client.Opened:Connect(function()
+			if not closed then
+				callbacks.onOpen()
+			end
+		end)
+	)
+
+	table.insert(
+		conns,
+		client.MessageReceived:Connect(function(rawMessage: string)
+			if closed then
+				return
+			end
+			local decodeOk, decoded = pcall(HttpService.JSONDecode, HttpService, rawMessage)
+			if not decodeOk or type(decoded) ~= "table" then
+				return
+			end
+			local tbl = decoded :: { [string]: unknown }
+			if type(tbl.type) ~= "string" then
+				return
+			end
+			callbacks.onMessage({
+				type = tbl.type,
+				server = parseServerInfo(tbl.server),
+			})
+		end)
+	)
+
+	table.insert(
+		conns,
+		client.Error:Connect(function(statusCode: number, errorMessage: string)
+			local reason = if errorMessage ~= ""
+				then errorMessage
+				else string.format("WebSocket error (%d)", statusCode)
+			cleanup(reason, true)
+		end)
+	)
+
+	table.insert(
+		conns,
+		client.Closed:Connect(function()
+			cleanup(nil, true)
+		end)
+	)
+
+	local handle: SocketHandle = {
+		send = function(payload: { [string]: unknown }): boolean
+			if closed then
+				return false
+			end
+			local encOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
+			if not encOk then
+				return false
+			end
+			local sendOk = pcall(function()
+				client:Send(encoded)
+			end)
+			return sendOk
+		end,
+		close = function()
+			cleanup(nil, false)
+		end,
+	}
+
+	return handle, nil
+end
+
+function Transport.buildIdentityPayload(messageType: "hello" | "identity", identity: StudioIdentity): { [string]: unknown }
+	return {
+		type = messageType,
+		protocolVersion = Config.PROTOCOL_VERSION,
+		instanceId = identity.instanceId,
+		mode = identity.mode,
+		project = identity.project,
+		place = identity.place,
+		placeId = identity.placeId,
+		gameId = identity.gameId,
+	}
+end
+
+return Transport

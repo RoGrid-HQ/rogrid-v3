@@ -34,6 +34,7 @@ fn single_place_emits_luaurc_rojo_project_and_rewritten_sources() {
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
 
@@ -125,6 +126,7 @@ groups = ["gameplay"]
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
 
@@ -267,6 +269,7 @@ local _d = require("@shared/Missing")
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
 
@@ -302,6 +305,7 @@ fn reports_duplicate_logical_module_key_collision() {
     let out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(out.diagnostics.has_errors());

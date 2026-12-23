@@ -7,6 +7,9 @@ mod validate;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::feature::Feature;
 use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
+use crate::compiler::layout::display_forward_slashes;
+use crate::compiler::schema::{ProjectSchema, StateSchema, matching_places};
+use ir::{StateIr, StateKind, StateVisibility};
 
 /// Compiles `@rogrid/state` declarations (`State.global`, `State.player`, `State.dict`)
 /// and visibility controls (`State.show`, `State.hide`):
@@ -38,5 +41,42 @@ impl Feature for StateFeature {
         diagnostics: &mut Diagnostics,
     ) {
         codegen::generate(project, emit_plan, diagnostics);
+    }
+
+    fn collect_schema(&self, project: &ProjectIr, schema: &mut ProjectSchema) {
+        let Some(state_ir) = project.features.get::<StateIr>() else {
+            return;
+        };
+
+        for decl in &state_ir.decls {
+            let places = matching_places(&project.config, &decl.scope);
+            let (value_type, dict_key_type) = match &decl.resolved {
+                Some(resolved) => (
+                    resolved.value_type.to_luau_type(),
+                    resolved.dict_key.as_ref().map(|k| k.to_luau_type()),
+                ),
+                None => ("unknown".to_string(), None),
+            };
+
+            schema.states.push(StateSchema {
+                name: decl.name.clone(),
+                kind: match decl.kind {
+                    StateKind::Global => "global".to_string(),
+                    StateKind::Player => "player".to_string(),
+                    StateKind::Dict => "dict".to_string(),
+                },
+                visibility: match decl.visibility {
+                    StateVisibility::Public => "public".to_string(),
+                    StateVisibility::Private => "private".to_string(),
+                },
+                nullable: decl.nullable,
+                value_type,
+                dict_key_type,
+                scope: decl.scope.to_string(),
+                places,
+                source_file: display_forward_slashes(&decl.source_module),
+                line: decl.span.begin.line + 1,
+            });
+        }
     }
 }

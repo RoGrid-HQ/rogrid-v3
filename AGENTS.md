@@ -8,6 +8,7 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 
 - Any changes to `AGENTS.md` require explicit user approval.
 - Before making any edit to `AGENTS.md`, you must always show the exact proposed changes to the user and wait for approval.
+- Proactively propose updates to `AGENTS.md` whenever you introduce a new subsystem, architectural boundary, or convention worth codifying—or when an existing rule becomes outdated.
 
 ## Syntax Changes
 
@@ -47,10 +48,18 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 ## Compiler Architecture
 
 - Keep the base compiler (`crates/rogrid/src/compiler/stages/`) lean and feature-agnostic.
-- Every compiler feature lives in its own isolated folder under `crates/rogrid/src/compiler/features/<name>/`, implements the `Feature` trait (`init`, `extract`, `validate`, `generate`), and is registered in `compiler/features/mod.rs`.
+- Every compiler feature lives in its own isolated folder under `crates/rogrid/src/compiler/features/<name>/`, implements the `Feature` trait (`init`, `extract`, `validate`, `generate`, `collect_schema`), and is registered in `compiler/features/mod.rs`.
 - Features must not import from another feature's internals; shared feature-agnostic helpers belong under `crates/rogrid/src/compiler/` (e.g. `layout.rs`, `luau.rs`, `resolve.rs`).
 - Raw Luau ASTs must not leak past the `extract` stage; validation, codegen, and stubs operate on typed IR and emit into `EmitPlan` rather than writing to disk directly.
 - All generated Luau (runtime, proxies, boot scripts, and stubs) must be `--!strict` with zero `:: any` casts and stay `O(1)` in root-scope locals (e.g. wrap per-module boot blocks in `do ... end`).
+
+## Studio Plugin, Companion & MCP Architecture
+
+- Studio plugin Luau source lives at top-level `plugin/` (not inside `crates/`), must be `--!strict` with zero `:: any` casts, and keeps `plugin/ui/` decoupled from networking and Studio lifecycle (`transport.luau`, `session.luau`, `modes/`).
+- Keep Rust CLI constants (`crates/rogrid/src/constants.rs`) and Studio plugin config (`plugin/config.luau`) separate; verify shared wire values (port, protocol version, WS path, attribute names) stay in sync via tests rather than merging or codegenning them.
+- Companion/dev metadata and future inspector hooks must only emit in `EmitMode::Dev` and never leak into `rogrid build` (`EmitMode::Release`).
+- `crates/rogrid/src/plugin/`, `companion/`, and `mcp/` must not import from `compiler/features/*` internals; read compiler metadata through `CompileOutput` / `ProjectSchema` (`Feature::collect_schema`).
+- The local Companion server binds strictly to `127.0.0.1`, validates `Host`/browser `Origin`, and requires bearer auth on client/MCP routes.
 
 ## Pre-1.0 Policy (Temporary — remove at v1.0)
 

@@ -128,6 +128,7 @@ groups = ["gameplay"]
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -206,6 +207,7 @@ fn reports_ambiguous_src_and_missing_scope_dirs() {
     let out = compile(&CompileOptions {
         root_dir: ambiguous.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(out.diagnostics.has_errors());
@@ -224,6 +226,7 @@ fn reports_ambiguous_src_and_missing_scope_dirs() {
     let out = compile(&CompileOptions {
         root_dir: missing.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
     let codes: Vec<&str> = out
@@ -240,6 +243,7 @@ fn reports_ambiguous_src_and_missing_scope_dirs() {
     let err = compile(&CompileOptions {
         root_dir: empty.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .err()
     .expect("expected missing config error");

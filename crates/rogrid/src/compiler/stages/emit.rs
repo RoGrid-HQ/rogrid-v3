@@ -28,6 +28,7 @@ struct OutManifest {
 pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Result<EmitSummary> {
     let managed_root = out_dir.join(managed_out_dir);
     let manifest_rel = managed_out_dir.join(constants::OUT_MANIFEST_FILE_NAME);
+    let companion_lock_rel = managed_out_dir.join(constants::COMPANION_LOCKFILE_NAME);
     let manifest_path = out_dir.join(&manifest_rel);
 
     let prev_manifest = verify_and_load_manifest(&managed_root, &manifest_path, managed_out_dir)?;
@@ -71,7 +72,14 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
     }
 
     if managed_root.is_dir() {
-        prune_stale_entries(&managed_root, out_dir, &manifest_rel, plan, &mut summary)?;
+        prune_stale_entries(
+            &managed_root,
+            out_dir,
+            &manifest_rel,
+            &companion_lock_rel,
+            plan,
+            &mut summary,
+        )?;
     }
 
     for stale_rel in prev_manifest.external_files.difference(&current_external) {
@@ -123,8 +131,13 @@ fn verify_and_load_manifest(
         });
     }
 
-    let is_empty = fs::read_dir(managed_root)?.next().is_none();
-    if !is_empty {
+    let has_foreign_entry = fs::read_dir(managed_root)?.any(|entry| {
+        entry
+            .ok()
+            .and_then(|e| e.file_name().into_string().ok())
+            .is_none_or(|name| name != constants::COMPANION_LOCKFILE_NAME)
+    });
+    if has_foreign_entry {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -152,6 +165,7 @@ fn prune_stale_entries(
     dir: &Path,
     out_dir: &Path,
     manifest_rel: &Path,
+    companion_lock_rel: &Path,
     plan: &EmitPlan,
     summary: &mut EmitSummary,
 ) -> io::Result<bool> {
@@ -163,7 +177,14 @@ fn prune_stale_entries(
         let file_type = entry.file_type()?;
 
         if file_type.is_dir() {
-            if prune_stale_entries(&path, out_dir, manifest_rel, plan, summary)? {
+            if prune_stale_entries(
+                &path,
+                out_dir,
+                manifest_rel,
+                companion_lock_rel,
+                plan,
+                summary,
+            )? {
                 has_remaining = true;
             } else {
                 fs::remove_dir(&path)?;
@@ -172,7 +193,7 @@ fn prune_stale_entries(
             let rel = path
                 .strip_prefix(out_dir)
                 .expect("managed entry must reside under out_dir");
-            if rel == manifest_rel {
+            if rel == manifest_rel || rel == companion_lock_rel {
                 has_remaining = true;
             } else if !plan.files().contains_key(rel) {
                 fs::remove_file(&path)?;

@@ -6,6 +6,7 @@ pub mod layout;
 pub mod luau;
 pub mod resolve;
 pub mod roblox_api;
+pub mod schema;
 pub mod stages;
 pub mod types;
 
@@ -15,15 +16,18 @@ use std::path::PathBuf;
 
 use diagnostics::Diagnostics;
 use feature::Feature;
+pub use ir::EmitMode;
 use ir::{EmitPlan, ModuleIr, ProjectIr};
+pub use schema::ProjectSchema;
 use stages::emit::EmitSummary;
 
 use crate::config::{self, ConfigError};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CompileOptions {
     pub root_dir: PathBuf,
     pub out_dir: Option<PathBuf>,
+    pub emit_mode: EmitMode,
 }
 
 pub struct CompileOutput {
@@ -31,6 +35,7 @@ pub struct CompileOutput {
     pub emit_plan: EmitPlan,
     pub diagnostics: Diagnostics,
     pub emit_summary: Option<EmitSummary>,
+    pub schema: ProjectSchema,
 }
 
 #[derive(Debug)]
@@ -81,7 +86,12 @@ pub fn compile_with_features(
     let parsed_files = stages::parse::parse_files(discovered.sources, &mut diagnostics);
 
     // Stage 2: Extract (raw Luau ASTs are dropped right after this stage)
-    let mut project = ProjectIr::new(options.root_dir.clone(), config, discovered.scope_roots);
+    let mut project = ProjectIr::new(
+        options.root_dir.clone(),
+        config,
+        options.emit_mode,
+        discovered.scope_roots,
+    );
     for feature in features {
         feature.init(&mut project);
     }
@@ -136,6 +146,12 @@ pub fn compile_with_features(
         feature.validate(&mut project, &mut diagnostics);
     }
 
+    // Collect read-only feature schema metadata for tooling/MCP.
+    let mut schema = ProjectSchema::default();
+    for feature in features {
+        feature.collect_schema(&project, &mut schema);
+    }
+
     // Stage 4: Generate (only if no errors so far)
     let mut emit_plan = EmitPlan::new();
     if !diagnostics.has_errors() {
@@ -164,5 +180,6 @@ pub fn compile_with_features(
         emit_plan,
         diagnostics,
         emit_summary,
+        schema,
     })
 }

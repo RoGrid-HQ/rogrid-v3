@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::compiler::diagnostics::{Diagnostic, Severity};
 use crate::compiler::layout::display_forward_slashes;
-use crate::compiler::{CompileOptions, CompileOutput, compile};
+use crate::compiler::{CompileError, CompileOptions, CompileOutput, EmitMode, compile};
 
 pub fn current_project_dir() -> Result<PathBuf, ExitCode> {
     env::current_dir().map_err(|err| {
@@ -14,21 +14,64 @@ pub fn current_project_dir() -> Result<PathBuf, ExitCode> {
     })
 }
 
-pub fn run_compile(root_dir: &Path, emit: bool) -> Result<CompileOutput, ExitCode> {
+pub fn run_compile(root_dir: &Path, emit: bool, emit_mode: EmitMode) -> Result<CompileOutput, ExitCode> {
+    let started = Instant::now();
+    let output = match compile_and_print(root_dir, emit, emit_mode, started) {
+        Ok(output) => output,
+        Err(()) => return Err(ExitCode::FAILURE),
+    };
+
+    if output.diagnostics.has_errors() {
+        return Err(ExitCode::FAILURE);
+    }
+
+    Ok(output)
+}
+
+/// Runs compilation and prints diagnostics/summary, returning `Ok(CompileOutput)` even when
+/// compilation produced diagnostics (so `rogrid dev` can publish live errors to the Companion Hub).
+pub fn run_compile_report(
+    root_dir: &Path,
+    emit: bool,
+    emit_mode: EmitMode,
+) -> Result<CompileOutput, CompileError> {
     let started = Instant::now();
     let options = CompileOptions {
         root_dir: root_dir.to_path_buf(),
         out_dir: emit.then(|| root_dir.to_path_buf()),
+        emit_mode,
+    };
+
+    let output = compile(&options)?;
+    print_compile_outcome(&output, started);
+    Ok(output)
+}
+
+fn compile_and_print(
+    root_dir: &Path,
+    emit: bool,
+    emit_mode: EmitMode,
+    started: Instant,
+) -> Result<CompileOutput, ()> {
+    let options = CompileOptions {
+        root_dir: root_dir.to_path_buf(),
+        out_dir: emit.then(|| root_dir.to_path_buf()),
+        emit_mode,
     };
 
     let output = match compile(&options) {
         Ok(output) => output,
         Err(err) => {
             eprintln!("error: {err}");
-            return Err(ExitCode::FAILURE);
+            return Err(());
         }
     };
 
+    print_compile_outcome(&output, started);
+    Ok(output)
+}
+
+fn print_compile_outcome(output: &CompileOutput, started: Instant) {
     for diag in output.diagnostics.items() {
         eprintln!("{}", format_diagnostic(diag));
     }
@@ -44,7 +87,7 @@ pub fn run_compile(root_dir: &Path, emit: bool) -> Result<CompileOutput, ExitCod
             "rogrid: failed with {error_count} error{}",
             if error_count == 1 { "" } else { "s" }
         );
-        return Err(ExitCode::FAILURE);
+        return;
     }
 
     let elapsed_ms = started.elapsed().as_millis();
@@ -73,8 +116,6 @@ pub fn run_compile(root_dir: &Path, emit: bool) -> Result<CompileOutput, ExitCod
             if module_count == 1 { "" } else { "s" }
         );
     }
-
-    Ok(output)
 }
 
 pub fn format_diagnostic(diag: &Diagnostic) -> String {

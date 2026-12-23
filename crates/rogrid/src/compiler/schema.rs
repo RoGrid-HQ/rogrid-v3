@@ -1,0 +1,90 @@
+use serde::{Deserialize, Serialize};
+
+use crate::compiler::ir::Scope;
+use crate::config::ProjectConfig;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParamSchema {
+    pub name: String,
+    pub ty: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointSchema {
+    pub specifier: String,
+    pub name: String,
+    pub direction: String,
+    pub kind: String,
+    pub unreliable: bool,
+    pub await_void: bool,
+    pub has_check: bool,
+    pub params: Vec<ParamSchema>,
+    pub return_types: Vec<String>,
+    pub scope: String,
+    pub places: Vec<String>,
+    pub source_file: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateSchema {
+    pub name: String,
+    pub kind: String,
+    pub visibility: String,
+    pub nullable: bool,
+    pub value_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dict_key_type: Option<String>,
+    pub scope: String,
+    pub places: Vec<String>,
+    pub source_file: String,
+    pub line: u32,
+}
+
+/// Feature-agnostic read-only schema snapshot contributed by compiler features
+/// via `Feature::collect_schema` for Inspector/MCP tooling.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSchema {
+    pub endpoints: Vec<EndpointSchema>,
+    pub states: Vec<StateSchema>,
+}
+
+impl ProjectSchema {
+    pub fn filtered_for_place(&self, place: Option<&str>) -> Self {
+        let Some(place) = place else {
+            return self.clone();
+        };
+        Self {
+            endpoints: self
+                .endpoints
+                .iter()
+                .filter(|ep| ep.places.is_empty() || ep.places.iter().any(|p| p == place))
+                .cloned()
+                .collect(),
+            states: self
+                .states
+                .iter()
+                .filter(|st| st.places.is_empty() || st.places.iter().any(|p| p == place))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+/// Returns the sorted list of place names in `config` that include `scope`
+/// (empty for single-place projects).
+pub fn matching_places(config: &ProjectConfig, scope: &Scope) -> Vec<String> {
+    if !config.is_multi_place() {
+        return Vec::new();
+    }
+    config
+        .places
+        .keys()
+        .filter(|place| config.includes_scope(scope, Some(place.as_str())))
+        .cloned()
+        .collect()
+}

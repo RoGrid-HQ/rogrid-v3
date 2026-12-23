@@ -91,6 +91,7 @@ print(bought)
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
 
@@ -254,6 +255,7 @@ local _ = Queue.join()
     let ok = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
@@ -284,6 +286,7 @@ local _ = Queue.join()
     let err = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(err.diagnostics.has_errors());
@@ -368,6 +371,7 @@ end)
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -450,6 +454,7 @@ export const ping = rg.remote(
     let output = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(
@@ -500,6 +505,7 @@ fn covers_net_audit_edge_cases_and_invariants() {
     let out = compile(&CompileOptions {
         root_dir: rogrid_only.path().to_path_buf(),
         out_dir: Some(rogrid_only.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
@@ -550,6 +556,7 @@ end)
     let nested_out = compile(&CompileOptions {
         root_dir: nested.path().to_path_buf(),
         out_dir: Some(nested.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(
@@ -640,6 +647,7 @@ export const okNilCheck = rg.remote({ check = nil }, function(msg: string) local
     let err_out = compile(&CompileOptions {
         root_dir: errs.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(err_out.diagnostics.has_errors());
@@ -690,6 +698,7 @@ end)
     let shadow_out = compile(&CompileOptions {
         root_dir: shadow.path().to_path_buf(),
         out_dir: Some(shadow.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(
@@ -738,6 +747,7 @@ end)
     let out = compile(&CompileOptions {
         root_dir: ok_dir.path().to_path_buf(),
         out_dir: Some(ok_dir.path().to_path_buf()),
+        ..Default::default()
     })
     .unwrap();
     assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
@@ -803,6 +813,7 @@ end)
     let bad_out = compile(&CompileOptions {
         root_dir: bad_dir.path().to_path_buf(),
         out_dir: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(bad_out.diagnostics.has_errors());

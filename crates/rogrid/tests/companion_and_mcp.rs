@@ -1,0 +1,326 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use rogrid::companion::CompanionServer;
+use rogrid::compiler::{CompileOptions, EmitMode, compile};
+use rogrid::constants;
+use rogrid::mcp;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rogrid-int-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_file(base: &Path, rel: &str, contents: &str) {
+    let path = base.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+fn build_masked_text_frame(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    let mut frame = vec![0x81];
+    if bytes.len() < 126 {
+        frame.push(0x80 | (bytes.len() as u8));
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    frame
+}
+
+fn open_ws(port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let handshake = format!(
+        "GET /v1/ws HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).unwrap();
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).unwrap();
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(resp.contains("101 Switching Protocols"), "handshake failed: {resp}");
+    stream
+}
+
+#[test]
+fn dev_mode_emits_place_metadata_and_release_strips_it() {
+    let dir = TempDir::new("dev-vs-release");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        r#"
+[project]
+name = "sky-clash"
+
+[places.lobby]
+groups = []
+
+[places.arena]
+groups = []
+"#,
+    );
+    write_file(dir.path(), "src/server/Core.luau", "--!strict\nreturn {}\n");
+    write_file(dir.path(), "places/lobby/server/Lobby.luau", "--!strict\nreturn {}\n");
+    write_file(dir.path(), "places/arena/server/Arena.luau", "--!strict\nreturn {}\n");
+
+    let dev_out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        emit_mode: EmitMode::Dev,
+    })
+    .unwrap();
+    assert!(
+        !dev_out.diagnostics.has_errors(),
+        "unexpected diagnostics: {:?}",
+        dev_out.diagnostics.items()
+    );
+
+    let lobby_meta_path = dir
+        .path()
+        .join(".rogrid/places/lobby/out/ReplicatedStorage/RoGrid")
+        .join(constants::ROJO_META_FILE_NAME);
+    let arena_meta_path = dir
+        .path()
+        .join(".rogrid/places/arena/out/ReplicatedStorage/RoGrid")
+        .join(constants::ROJO_META_FILE_NAME);
+
+    let lobby_meta: Value =
+        serde_json::from_str(&fs::read_to_string(&lobby_meta_path).unwrap()).unwrap();
+    let arena_meta: Value =
+        serde_json::from_str(&fs::read_to_string(&arena_meta_path).unwrap()).unwrap();
+
+    assert_eq!(
+        lobby_meta["properties"]["Attributes"][constants::ATTR_ROGRID_PROJECT]["String"],
+        "sky-clash"
+    );
+    assert_eq!(
+        lobby_meta["properties"]["Attributes"][constants::ATTR_ROGRID_PLACE]["String"],
+        "lobby"
+    );
+    assert_eq!(
+        arena_meta["properties"]["Attributes"][constants::ATTR_ROGRID_PLACE]["String"],
+        "arena"
+    );
+
+    // Release build strips dev metadata cleanly.
+    let rel_out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        emit_mode: EmitMode::Release,
+    })
+    .unwrap();
+    assert!(!rel_out.diagnostics.has_errors());
+    assert!(!lobby_meta_path.exists());
+    assert!(!arena_meta_path.exists());
+}
+
+#[test]
+fn companion_hub_multiplace_websockets_and_mcp_end_to_end() {
+    let dir = TempDir::new("e2e-multiplace-mcp");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        r#"
+[project]
+name = "battle-royale"
+
+[places.lobby]
+groups = ["hud"]
+
+[places.arena]
+groups = ["hud"]
+"#,
+    );
+    write_file(
+        dir.path(),
+        "groups/hud/server/Banner.luau",
+        r#"
+--!strict
+local State = require("@rogrid/state")
+local banner = State.global("banner", { text = "Welcome" })
+return { banner = banner }
+"#,
+    );
+    write_file(
+        dir.path(),
+        "places/lobby/server/Queue.luau",
+        r#"
+--!strict
+local Net = require("@rogrid/net")
+local Queue = {}
+Queue.join = Net.remote(function(player: Player, mode: string): boolean
+    return mode ~= ""
+end)
+return Queue
+"#,
+    );
+    write_file(
+        dir.path(),
+        "places/arena/server/Combat.luau",
+        r#"
+--!strict
+local Net = require("@rogrid/net")
+local Combat = {}
+Combat.hit = Net.remote(function(player: Player, targetId: number)
+end)
+return Combat
+"#,
+    );
+
+    let compiled = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        emit_mode: EmitMode::Dev,
+    })
+    .unwrap();
+    assert!(
+        !compiled.diagnostics.has_errors(),
+        "unexpected diagnostics: {:?}",
+        compiled.diagnostics.items()
+    );
+
+    let mut server = CompanionServer::start(dir.path(), &compiled.project.config, 0).unwrap();
+    server.state().update_from_compile(&compiled);
+
+    // Rebuild must NOT prune `.rogrid/companion.json`.
+    let rebuilt = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        emit_mode: EmitMode::Dev,
+    })
+    .unwrap();
+    assert!(!rebuilt.diagnostics.has_errors());
+    assert!(
+        dir.path()
+            .join(".rogrid")
+            .join(constants::COMPANION_LOCKFILE_NAME)
+            .is_file()
+    );
+
+    // Connect two Studio windows simultaneously: lobby (edit) and arena (play_server).
+    let mut lobby_ws = open_ws(server.port());
+    lobby_ws
+        .write_all(&build_masked_text_frame(
+            &json!({
+                "type": "hello",
+                "instanceId": "studio-lobby",
+                "mode": "edit",
+                "project": "battle-royale",
+                "place": "lobby",
+                "placeId": 1001,
+                "gameId": 42
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let mut arena_ws = open_ws(server.port());
+    arena_ws
+        .write_all(&build_masked_text_frame(
+            &json!({
+                "type": "hello",
+                "instanceId": "studio-arena",
+                "mode": "play_server",
+                "project": "battle-royale",
+                "place": "arena",
+                "placeId": 1002,
+                "gameId": 42
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    // Wait for both WebSocket sessions to register.
+    let mut both_connected = false;
+    for _ in 0..50 {
+        if server.state().status_response().sessions.len() == 2 {
+            both_connected = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(both_connected, "expected both lobby and arena Studio sessions");
+
+    // MCP `rogrid_status` sees both connected Studio sessions live.
+    let status_resp = mcp::handle_request_json(
+        dir.path(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rogrid_status","arguments":{}}}"#,
+    )
+    .unwrap();
+    let status_body = &status_resp["result"]["structuredContent"];
+    assert_eq!(status_body["running"], true);
+    assert_eq!(status_body["project"], "battle-royale");
+    assert_eq!(status_body["compile"]["status"], "ok");
+    assert_eq!(status_body["sessions"].as_array().unwrap().len(), 2);
+
+    // MCP `rogrid_places` groups each connected session under its place.
+    let places_resp = mcp::handle_request_json(
+        dir.path(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rogrid_places","arguments":{}}}"#,
+    )
+    .unwrap();
+    let places = places_resp["result"]["structuredContent"]["places"]
+        .as_array()
+        .unwrap();
+    assert_eq!(places.len(), 2);
+    for place in places {
+        assert_eq!(place["connectedSessions"].as_array().unwrap().len(), 1);
+    }
+
+    // MCP `rogrid_schema` filters cleanly per place while including shared group states.
+    let lobby_schema_resp = mcp::handle_request_json(
+        dir.path(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{"place":"lobby"}}}"#,
+    )
+    .unwrap();
+    let lobby_schema = &lobby_schema_resp["result"]["structuredContent"];
+    assert_eq!(lobby_schema["source"], "live");
+    assert_eq!(lobby_schema["endpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(lobby_schema["endpoints"][0]["name"], "join");
+    assert_eq!(lobby_schema["states"].as_array().unwrap().len(), 1);
+    assert_eq!(lobby_schema["states"][0]["name"], "banner");
+
+    drop(lobby_ws);
+    drop(arena_ws);
+    server.shutdown();
+}

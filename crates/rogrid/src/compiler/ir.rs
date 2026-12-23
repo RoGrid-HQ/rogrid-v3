@@ -10,6 +10,13 @@ use crate::compiler::types::TypeRegistry;
 use crate::config::ProjectConfig;
 use crate::constants;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EmitMode {
+    #[default]
+    Release,
+    Dev,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Scope {
     Root,
@@ -149,6 +156,7 @@ pub struct VirtualModule {
 pub struct ProjectIr {
     pub root_dir: PathBuf,
     pub config: ProjectConfig,
+    pub emit_mode: EmitMode,
     /// Resolved code root directory (relative to `root_dir`) for each active scope.
     pub scope_roots: BTreeMap<Scope, PathBuf>,
     pub modules: Vec<ModuleIr>,
@@ -175,11 +183,13 @@ impl ProjectIr {
     pub fn new(
         root_dir: PathBuf,
         config: ProjectConfig,
+        emit_mode: EmitMode,
         scope_roots: BTreeMap<Scope, PathBuf>,
     ) -> Self {
         Self {
             root_dir,
             config,
+            emit_mode,
             scope_roots,
             modules: Vec::new(),
             module_index: ModuleIndex::default(),

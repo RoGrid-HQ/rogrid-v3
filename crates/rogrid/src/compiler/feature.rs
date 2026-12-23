@@ -1,5 +1,6 @@
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
+use crate::compiler::schema::ProjectSchema;
 
 /// Contract implemented by every compiler feature under `compiler/features/<name>/`.
 ///
@@ -33,4 +34,7 @@ pub trait Feature {
         _diagnostics: &mut Diagnostics,
     ) {
     }
+
+    /// Optional introspection hook: contribute read-only schema metadata for tooling/MCP.
+    fn collect_schema(&self, _project: &ProjectIr, _schema: &mut ProjectSchema) {}
 }

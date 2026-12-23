@@ -1,13 +1,14 @@
 use std::process::ExitCode;
 
 use crate::cli::output;
+use crate::compiler::EmitMode;
 
 pub fn run() -> ExitCode {
     let Ok(root_dir) = output::current_project_dir() else {
         return ExitCode::FAILURE;
     };
 
-    match output::run_compile(&root_dir, true) {
+    match output::run_compile(&root_dir, true, EmitMode::Release) {
         Ok(_) => ExitCode::SUCCESS,
         Err(code) => code,
     }
