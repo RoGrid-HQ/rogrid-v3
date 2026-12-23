@@ -5,6 +5,7 @@ pub mod ir;
 pub mod layout;
 pub mod luau;
 pub mod resolve;
+pub mod roblox_api;
 pub mod stages;
 pub mod types;
 
@@ -132,7 +133,7 @@ pub fn compile_with_features(
 
     // Stage 3: Validate
     for feature in features {
-        feature.validate(&project, &mut diagnostics);
+        feature.validate(&mut project, &mut diagnostics);
     }
 
     // Stage 4: Generate (only if no errors so far)

@@ -1,8 +1,7 @@
 mod codegen;
 mod extract;
-pub mod ir;
+mod ir;
 mod stubs;
-mod types;
 mod validate;
 mod validators;
 
@@ -28,7 +27,7 @@ impl Feature for NetFeature {
         extract::extract(file, project, diagnostics);
     }
 
-    fn validate(&self, project: &ProjectIr, diagnostics: &mut Diagnostics) {
+    fn validate(&self, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
         validate::validate(project, diagnostics);
     }
 

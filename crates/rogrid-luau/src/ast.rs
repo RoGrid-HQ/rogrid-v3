@@ -75,8 +75,7 @@ pub struct ExportedCall {
     pub export_name: String,
     pub object: String,
     pub method: String,
-    #[serde(default)]
-    pub require_target: Option<String>,
+    pub require_target: String,
     pub args: Vec<CallArg>,
     pub span: Span,
 }
@@ -85,8 +84,7 @@ pub struct ExportedCall {
 pub struct MemberCall {
     pub object: String,
     pub method: String,
-    #[serde(default)]
-    pub require_target: Option<String>,
+    pub require_target: String,
     pub args: Vec<CallArg>,
     pub top_level: bool,
     pub binding_name: Option<String>,
@@ -105,7 +103,6 @@ pub enum CallArg {
     },
     Table {
         fields: Vec<TableField>,
-        #[serde(default)]
         non_record_spans: Vec<Span>,
         span: Span,
     },
@@ -163,7 +160,6 @@ pub enum LiteralValue {
     },
     Table {
         fields: Vec<TableField>,
-        #[serde(default)]
         non_record_spans: Vec<Span>,
     },
     TypeAssertion {
@@ -177,6 +173,5 @@ pub struct ModuleDetails {
     pub require_bindings: Vec<RequireBinding>,
     pub type_aliases: Vec<TypeAliasDecl>,
     pub exported_calls: Vec<ExportedCall>,
-    #[serde(default)]
     pub member_calls: Vec<MemberCall>,
 }

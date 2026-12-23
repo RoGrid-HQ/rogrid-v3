@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rogrid_luau::Span;
 
 use crate::compiler::ir::Scope;
-use crate::compiler::types::TypeExpr;
+use crate::compiler::types::{LuauType, TypeExpr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateKind {
@@ -19,6 +19,13 @@ pub enum StateVisibility {
     Private,
 }
 
+/// Validated, resolved schema cached on `StateDeclIr` during Stage 3 (`validate`).
+#[derive(Debug, Clone)]
+pub struct ResolvedStateSchema {
+    pub value_type: LuauType,
+    pub dict_key: Option<LuauType>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StateDeclIr {
     pub name: String,
@@ -31,6 +38,8 @@ pub struct StateDeclIr {
     pub binding_annotation: Option<TypeExpr>,
     /// Value / row type lowered from the initial literal or type assertion (None for bare `nil` with binding annotation).
     pub initial_type: Option<TypeExpr>,
+    /// Populated during Stage 3 (`validate`) when the state schema is valid.
+    pub resolved: Option<ResolvedStateSchema>,
     pub source_module: PathBuf,
     pub scope: Scope,
     pub span: Span,

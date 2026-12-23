@@ -218,11 +218,12 @@ end
     )
     .unwrap();
     assert!(runtime_src.contains(constants::ROBLOX_STATE_REMOTE));
-    assert!(runtime_src.contains(constants::STATE_DELETE_TOKEN));
-    assert!(runtime_src.contains(constants::STATE_MAP_TAG));
-    assert!(runtime_src.contains("encodeWire"));
-    assert!(runtime_src.contains("decodeWire"));
-    assert!(runtime_src.contains("if key ~= nil then"));
+    assert!(runtime_src.contains("local OP_REMOVE = 0"));
+    assert!(runtime_src.contains("local OP_EDIT = 3"));
+    assert!(runtime_src.contains("scanAllStores()"));
+    assert!(runtime_src.contains("if childKey ~= nil then"));
+    assert!(!runtime_src.contains("__rogrid_del_v1__"));
+    assert!(!runtime_src.contains("__rogrid_map_v1__"));
     assert!(runtime_src.contains("Players.PlayerRemoving:Connect(function(leavingPlayer: Player)"));
     assert!(runtime_src.contains("if player.Parent == nil or subscribedPlayers[player] then"));
     assert!(runtime_src.contains("isViewerSetEmpty"));

@@ -758,7 +758,7 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
 {
     JsonWriter w;
     if (!root)
-        return "{\"require_bindings\":[],\"type_aliases\":[],\"exported_calls\":[]}";
+        return "{\"require_bindings\":[],\"type_aliases\":[],\"exported_calls\":[],\"member_calls\":[]}";
 
     struct RequireBinding
     {

@@ -1,5 +1,4 @@
 use crate::compiler::features::state::ir::{StateDeclIr, StateIr, StateKind, StateVisibility};
-use crate::compiler::features::state::validate::resolve_state_schema;
 use crate::compiler::ir::{EmitPlan, ProjectIr, Realm, Scope};
 use crate::compiler::layout::{RoGridStubTarget, rogrid_stub_targets};
 use crate::compiler::luau;
@@ -21,8 +20,8 @@ pub fn emit_stubs(project: &ProjectIr, state_ir: &StateIr, emit_plan: &mut EmitP
             .collect();
 
         let source = match target.realm {
-            Some(Realm::Client) => build_client_stub(project, &visible_decls),
-            Some(Realm::Server) | None | Some(_) => build_server_stub(project, &visible_decls),
+            Some(Realm::Client) => build_client_stub(&visible_decls),
+            _ => build_server_stub(&visible_decls),
         };
 
         emit_plan.insert(target.dir.join(&state_file_name), source);
@@ -47,7 +46,7 @@ fn is_decl_visible_in_stub_target(
 }
 
 /// Shared Luau type declarations for `@rogrid/state` options and viewer targets.
-pub(crate) fn rogrid_state_types_decl() -> String {
+fn rogrid_state_types_decl() -> String {
     format!(
         r#"export type GlobalOptions = {{
 	{private}: boolean?,
@@ -65,23 +64,23 @@ export type DictKey = string | number | Team
     )
 }
 
-pub(crate) fn global_signature() -> &'static str {
+fn global_signature() -> &'static str {
     "(<T>(name: string, initial: T) -> T)\n\t\t& (<T>(name: string, options: GlobalOptions, initial: T) -> T)"
 }
 
-pub(crate) fn player_signature() -> &'static str {
+fn player_signature() -> &'static str {
     "(<T>(name: string, initial: T) -> { [Player]: T })\n\t\t& (<T>(name: string, options: PublicOptions, initial: T) -> { [Player]: T })"
 }
 
-pub(crate) fn dict_signature() -> &'static str {
+fn dict_signature() -> &'static str {
     "(<V>(name: string, initial: V) -> { [string]: V })\n\t\t& (<V>(name: string, options: PublicOptions, initial: V) -> { [string]: V })\n\t\t& (<V>(name: string, initial: V) -> { [number]: V })\n\t\t& (<V>(name: string, options: PublicOptions, initial: V) -> { [number]: V })\n\t\t& (<V>(name: string, initial: V) -> { [Team]: V })\n\t\t& (<V>(name: string, options: PublicOptions, initial: V) -> { [Team]: V })"
 }
 
-pub(crate) fn show_hide_signature() -> &'static str {
+fn show_hide_signature() -> &'static str {
     "((store: unknown, target: ViewerTarget) -> ())\n\t\t& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())"
 }
 
-fn build_server_stub(project: &ProjectIr, decls: &[&StateDeclIr]) -> String {
+fn build_server_stub(decls: &[&StateDeclIr]) -> String {
     let types_decl = rogrid_state_types_decl();
     let mut out = String::from(luau::GENERATED_HEADER);
     out.push_str(&types_decl);
@@ -127,7 +126,9 @@ return {{
     ));
 
     for decl in decls {
-        let server_ty = render_state_type(decl, project, false);
+        let Some(server_ty) = render_state_type(decl, false) else {
+            continue;
+        };
         out.push_str(&format!(
             "\t{} = (nil :: unknown) :: {},\n",
             decl.name, server_ty
@@ -138,7 +139,7 @@ return {{
     out
 }
 
-fn build_client_stub(project: &ProjectIr, decls: &[&StateDeclIr]) -> String {
+fn build_client_stub(decls: &[&StateDeclIr]) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
 
     if decls.is_empty() {
@@ -148,7 +149,9 @@ fn build_client_stub(project: &ProjectIr, decls: &[&StateDeclIr]) -> String {
 
     out.push_str("export type ClientState = {\n");
     for decl in decls {
-        let client_ty = render_state_type(decl, project, true);
+        let Some(client_ty) = render_state_type(decl, true) else {
+            continue;
+        };
         out.push_str(&format!("\tread {}: {},\n", decl.name, client_ty));
     }
     out.push_str("}\n\n");
@@ -156,56 +159,55 @@ fn build_client_stub(project: &ProjectIr, decls: &[&StateDeclIr]) -> String {
     out
 }
 
-fn render_state_type(decl: &StateDeclIr, project: &ProjectIr, for_client: bool) -> String {
-    let schema = resolve_state_schema(decl, project)
-        .ok()
-        .expect("state schema was validated in Stage 3");
+fn render_state_type(decl: &StateDeclIr, for_client: bool) -> Option<String> {
+    let schema = decl.resolved.as_ref()?;
+    let value_type = schema.value_type.clone();
 
     if !for_client {
-        return match decl.kind {
-            StateKind::Global => schema.value_type.to_luau_type(),
+        return Some(match decl.kind {
+            StateKind::Global => value_type.to_luau_type(),
             StateKind::Player => {
                 let row_ty = if decl.nullable {
-                    ensure_optional(schema.value_type)
+                    ensure_optional(value_type)
                 } else {
-                    schema.value_type
+                    value_type
                 };
                 format!("{{ [Player]: {} }}", row_ty.to_luau_type())
             }
             StateKind::Dict => {
-                let key_ty = schema.dict_key.unwrap_or(LuauType::String);
+                let key_ty = schema.dict_key.as_ref().unwrap_or(&LuauType::String);
                 format!(
                     "{{ [{}]: {} }}",
                     key_ty.to_luau_type(),
-                    schema.value_type.to_luau_type()
+                    value_type.to_luau_type()
                 )
             }
-        };
+        });
     }
 
     // All client states are read-only and `nil` until the server sends the first sync.
-    match decl.kind {
-        StateKind::Global => ensure_optional(schema.value_type).to_readonly_luau_type(),
+    Some(match decl.kind {
+        StateKind::Global => ensure_optional(value_type).to_readonly_luau_type(),
         StateKind::Player => match decl.visibility {
-            StateVisibility::Private => ensure_optional(schema.value_type).to_readonly_luau_type(),
+            StateVisibility::Private => ensure_optional(value_type).to_readonly_luau_type(),
             StateVisibility::Public => {
                 let row_ty = if decl.nullable {
-                    ensure_optional(schema.value_type)
+                    ensure_optional(value_type)
                 } else {
-                    schema.value_type
+                    value_type
                 };
                 format!("{{ read [Player]: {} }}?", row_ty.to_readonly_luau_type())
             }
         },
         StateKind::Dict => {
-            let key_ty = schema.dict_key.unwrap_or(LuauType::String);
+            let key_ty = schema.dict_key.as_ref().unwrap_or(&LuauType::String);
             format!(
                 "{{ read [{}]: {} }}?",
                 key_ty.to_luau_type(),
-                schema.value_type.to_readonly_luau_type()
+                value_type.to_readonly_luau_type()
             )
         }
-    }
+    })
 }
 
 fn ensure_optional(ty: LuauType) -> LuauType {

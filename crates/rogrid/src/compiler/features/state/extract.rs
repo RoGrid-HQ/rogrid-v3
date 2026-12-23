@@ -79,7 +79,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
     for call in &file.ast.member_calls {
         // Match exact `AstLocal` require target so shadowed local bindings named `State`
         // cannot be mistaken for `@rogrid/state`.
-        if call.require_target.as_deref() != Some(state_spec) {
+        if call.require_target != state_spec {
             continue;
         }
 
@@ -348,6 +348,7 @@ fn extract_state_decl(
         nullable,
         binding_annotation,
         initial_type,
+        resolved: None,
         source_module: file_path.to_path_buf(),
         scope: scope.clone(),
         span: call.span,

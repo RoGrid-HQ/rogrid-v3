@@ -1,6 +1,6 @@
 mod codegen;
 mod extract;
-pub mod ir;
+mod ir;
 mod stubs;
 mod validate;
 
@@ -27,7 +27,7 @@ impl Feature for StateFeature {
         extract::extract(file, project, diagnostics);
     }
 
-    fn validate(&self, project: &ProjectIr, diagnostics: &mut Diagnostics) {
+    fn validate(&self, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
         validate::validate(project, diagnostics);
     }
 

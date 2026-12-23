@@ -1,11 +1,8 @@
 use std::path::Path;
 
-use crate::compiler::features::net::codegen::{
-    net_module_file_path, remote_export_signature, rogrid_remote_types_decl,
-};
+use crate::compiler::features::net::codegen::net_module_file_path;
 use crate::compiler::features::net::ir::{EndpointDirection, NetIr, NetModuleIr};
-use crate::compiler::features::net::types;
-use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr};
+use crate::compiler::ir::{EmitPlan, ProjectIr};
 use crate::compiler::layout::rogrid_stub_targets;
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
@@ -39,9 +36,29 @@ pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan)
             .join(constants::ALIAS_NET)
             .join(net_module_file_path(&net_mod.net_rel_path, &all_net_paths));
 
-        let stub_src = build_net_module_stub(module, net_mod, project);
+        let stub_src = build_net_module_stub(net_mod);
         emit_plan.insert(stub_path, stub_src);
     }
+}
+
+fn rogrid_remote_types_decl() -> String {
+    format!(
+        r#"export type Check<A...> = (A...) -> boolean
+
+export type RemoteOptions<A...> = {{
+	{unreliable}: boolean?,
+	{await_opt}: boolean?,
+	{check}: (Check<A...> | {{ Check<A...> }})?,
+}}
+"#,
+        unreliable = constants::NET_OPT_UNRELIABLE,
+        await_opt = constants::NET_OPT_AWAIT,
+        check = constants::NET_OPT_CHECK,
+    )
+}
+
+fn remote_export_signature() -> &'static str {
+    "(<A..., R...>(handler: (A...) -> R...) -> (A...) -> R...)\n\t\t& (<A..., R...>(options: RemoteOptions<A...>, handler: (A...) -> R...) -> (A...) -> R...)"
 }
 
 fn rogrid_net_stub_source() -> String {
@@ -68,7 +85,7 @@ return {{
     )
 }
 
-fn build_net_module_stub(module: &ModuleIr, net_mod: &NetModuleIr, project: &ProjectIr) -> String {
+fn build_net_module_stub(net_mod: &NetModuleIr) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
 
     let has_s2c = net_mod
@@ -82,7 +99,9 @@ fn build_net_module_stub(module: &ModuleIr, net_mod: &NetModuleIr, project: &Pro
     out.push_str("local Net = {}\n\n");
 
     for ep in &net_mod.endpoints {
-        let sig = types::resolve_endpoint_signature(ep, module, project);
+        let Some(sig) = &ep.resolved else {
+            continue;
+        };
         let formatted_params: Vec<String> = sig
             .payload_params
             .iter()

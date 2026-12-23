@@ -43,7 +43,7 @@ impl Feature for ExportCollectorFeature {
         }
     }
 
-    fn validate(&self, project: &ProjectIr, diagnostics: &mut Diagnostics) {
+    fn validate(&self, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
         let Some(forbidden) = self.forbid_name else {
             return;
         };

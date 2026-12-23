@@ -21,8 +21,9 @@ pub trait Feature {
     ) {
     }
 
-    /// Stage 3: Validate cross-file invariants against typed IR.
-    fn validate(&self, _project: &ProjectIr, _diagnostics: &mut Diagnostics) {}
+    /// Stage 3: Validate cross-file invariants against typed IR and optionally cache
+    /// resolved feature-private data inside `project.features` (must not mutate shared fields).
+    fn validate(&self, _project: &mut ProjectIr, _diagnostics: &mut Diagnostics) {}
 
     /// Stage 4: Contribute generated Luau, runtime modules, or type stubs to `EmitPlan`.
     fn generate(

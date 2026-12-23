@@ -111,30 +111,37 @@ fn path_is_relevant(
     for component in rel.components() {
         if let Component::Normal(name) = component
             && let Some(name_str) = name.to_str()
-            && constants::DEFAULT_IGNORED_DIRS.contains(&name_str)
+            && name_str.starts_with('.')
         {
             return false;
         }
     }
 
-    let is_config = rel == Path::new(constants::CONFIG_FILE_NAME);
+    if rel == Path::new(constants::CONFIG_FILE_NAME) {
+        return true;
+    }
+
+    let Some(Component::Normal(top_level)) = rel.components().next() else {
+        return false;
+    };
+    let Some(top_str) = top_level.to_str() else {
+        return false;
+    };
+    if !constants::SOURCE_ROOT_DIRS.contains(&top_str) {
+        return false;
+    }
+
     let is_luau = rel
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext == constants::LUAU_EXTENSION);
 
-    if is_config || is_luau {
+    if is_luau {
         return true;
     }
 
-    if is_structural {
-        let is_hidden = rel
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with('.'));
-        if !is_hidden && (path.is_dir() || rel.extension().is_none()) {
-            return true;
-        }
+    if is_structural && (path.is_dir() || rel.extension().is_none()) {
+        return true;
     }
 
     false
@@ -176,6 +183,36 @@ mod tests {
         ));
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/src/server/.luaurc"),
+            root,
+            out_dir,
+            true
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/Packages/Roact/init.luau"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/ServerPackages/ProfileService/init.luau"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/.git/HEAD"),
+            root,
+            out_dir,
+            true
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/node_modules/pkg/index.luau"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/target/debug/rogrid"),
             root,
             out_dir,
             true

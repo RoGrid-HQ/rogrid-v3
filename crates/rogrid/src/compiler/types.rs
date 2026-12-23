@@ -6,6 +6,7 @@ use rogrid_luau::{AstType, Span};
 use crate::compiler::ir::{ModuleIr, ProjectIr};
 use crate::compiler::luau;
 use crate::compiler::resolve::ResolvedTarget;
+use crate::compiler::roblox_api;
 use crate::constants;
 
 /// Feature-agnostic syntactic type expression lowered from `rogrid_luau::AstType`
@@ -61,55 +62,48 @@ impl TypeExpr {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RobloxType {
-    Vector3,
-    Vector2,
-    CFrame,
-    Color3,
-    UDim,
-    UDim2,
-    Buffer,
+    /// Wire-serializable Roblox datatype (e.g. `Vector3`, `CFrame`, `BrickColor`, `buffer`).
+    DataType(&'static str),
+    /// Base `Instance` type.
     Instance,
-    Player,
-    Team,
+    /// Concrete or abstract Roblox `Instance` subclass (e.g. `Player`, `Team`, `BasePart`, `Model`).
+    InstanceClass(String),
+    /// Roblox `Enum.<Name>` item type (e.g. `Enum.KeyCode`, `Enum.Material`).
+    Enum(String),
 }
 
 impl RobloxType {
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "Vector3" => Some(Self::Vector3),
-            "Vector2" => Some(Self::Vector2),
-            "CFrame" => Some(Self::CFrame),
-            "Color3" => Some(Self::Color3),
-            "UDim" => Some(Self::UDim),
-            "UDim2" => Some(Self::UDim2),
-            "buffer" => Some(Self::Buffer),
-            "Instance" => Some(Self::Instance),
-            "Player" => Some(Self::Player),
-            "Team" => Some(Self::Team),
-            _ => None,
+        if name == "Instance" {
+            return Some(Self::Instance);
         }
+        if let Some(dt) = roblox_api::lookup_wire_datatype(name) {
+            return Some(Self::DataType(dt));
+        }
+        if roblox_api::is_instance_class(name) {
+            return Some(Self::InstanceClass(name.to_string()));
+        }
+        None
     }
 
-    pub const fn luau_name(self) -> &'static str {
+    pub fn from_enum_name(name: &str) -> Option<Self> {
+        roblox_api::is_enum(name).then(|| Self::Enum(name.to_string()))
+    }
+
+    pub fn to_luau_name(&self) -> String {
         match self {
-            Self::Vector3 => "Vector3",
-            Self::Vector2 => "Vector2",
-            Self::CFrame => "CFrame",
-            Self::Color3 => "Color3",
-            Self::UDim => "UDim",
-            Self::UDim2 => "UDim2",
-            Self::Buffer => "buffer",
-            Self::Instance => "Instance",
-            Self::Player => "Player",
-            Self::Team => "Team",
+            Self::DataType(dt) => (*dt).to_string(),
+            Self::Instance => "Instance".to_string(),
+            Self::InstanceClass(cls) => cls.clone(),
+            Self::Enum(enum_name) => format!("Enum.{enum_name}"),
         }
     }
 }
 
 /// Resolved, validated Luau boundary type shared across compiler features.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LuauType {
     String,
     Number,
@@ -129,6 +123,23 @@ pub enum LuauType {
 }
 
 impl LuauType {
+    pub fn is_player(&self) -> bool {
+        matches!(self, Self::Roblox(RobloxType::InstanceClass(cls)) if cls == "Player")
+    }
+
+    pub fn is_team(&self) -> bool {
+        matches!(self, Self::Roblox(RobloxType::InstanceClass(cls)) if cls == "Team")
+    }
+
+    /// Returns `true` if `nil` is an accepted runtime value for this type.
+    pub fn is_nullable(&self) -> bool {
+        match self {
+            Self::Nil | Self::Optional(_) => true,
+            Self::Union(items) => items.iter().any(Self::is_nullable),
+            _ => false,
+        }
+    }
+
     /// Renders a valid `--!strict` Luau type expression.
     pub fn to_luau_type(&self) -> String {
         self.render_luau_type(false)
@@ -145,7 +156,7 @@ impl LuauType {
             Self::Number => "number".to_string(),
             Self::Boolean => "boolean".to_string(),
             Self::Nil => "nil".to_string(),
-            Self::Roblox(rt) => rt.luau_name().to_string(),
+            Self::Roblox(rt) => rt.to_luau_name(),
             Self::LiteralString(s) => format!("\"{}\"", luau::escape_string(s)),
             Self::LiteralBool(b) => b.to_string(),
             Self::Optional(inner) => match inner.as_ref() {
@@ -417,12 +428,19 @@ fn resolve_reference(
     depth: usize,
 ) -> Result<LuauType, String> {
     if let Some(module_binding) = prefix {
-        let Some(target_req) = project
+        let local_require = project
             .type_registry
             .require_bindings
             .get(&module.relative_path)
-            .and_then(|map| map.get(module_binding))
-        else {
+            .and_then(|map| map.get(module_binding));
+
+        if module_binding == "Enum" && local_require.is_none() {
+            return RobloxType::from_enum_name(name)
+                .map(LuauType::Roblox)
+                .ok_or_else(|| format!("unknown Roblox enum `Enum.{name}`"));
+        }
+
+        let Some(target_req) = local_require else {
             return Err(format!(
                 "cannot resolve type `{module_binding}.{name}`: `{module_binding}` is not a known required module"
             ));
@@ -518,4 +536,61 @@ fn expand_alias(
     let result = resolve_inner(ty, owner_module, project, visiting, depth + 1);
     visiting.remove(&key);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roblox_api_tables_are_strictly_sorted_and_cover_classes_datatypes_and_enums() {
+        for table in [
+            roblox_api::ROBLOX_WIRE_DATATYPES,
+            roblox_api::ROBLOX_INSTANCE_CLASSES,
+            roblox_api::ROBLOX_ENUMS,
+        ] {
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "roblox_api table not strictly sorted: `{}` >= `{}`",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+
+        assert_eq!(
+            RobloxType::from_name("Instance"),
+            Some(RobloxType::Instance)
+        );
+        assert_eq!(
+            RobloxType::from_name("Player"),
+            Some(RobloxType::InstanceClass("Player".to_string()))
+        );
+        assert_eq!(
+            RobloxType::from_name("BasePart"),
+            Some(RobloxType::InstanceClass("BasePart".to_string()))
+        );
+        assert_eq!(
+            RobloxType::from_name("Model"),
+            Some(RobloxType::InstanceClass("Model".to_string()))
+        );
+        assert_eq!(
+            RobloxType::from_name("BrickColor"),
+            Some(RobloxType::DataType("BrickColor"))
+        );
+        assert_eq!(
+            RobloxType::from_name("buffer"),
+            Some(RobloxType::DataType("buffer"))
+        );
+        assert_eq!(
+            RobloxType::from_enum_name("KeyCode"),
+            Some(RobloxType::Enum("KeyCode".to_string()))
+        );
+
+        assert_eq!(RobloxType::from_name("BasePrat"), None);
+        assert_eq!(RobloxType::from_name("Object"), None);
+        assert_eq!(RobloxType::from_name("RBXScriptSignal"), None);
+        assert_eq!(RobloxType::from_enum_name("NotARealEnum"), None);
+    }
 }

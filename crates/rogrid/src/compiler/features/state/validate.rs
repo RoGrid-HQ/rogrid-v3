@@ -4,45 +4,47 @@ use std::path::PathBuf;
 use rogrid_luau::Span;
 
 use crate::compiler::diagnostics::Diagnostics;
-use crate::compiler::features::state::ir::{StateDeclIr, StateIr, StateKind};
+use crate::compiler::features::state::ir::{ResolvedStateSchema, StateDeclIr, StateIr, StateKind};
 use crate::compiler::ir::ProjectIr;
 use crate::compiler::layout::display_forward_slashes;
-use crate::compiler::types::{LuauType, RobloxType, resolve_type};
+use crate::compiler::types::{LuauType, resolve_type};
 use crate::constants;
 
-/// Validated, resolved schema for a `StateDeclIr` shared by validation and stub generation.
-#[derive(Debug, Clone)]
-pub(crate) struct ResolvedStateSchema {
-    pub value_type: LuauType,
-    pub dict_key: Option<LuauType>,
+struct SchemaError {
+    code: &'static str,
+    message: String,
+    span: Span,
 }
 
-pub(crate) struct SchemaError {
-    pub code: &'static str,
-    pub message: String,
-    pub span: Span,
-}
+pub fn validate(project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
+    let mut resolved_schemas: Vec<(usize, ResolvedStateSchema)> = Vec::new();
 
-pub fn validate(project: &ProjectIr, diagnostics: &mut Diagnostics) {
-    let Some(state_ir) = project.features.get::<StateIr>() else {
-        return;
-    };
+    if let Some(state_ir) = project.features.get::<StateIr>() {
+        validate_unique_names(project, state_ir, diagnostics);
 
-    validate_unique_names(project, state_ir, diagnostics);
+        for (idx, decl) in state_ir.decls.iter().enumerate() {
+            match resolve_state_schema(decl, project) {
+                Ok(schema) => resolved_schemas.push((idx, schema)),
+                Err(err) => diagnostics.error(
+                    err.code,
+                    err.message,
+                    Some(decl.source_module.clone()),
+                    Some(err.span),
+                ),
+            }
+        }
+    }
 
-    for decl in &state_ir.decls {
-        if let Err(err) = resolve_state_schema(decl, project) {
-            diagnostics.error(
-                err.code,
-                err.message,
-                Some(decl.source_module.clone()),
-                Some(err.span),
-            );
+    if let Some(state_ir) = project.features.get_mut::<StateIr>() {
+        for (idx, schema) in resolved_schemas {
+            if let Some(decl) = state_ir.decls.get_mut(idx) {
+                decl.resolved = Some(schema);
+            }
         }
     }
 }
 
-pub(crate) fn resolve_state_schema(
+fn resolve_state_schema(
     decl: &StateDeclIr,
     project: &ProjectIr,
 ) -> Result<ResolvedStateSchema, SchemaError> {
@@ -91,11 +93,7 @@ pub(crate) fn resolve_state_schema(
                         span: ann.span(),
                     })?;
                 match resolved {
-                    LuauType::Map { key, value }
-                        if *key == LuauType::Roblox(RobloxType::Player) =>
-                    {
-                        *value
-                    }
+                    LuauType::Map { key, value } if key.is_player() => *value,
                     other => {
                         return Err(SchemaError {
                             code: constants::DIAG_STATE_INVALID_KEY_TYPE,
@@ -155,23 +153,24 @@ pub(crate) fn resolve_state_schema(
                         value_type: *elem,
                         dict_key: Some(LuauType::Number),
                     }),
-                    LuauType::Map { key, value } => match *key {
-                        LuauType::String
-                        | LuauType::Number
-                        | LuauType::Roblox(RobloxType::Team) => Ok(ResolvedStateSchema {
-                            value_type: *value,
-                            dict_key: Some(*key),
-                        }),
-                        other => Err(SchemaError {
-                            code: constants::DIAG_STATE_INVALID_KEY_TYPE,
-                            message: format!(
-                                "dict state `{}` key type `{}` is not supported (supported key types: `string`, `number`, `Team`)",
-                                decl.name,
-                                other.to_luau_type()
-                            ),
-                            span: ann.span(),
-                        }),
-                    },
+                    LuauType::Map { key, value } => {
+                        if matches!(*key, LuauType::String | LuauType::Number) || key.is_team() {
+                            Ok(ResolvedStateSchema {
+                                value_type: *value,
+                                dict_key: Some(*key),
+                            })
+                        } else {
+                            Err(SchemaError {
+                                code: constants::DIAG_STATE_INVALID_KEY_TYPE,
+                                message: format!(
+                                    "dict state `{}` key type `{}` is not supported (supported key types: `string`, `number`, `Team`)",
+                                    decl.name,
+                                    key.to_luau_type()
+                                ),
+                                span: ann.span(),
+                            })
+                        }
+                    }
                     other => Err(SchemaError {
                         code: constants::DIAG_STATE_INVALID_KEY_TYPE,
                         message: format!(

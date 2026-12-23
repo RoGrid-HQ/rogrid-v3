@@ -1,23 +1,37 @@
+use std::path::PathBuf;
+
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
-    EndpointDirection, EndpointIr, EndpointKind, NetIr, ParamIr,
+    EndpointDirection, EndpointIr, EndpointKind, NetIr, ParamIr, ResolvedSignature,
 };
 use crate::compiler::ir::{ModuleIr, ProjectIr};
-use crate::compiler::types::{LuauType, RobloxType, resolve_type};
+use crate::compiler::types::{LuauType, resolve_type};
 use crate::constants;
 
-pub fn validate(project: &ProjectIr, diagnostics: &mut Diagnostics) {
-    let Some(net_ir) = project.features.get::<NetIr>() else {
-        return;
-    };
+pub fn validate(project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
+    let mut resolved_entries: Vec<(PathBuf, usize, ResolvedSignature)> = Vec::new();
 
-    for module in &project.modules {
-        let Some(net_mod) = net_ir.modules.get(&module.relative_path) else {
-            continue;
-        };
+    if let Some(net_ir) = project.features.get::<NetIr>() {
+        for module in &project.modules {
+            let Some(net_mod) = net_ir.modules.get(&module.relative_path) else {
+                continue;
+            };
 
-        for ep in &net_mod.endpoints {
-            validate_endpoint(ep, module, project, diagnostics);
+            for (ep_idx, ep) in net_mod.endpoints.iter().enumerate() {
+                if let Some(sig) = validate_endpoint(ep, module, project, diagnostics) {
+                    resolved_entries.push((module.relative_path.clone(), ep_idx, sig));
+                }
+            }
+        }
+    }
+
+    if let Some(net_ir) = project.features.get_mut::<NetIr>() {
+        for (rel_path, ep_idx, sig) in resolved_entries {
+            if let Some(net_mod) = net_ir.modules.get_mut(&rel_path)
+                && let Some(ep) = net_mod.endpoints.get_mut(ep_idx)
+            {
+                ep.resolved = Some(sig);
+            }
         }
     }
 }
@@ -27,8 +41,11 @@ fn validate_endpoint(
     module: &ModuleIr,
     project: &ProjectIr,
     diagnostics: &mut Diagnostics,
-) {
+) -> Option<ResolvedSignature> {
+    let mut valid = true;
+
     if ep.is_vararg {
+        valid = false;
         diagnostics.error(
             constants::DIAG_NET_UNSUPPORTED_TYPE,
             format!("remote `{}` cannot use variadic `...` parameters", ep.name),
@@ -37,11 +54,15 @@ fn validate_endpoint(
         );
     }
 
+    let mut payload_params = Vec::new();
+    let mut return_types = Vec::new();
+
     match ep.direction {
         EndpointDirection::ClientToServer => {
             // First parameter must be `: Player`.
             match ep.params.first() {
                 None => {
+                    valid = false;
                     diagnostics.error(
                         constants::DIAG_NET_MISSING_PLAYER_PARAM,
                         format!(
@@ -57,8 +78,9 @@ fn validate_endpoint(
                         .ty
                         .as_ref()
                         .and_then(|ty| resolve_type(ty, module, project).ok())
-                        == Some(LuauType::Roblox(RobloxType::Player));
+                        .is_some_and(|ty| ty.is_player());
                     if !is_player {
+                        valid = false;
                         diagnostics.error(
                             constants::DIAG_NET_MISSING_PLAYER_PARAM,
                             format!(
@@ -74,23 +96,31 @@ fn validate_endpoint(
 
             // Remaining parameters are payload arguments from client.
             for param in ep.params.iter().skip(1) {
-                validate_param(param, &ep.name, module, project, diagnostics);
+                match validate_param(param, &ep.name, module, project, diagnostics) {
+                    Some(ty) => payload_params.push((param.name.clone(), ty)),
+                    None => valid = false,
+                }
             }
 
             // Validate return types.
             for ret in &ep.return_types {
-                if let Err(reason) = resolve_type(ret, module, project) {
-                    diagnostics.error(
-                        constants::DIAG_NET_UNSUPPORTED_TYPE,
-                        format!("remote `{}` return type error: {reason}", ep.name),
-                        Some(module.relative_path.clone()),
-                        Some(ret.span()),
-                    );
+                match resolve_type(ret, module, project) {
+                    Ok(ty) => return_types.push(ty),
+                    Err(reason) => {
+                        valid = false;
+                        diagnostics.error(
+                            constants::DIAG_NET_UNSUPPORTED_TYPE,
+                            format!("remote `{}` return type error: {reason}", ep.name),
+                            Some(module.relative_path.clone()),
+                            Some(ret.span()),
+                        );
+                    }
                 }
             }
 
             // Unreliable endpoints cannot yield / return values.
             if ep.options.unreliable && ep.kind() == EndpointKind::Request {
+                valid = false;
                 diagnostics.error(
                     constants::DIAG_NET_UNRELIABLE_REQUEST,
                     format!(
@@ -104,6 +134,7 @@ fn validate_endpoint(
         }
         EndpointDirection::ServerToClient => {
             if ep.options.has_check {
+                valid = false;
                 diagnostics.error(
                     constants::DIAG_NET_CLIENT_CHECK_FORBIDDEN,
                     format!(
@@ -117,6 +148,7 @@ fn validate_endpoint(
             }
 
             if ep.has_non_void_return() || ep.options.await_void {
+                valid = false;
                 diagnostics.error(
                     constants::DIAG_NET_CLIENT_REQUEST_FORBIDDEN,
                     format!(
@@ -129,10 +161,18 @@ fn validate_endpoint(
             }
 
             for param in &ep.params {
-                validate_param(param, &ep.name, module, project, diagnostics);
+                match validate_param(param, &ep.name, module, project, diagnostics) {
+                    Some(ty) => payload_params.push((param.name.clone(), ty)),
+                    None => valid = false,
+                }
             }
         }
     }
+
+    valid.then_some(ResolvedSignature {
+        payload_params,
+        return_types,
+    })
 }
 
 fn validate_param(
@@ -141,7 +181,7 @@ fn validate_param(
     module: &ModuleIr,
     project: &ProjectIr,
     diagnostics: &mut Diagnostics,
-) {
+) -> Option<LuauType> {
     let Some(ty_expr) = &param.ty else {
         diagnostics.error(
             constants::DIAG_NET_MISSING_TYPE,
@@ -152,15 +192,19 @@ fn validate_param(
             Some(module.relative_path.clone()),
             Some(param.span),
         );
-        return;
+        return None;
     };
 
-    if let Err(reason) = resolve_type(ty_expr, module, project) {
-        diagnostics.error(
-            constants::DIAG_NET_UNSUPPORTED_TYPE,
-            format!("parameter `{}` on remote `{ep_name}`: {reason}", param.name),
-            Some(module.relative_path.clone()),
-            Some(ty_expr.span()),
-        );
+    match resolve_type(ty_expr, module, project) {
+        Ok(ty) => Some(ty),
+        Err(reason) => {
+            diagnostics.error(
+                constants::DIAG_NET_UNSUPPORTED_TYPE,
+                format!("parameter `{}` on remote `{ep_name}`: {reason}", param.name),
+                Some(module.relative_path.clone()),
+                Some(ty_expr.span()),
+            );
+            None
+        }
     }
 }

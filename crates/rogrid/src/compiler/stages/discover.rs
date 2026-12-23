@@ -22,10 +22,12 @@ pub fn discover(
 ) -> io::Result<DiscoverResult> {
     let mut scope_roots = BTreeMap::new();
     let mut sources = Vec::new();
+    let out_dir = root_dir.join(config.out_dir_path());
 
     discover_scope(
         root_dir,
         root_dir,
+        &out_dir,
         Scope::Root,
         &mut scope_roots,
         &mut sources,
@@ -51,6 +53,7 @@ pub fn discover(
         discover_scope(
             root_dir,
             &group_dir,
+            &out_dir,
             Scope::Group(group_name),
             &mut scope_roots,
             &mut sources,
@@ -77,6 +80,7 @@ pub fn discover(
         discover_scope(
             root_dir,
             &place_dir,
+            &out_dir,
             Scope::Place(place_name.clone()),
             &mut scope_roots,
             &mut sources,
@@ -93,6 +97,7 @@ pub fn discover(
 fn discover_scope(
     project_root: &Path,
     scope_dir: &Path,
+    out_dir: &Path,
     scope: Scope,
     scope_roots: &mut BTreeMap<Scope, PathBuf>,
     sources: &mut Vec<SourceFile>,
@@ -115,7 +120,7 @@ fn discover_scope(
         }
 
         let mut module_paths = Vec::new();
-        collect_luau_files(&realm_dir, &realm_dir, &mut module_paths)?;
+        collect_luau_files(&realm_dir, &realm_dir, out_dir, &mut module_paths)?;
         module_paths.sort();
 
         for module_path in module_paths {
@@ -189,6 +194,7 @@ fn resolve_code_root(
 fn collect_luau_files(
     realm_dir: &Path,
     current_dir: &Path,
+    out_dir: &Path,
     out: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
     let mut entries = fs::read_dir(current_dir)?.collect::<io::Result<Vec<_>>>()?;
@@ -199,12 +205,15 @@ fn collect_luau_files(
         let file_type = entry.file_type()?;
 
         if file_type.is_dir() {
+            if path == out_dir {
+                continue;
+            }
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && constants::DEFAULT_IGNORED_DIRS.contains(&name)
+                && name.starts_with('.')
             {
                 continue;
             }
-            collect_luau_files(realm_dir, &path, out)?;
+            collect_luau_files(realm_dir, &path, out_dir, out)?;
         } else if file_type.is_file()
             && path
                 .extension()

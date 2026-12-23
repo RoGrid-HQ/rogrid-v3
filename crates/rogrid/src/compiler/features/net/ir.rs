@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rogrid_luau::Span;
 
 use crate::compiler::ir::Scope;
-use crate::compiler::types::TypeExpr;
+use crate::compiler::types::{LuauType, TypeExpr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointDirection {
@@ -32,6 +32,14 @@ pub struct ParamIr {
     pub span: Span,
 }
 
+/// Validated, resolved payload parameters and return types cached during Stage 3 (`validate`).
+#[derive(Debug, Clone)]
+pub struct ResolvedSignature {
+    /// Payload parameters (`player` stripped on Client -> Server endpoints).
+    pub payload_params: Vec<(String, LuauType)>,
+    pub return_types: Vec<LuauType>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EndpointIr {
     pub name: String,
@@ -41,6 +49,8 @@ pub struct EndpointIr {
     pub return_types: Vec<TypeExpr>,
     pub is_vararg: bool,
     pub span: Span,
+    /// Populated during Stage 3 (`validate`) when every parameter and return type is valid.
+    pub resolved: Option<ResolvedSignature>,
 }
 
 impl EndpointIr {

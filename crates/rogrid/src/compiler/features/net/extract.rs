@@ -77,9 +77,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
     let mut endpoints = Vec::new();
     let mut seen_names = BTreeSet::new();
     for call in &file.ast.exported_calls {
-        if call.require_target.as_deref() != Some(net_spec)
-            || call.method != constants::NET_METHOD_REMOTE
-        {
+        if call.require_target != net_spec || call.method != constants::NET_METHOD_REMOTE {
             continue;
         }
 
@@ -230,6 +228,7 @@ fn extract_remote_call(
         return_types,
         is_vararg: *is_vararg,
         span: call.span,
+        resolved: None,
     })
 }
 

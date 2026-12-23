@@ -170,8 +170,12 @@ print(bought)
     assert!(ensure_buy_pos < first_user_req_pos);
     assert!(ensure_toast_pos < first_user_req_pos);
     assert!(server_boot.contains("Runtime.registerServerRequest(\"@net/server/Shop:buy\""));
-    assert!(server_boot.contains("math.abs("));
-    assert!(server_boot.contains("\t\tdo\n\t\t\tlocal _f0 = _t0[\"itemId\"]"));
+    assert!(server_boot.contains("local function _isFinite(n: number): boolean"));
+    assert!(server_boot.contains("local _v: { [number]: (unknown) -> boolean } = {}"));
+    assert!(server_boot.contains("if select(\"#\", ...) ~= 0 then return false end"));
+    assert!(server_boot.contains("expected -= 1"));
+    assert!(server_boot.contains("f = t[\"itemId\"]"));
+    assert!(server_boot.contains("_isFinite(x.X) and _isFinite(x.Y) and _isFinite(x.Z)"));
     assert!(server_boot.contains("Runtime.registerServerEvent(\"@net/server/Shop:aim\", true"));
 
     // Check `_Runtime.luau` lazily resolves and caches remotes instead of stalling require().
@@ -590,7 +594,7 @@ end)
             .exists()
     );
 
-    // Verify dense array validator (`_max` + `math.huge`) and `do local _m = ... end` in server boot.
+    // Verify dense array validator (`maxIdx` + `_isFinite`) and `do local _m = ... end` in server boot.
     let server_boot = fs::read_to_string(
         nested
             .path()
@@ -598,9 +602,9 @@ end)
     )
     .unwrap();
     assert!(server_boot.contains("do\n\tlocal _m = require("));
-    assert!(server_boot.contains("local _max0 = 0"));
-    assert!(server_boot.contains("_k0 == math.huge"));
-    assert!(server_boot.contains("if _n0 ~= _max0 then return false end"));
+    assert!(server_boot.contains("local maxIdx = 0"));
+    assert!(server_boot.contains("not _isFinite(k :: number)"));
+    assert!(server_boot.contains("return count == maxIdx"));
 
     // 3. Edge-case diagnostics: duplicate endpoint, positional option, variadic return,
     //    conflicting record intersection, and `{ check = nil }` allowed on client.
@@ -698,4 +702,116 @@ end)
         fs::read_to_string(shadow.path().join(".rogrid/stubs/net/server/Ping.luau")).unwrap();
     assert!(ping_stub.contains("function Net.realPing(seq: number): number"));
     assert!(!ping_stub.contains("fake"));
+}
+
+#[test]
+fn resolves_roblox_instance_subclasses_wire_datatypes_and_enums() {
+    let ok_dir = TempDir::new("net-roblox-api-ok");
+    write_file(
+        &ok_dir.path().join("rogrid.toml"),
+        "[project]\nname = \"roblox-api-ok\"\n",
+    );
+    write_file(
+        &ok_dir.path().join("src/server/Combat.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+export const hit = Net.remote(function(
+    player: Player,
+    part: BasePart,
+    target: Model?,
+    color: BrickColor,
+    ray: Ray,
+    key: Enum.KeyCode
+): Enum.Material
+    local _ = player
+    local _ = part
+    local _ = target
+    local _ = color
+    local _ = ray
+    local _ = key
+    return Enum.Material.Plastic
+end)
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: ok_dir.path().to_path_buf(),
+        out_dir: Some(ok_dir.path().to_path_buf()),
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    let stub =
+        fs::read_to_string(ok_dir.path().join(".rogrid/stubs/net/server/Combat.luau")).unwrap();
+    assert!(stub.contains(
+        "function Net.hit(part: BasePart, target: Model?, color: BrickColor, ray: Ray, key: Enum.KeyCode): Enum.Material"
+    ));
+
+    let server_boot = fs::read_to_string(
+        ok_dir
+            .path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(server_boot.contains(":IsA(\"BasePart\")"));
+    assert!(server_boot.contains(":IsA(\"Model\")"));
+    assert!(server_boot.contains("typeof(a2) == \"BrickColor\""));
+    assert!(server_boot.contains("x.Origin.X"));
+    assert!(server_boot.contains(".EnumType == Enum.KeyCode"));
+
+    for (path, content) in out.emit_plan.files() {
+        if path.extension().and_then(|e| e.to_str()) == Some("luau") {
+            let parsed = rogrid_luau::parse(content);
+            assert!(
+                !parsed.has_errors(),
+                "generated `{}` failed to parse: {:?}",
+                path.display(),
+                parsed.errors
+            );
+        }
+    }
+
+    // Invalid class typo, invalid enum name, and non-wire engine types must be rejected.
+    let bad_dir = TempDir::new("net-roblox-api-bad");
+    write_file(
+        &bad_dir.path().join("rogrid.toml"),
+        "[project]\nname = \"roblox-api-bad\"\n",
+    );
+    write_file(
+        &bad_dir.path().join("src/server/Bad.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+export const typoClass = Net.remote(function(player: Player, p: BasePrat)
+    local _ = player
+    local _ = p
+end)
+
+export const typoEnum = Net.remote(function(player: Player, e: Enum.NotARealEnum)
+    local _ = player
+    local _ = e
+end)
+
+export const nonWire = Net.remote(function(player: Player, sig: RBXScriptSignal)
+    local _ = player
+    local _ = sig
+end)
+"#,
+    );
+
+    let bad_out = compile(&CompileOptions {
+        root_dir: bad_dir.path().to_path_buf(),
+        out_dir: None,
+    })
+    .unwrap();
+    assert!(bad_out.diagnostics.has_errors());
+    assert_eq!(bad_out.diagnostics.len(), 3, "{:?}", bad_out.diagnostics);
+    assert!(
+        bad_out
+            .diagnostics
+            .items()
+            .iter()
+            .all(|d| d.code == constants::DIAG_NET_UNSUPPORTED_TYPE)
+    );
 }

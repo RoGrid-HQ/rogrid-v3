@@ -70,11 +70,17 @@ pub const SERVICE_REPLICATED_STORAGE: &str = "ReplicatedStorage";
 pub const SERVICE_STARTER_PLAYER: &str = "StarterPlayer";
 pub const SERVICE_STARTER_PLAYER_SCRIPTS: &str = "StarterPlayerScripts";
 pub const SERVICE_REPLICATED_FIRST: &str = "ReplicatedFirst";
-pub const SERVICE_PLAYERS: &str = "Players";
-pub const SERVICE_RUN_SERVICE: &str = "RunService";
 
-/// Directory names skipped during source discovery by default.
-pub const DEFAULT_IGNORED_DIRS: &[&str] = &[".git", ".rogrid", "node_modules", "target"];
+/// Top-level directory names that may contain RoGrid source files watched by `rogrid dev`.
+pub const SOURCE_ROOT_DIRS: &[&str] = &[
+    SRC_DIR_NAME,
+    PLACES_DIR_NAME,
+    GROUPS_DIR_NAME,
+    REALM_SERVER,
+    REALM_CLIENT,
+    REALM_SHARED,
+    REALM_PRELOAD,
+];
 
 /// Debounce interval (milliseconds) for `rogrid dev` file watching.
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 100;
@@ -93,20 +99,22 @@ pub const DIAG_IMPORT_CROSS_REALM: &str = "import/cross-realm";
 pub const DIAG_IMPORT_CROSS_PLACE: &str = "import/cross-place";
 pub const DIAG_IMPORT_DUPLICATE_MODULE: &str = "import/duplicate-module";
 
-/// Networking feature constants (aliases, method names, generated paths, diagnostics).
+/// Shared RoGrid framework constants (virtual namespace, stubs, and Roblox container).
 pub const ALIAS_ROGRID: &str = "rogrid";
+pub const STUBS_DIR_NAME: &str = "stubs";
+pub const ROBLOX_REMOTES_FOLDER: &str = "RoGridRemotes";
+
+/// Networking feature constants (aliases, method names, generated paths, diagnostics).
 pub const ALIAS_NET: &str = "net";
 pub const ROGRID_NET_SPECIFIER: &str = "@rogrid/net";
 pub const NET_METHOD_REMOTE: &str = "remote";
 pub const NET_OPT_UNRELIABLE: &str = "unreliable";
 pub const NET_OPT_AWAIT: &str = "await";
 pub const NET_OPT_CHECK: &str = "check";
-pub const STUBS_DIR_NAME: &str = "stubs";
 pub const GENERATED_RUNTIME_MODULE: &str = "_Runtime";
 pub const GENERATED_NET_DIR: &str = "_Net";
 pub const GENERATED_SERVER_BOOT_FILE: &str = "_Boot.server.luau";
 pub const GENERATED_CLIENT_BOOT_FILE: &str = "_Boot.client.luau";
-pub const ROBLOX_REMOTES_FOLDER: &str = "RoGridRemotes";
 
 pub const DIAG_NET_INVALID_REMOTE: &str = "net/invalid-remote";
 pub const DIAG_NET_INVALID_OPTION: &str = "net/invalid-option";
@@ -140,8 +148,6 @@ pub const STATE_RESERVED_NAMES: &[&str] = &[
 ];
 pub const STATE_INTERNAL_START_SERVER: &str = "_rogridStartServer";
 pub const STATE_INTERNAL_START_CLIENT: &str = "_rogridStartClient";
-pub const STATE_DELETE_TOKEN: &str = "__rogrid_del_v1__";
-pub const STATE_MAP_TAG: &str = "__rogrid_map_v1__";
 pub const GENERATED_STATE_RUNTIME_MODULE: &str = "_StateRuntime";
 pub const GENERATED_STATE_SERVER_BOOT_FILE: &str = "_StateBoot.server.luau";
 pub const GENERATED_STATE_CLIENT_BOOT_FILE: &str = "_StateBoot.client.luau";
