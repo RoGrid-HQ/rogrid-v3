@@ -7,8 +7,8 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{
     StateDeclIr, StateIr, StateKind, StateModuleIr, StateVisibility,
 };
-use crate::compiler::ir::{ParsedFile, ProjectIr, Realm, Scope, VirtualModule};
-use crate::compiler::layout::{logical_key, path_segments};
+use crate::compiler::ir::{ModuleKind, ParsedFile, ProjectIr, Realm, Scope, VirtualModule};
+use crate::compiler::layout::{display_forward_slashes, logical_key, path_segments};
 use crate::compiler::luau;
 use crate::compiler::types::{TypeExpr, lower_ast_type};
 use crate::constants;
@@ -98,6 +98,21 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
             continue;
         };
 
+        if file.source.kind == ModuleKind::Entrypoint {
+            exported_spans.insert(call.span);
+            diagnostics.error(
+                constants::DIAG_STATE_ENTRYPOINT_FORBIDDEN,
+                format!(
+                    "`State.{}` cannot be declared in entrypoint `{}`; move state declarations into a regular `.luau` module",
+                    call.method,
+                    display_forward_slashes(&file.source.relative_path)
+                ),
+                Some(file.source.relative_path.clone()),
+                Some(call.span),
+            );
+            continue;
+        }
+
         if file.source.realm != Realm::Server {
             exported_spans.insert(call.span);
             diagnostics.error(
@@ -165,7 +180,18 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
                 if exported_spans.contains(&call.span) {
                     continue;
                 }
-                if file.source.realm != Realm::Server {
+                if file.source.kind == ModuleKind::Entrypoint {
+                    diagnostics.error(
+                        constants::DIAG_STATE_ENTRYPOINT_FORBIDDEN,
+                        format!(
+                            "`State.{}` cannot be declared in entrypoint `{}`; move state declarations into a regular `.luau` module",
+                            call.method,
+                            display_forward_slashes(&file.source.relative_path)
+                        ),
+                        Some(file.source.relative_path.clone()),
+                        Some(call.span),
+                    );
+                } else if file.source.realm != Realm::Server {
                     diagnostics.error(
                         constants::DIAG_STATE_INVALID_REALM,
                         format!(

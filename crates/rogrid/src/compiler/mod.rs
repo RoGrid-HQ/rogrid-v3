@@ -109,6 +109,7 @@ fn compile_internal(
         project.modules.push(ModuleIr {
             scope: parsed.source.scope.clone(),
             realm: parsed.source.realm,
+            kind: parsed.source.kind,
             relative_path: parsed.source.relative_path.clone(),
             module_path: parsed.source.module_path.clone(),
             source: parsed.source.contents.clone(),

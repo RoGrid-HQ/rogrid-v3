@@ -7,8 +7,8 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
     EndpointDirection, EndpointIr, EndpointOptions, NetIr, NetModuleIr, ParamIr,
 };
-use crate::compiler::ir::{ParsedFile, ProjectIr, Realm, Scope, VirtualModule};
-use crate::compiler::layout::{logical_key, path_segments};
+use crate::compiler::ir::{ModuleKind, ParsedFile, ProjectIr, Realm, Scope, VirtualModule};
+use crate::compiler::layout::{display_forward_slashes, logical_key, path_segments};
 use crate::compiler::luau;
 use crate::compiler::types::lower_ast_type;
 use crate::constants;
@@ -83,6 +83,19 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         }
         exported_spans.insert(call.span);
 
+        if file.source.kind == ModuleKind::Entrypoint {
+            diagnostics.error(
+                constants::DIAG_NET_ENTRYPOINT_FORBIDDEN,
+                format!(
+                    "`Net.remote(...)` cannot be declared in entrypoint `{}`; move remote declarations into a regular `.luau` module",
+                    display_forward_slashes(&file.source.relative_path)
+                ),
+                Some(file.source.relative_path.clone()),
+                Some(call.span),
+            );
+            continue;
+        }
+
         let direction = match file.source.realm {
             Realm::Server => EndpointDirection::ClientToServer,
             Realm::Client => EndpointDirection::ServerToClient,
@@ -126,6 +139,19 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
             continue;
         }
         if exported_spans.contains(&call.span) {
+            continue;
+        }
+
+        if file.source.kind == ModuleKind::Entrypoint {
+            diagnostics.error(
+                constants::DIAG_NET_ENTRYPOINT_FORBIDDEN,
+                format!(
+                    "`Net.remote(...)` cannot be declared in entrypoint `{}`; move remote declarations into a regular `.luau` module",
+                    display_forward_slashes(&file.source.relative_path)
+                ),
+                Some(file.source.relative_path.clone()),
+                Some(call.span),
+            );
             continue;
         }
 

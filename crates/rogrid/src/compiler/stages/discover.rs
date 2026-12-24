@@ -4,7 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::compiler::diagnostics::Diagnostics;
-use crate::compiler::ir::{Realm, Scope, SourceFile};
+use crate::compiler::ir::{ModuleKind, Realm, Scope, SourceFile};
+use crate::compiler::layout::{display_forward_slashes, logical_key};
 use crate::config::ProjectConfig;
 use crate::constants;
 
@@ -119,21 +120,29 @@ fn discover_scope(
             continue;
         }
 
-        let mut module_paths = Vec::new();
-        collect_luau_files(&realm_dir, &realm_dir, out_dir, &mut module_paths)?;
-        module_paths.sort();
+        let mut candidate_paths = Vec::new();
+        collect_script_candidates(&realm_dir, &realm_dir, out_dir, &mut candidate_paths)?;
+        candidate_paths.sort();
 
-        for module_path in module_paths {
+        for module_path in candidate_paths {
             let full_path = realm_dir.join(&module_path);
             let relative_path = full_path
                 .strip_prefix(project_root)
                 .unwrap_or(&full_path)
                 .to_path_buf();
+
+            let Some(kind) =
+                classify_and_validate_file(realm, &module_path, &relative_path, diagnostics)
+            else {
+                continue;
+            };
+
             let contents = fs::read_to_string(&full_path)?;
 
             sources.push(SourceFile {
                 scope: scope.clone(),
                 realm,
+                kind,
                 relative_path,
                 module_path,
                 full_path,
@@ -143,6 +152,141 @@ fn discover_scope(
     }
 
     Ok(())
+}
+
+/// Classifies a discovered file as `ModuleKind::Module` or `ModuleKind::Entrypoint`,
+/// rejecting disallowed Rojo script suffixes, realm-root `init.luau`, wrong-case `Main.luau`,
+/// `shared/main.luau`, and `.lua` entrypoints with actionable diagnostics.
+fn classify_and_validate_file(
+    realm: Realm,
+    module_path: &Path,
+    relative_path: &Path,
+    diagnostics: &mut Diagnostics,
+) -> Option<ModuleKind> {
+    let file_name = module_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let rel_display = display_forward_slashes(relative_path);
+
+    // 1. Disallow Rojo executable script suffixes (`.server.luau`, `.client.luau`, `.plugin.luau`, and `.lua` equivalents).
+    if constants::FORBIDDEN_SCRIPT_SUFFIXES
+        .iter()
+        .any(|suffix| file_name.ends_with(suffix))
+    {
+        let is_root_init_script = module_path
+            .parent()
+            .is_none_or(|p| p.as_os_str().is_empty())
+            && (file_name.starts_with("init.server.") || file_name.starts_with("init.client."));
+        let hint = if is_root_init_script && realm != Realm::Shared {
+            format!(
+                "rename `{rel_display}` to `{}/main.luau` (RoGrid boots `main.luau` automatically)",
+                realm.dir_name()
+            )
+        } else if realm == Realm::Shared {
+            format!(
+                "`{rel_display}` uses a Rojo script suffix, which is not allowed in RoGrid; use a plain `.luau` module"
+            )
+        } else {
+            format!(
+                "`{rel_display}` uses a Rojo script suffix, which is not allowed in RoGrid; rename it to a plain `.luau` module and require it from `{}/main.luau`",
+                realm.dir_name()
+            )
+        };
+        diagnostics.error(
+            constants::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
+            hint,
+            Some(relative_path.to_path_buf()),
+            None,
+        );
+        return None;
+    }
+
+    // 2. Reject `.lua` files inside RoGrid realms (including `main.lua`).
+    if module_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext == constants::LUA_EXTENSION)
+    {
+        let suggested = display_forward_slashes(&relative_path.with_extension("luau"));
+        diagnostics.error(
+            constants::DIAG_LAYOUT_LUA_EXTENSION,
+            format!(
+                "`{rel_display}` uses `.lua`, which RoGrid does not compile; rename it to `{suggested}`"
+            ),
+            Some(relative_path.to_path_buf()),
+            None,
+        );
+        return None;
+    }
+
+    // 3. Reject realm-root `init.luau` (Rojo collapses it into the `RoGrid` container folder).
+    if module_path == Path::new(constants::LUAU_INIT_FILE) {
+        let hint = if realm == Realm::Shared {
+            format!(
+                "realm-root `{rel_display}` is not allowed because Rojo collapses `init.luau` into its parent folder; move it to a named module or subfolder like `shared/<name>/init.luau`"
+            )
+        } else {
+            format!(
+                "realm-root `{rel_display}` is not allowed because Rojo collapses `init.luau` into its parent folder; use `{}/main.luau` for startup code or a named subfolder like `{}/<name>/init.luau`",
+                realm.dir_name(),
+                realm.dir_name()
+            )
+        };
+        diagnostics.error(
+            constants::DIAG_LAYOUT_ROOT_INIT_FORBIDDEN,
+            hint,
+            Some(relative_path.to_path_buf()),
+            None,
+        );
+        return None;
+    }
+
+    let key = logical_key(module_path);
+    let key_str = key.to_str();
+
+    // 4. Catch case mismatch for realm-root entrypoint (`Main.luau`, `MAIN.luau`, `Main/init.luau`).
+    if let Some(k) = key_str
+        && k != constants::ENTRYPOINT_MODULE_NAME
+        && k.eq_ignore_ascii_case(constants::ENTRYPOINT_MODULE_NAME)
+    {
+        let message = if realm == Realm::Shared {
+            format!(
+                "`{rel_display}` is not allowed as a `shared` entrypoint; choose a different module name or move startup code to `server/main.luau` or `client/main.luau`"
+            )
+        } else {
+            format!(
+                "rename `{rel_display}` to lowercase `{}/main.luau` so RoGrid boots it as the `{}` entrypoint (or choose a different module name)",
+                realm.dir_name(),
+                realm.dir_name()
+            )
+        };
+        diagnostics.error(
+            constants::DIAG_LAYOUT_ENTRYPOINT_CASE,
+            message,
+            Some(relative_path.to_path_buf()),
+            None,
+        );
+        return None;
+    }
+
+    // 5. Realm-root `main.luau` (or `main/init.luau`) is the realm entrypoint.
+    if key_str == Some(constants::ENTRYPOINT_MODULE_NAME) {
+        if realm == Realm::Shared {
+            diagnostics.error(
+                constants::DIAG_LAYOUT_SHARED_ENTRYPOINT,
+                format!(
+                    "`{rel_display}` is not allowed because `shared` has no runtime entrypoint; move startup code to `server/main.luau` or `client/main.luau`"
+                ),
+                Some(relative_path.to_path_buf()),
+                None,
+            );
+            return None;
+        }
+        return Some(ModuleKind::Entrypoint);
+    }
+
+    Some(ModuleKind::Module)
 }
 
 /// Resolves whether a scope uses `<scope>/src/` or `<scope>/` directly.
@@ -191,7 +335,7 @@ fn resolve_code_root(
     }
 }
 
-fn collect_luau_files(
+fn collect_script_candidates(
     realm_dir: &Path,
     current_dir: &Path,
     out_dir: &Path,
@@ -213,12 +357,14 @@ fn collect_luau_files(
             {
                 continue;
             }
-            collect_luau_files(realm_dir, &path, out_dir, out)?;
+            collect_script_candidates(realm_dir, &path, out_dir, out)?;
         } else if file_type.is_file()
             && path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext == constants::LUAU_EXTENSION)
+                .is_some_and(|ext| {
+                    ext == constants::LUAU_EXTENSION || ext == constants::LUA_EXTENSION
+                })
         {
             let relative = path.strip_prefix(realm_dir).unwrap_or(&path).to_path_buf();
             out.push(relative);

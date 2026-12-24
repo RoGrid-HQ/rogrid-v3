@@ -53,6 +53,22 @@ pub const ALIAS_SELF: &str = "self";
 pub const LUAU_INIT_FILE: &str = "init.luau";
 pub const LUA_INIT_FILE: &str = "init.lua";
 
+/// Realm-root entrypoint module name (`server/main.luau`, `client/main.luau`, `preload/main.luau`).
+pub const ENTRYPOINT_MODULE_NAME: &str = "main";
+
+/// Rojo executable script suffixes disallowed in RoGrid source realms (RoGrid boots `main.luau` directly).
+pub const FORBIDDEN_SCRIPT_SUFFIXES: &[&str] = &[
+    ".server.luau",
+    ".client.luau",
+    ".plugin.luau",
+    ".server.lua",
+    ".client.lua",
+    ".plugin.lua",
+];
+
+/// Maximum seconds `ReplicatedFirst/RoGrid/_Boot.client.luau` waits for each preload module to replicate.
+pub const PRELOAD_REPLICATION_TIMEOUT_SECS: u32 = 10;
+
 /// Root `.luaurc` filename and language mode.
 pub const LUAURC_FILE_NAME: &str = ".luaurc";
 pub const LUAU_LANGUAGE_MODE: &str = "strict";
@@ -101,11 +117,19 @@ pub const DIAG_LAYOUT_MISSING_PLACE: &str = "layout/missing-place";
 pub const DIAG_LAYOUT_MODULE_FOLDER_COLLISION: &str = "layout/module-folder-collision";
 pub const DIAG_LAYOUT_OUTPUT_COLLISION: &str = "layout/output-collision";
 pub const DIAG_LAYOUT_INVALID_LUAURC: &str = "layout/invalid-luaurc";
+pub const DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX: &str = "layout/forbidden-script-suffix";
+pub const DIAG_LAYOUT_ROOT_INIT_FORBIDDEN: &str = "layout/root-init-forbidden";
+pub const DIAG_LAYOUT_ENTRYPOINT_CASE: &str = "layout/entrypoint-case";
+pub const DIAG_LAYOUT_SHARED_ENTRYPOINT: &str = "layout/shared-entrypoint";
+pub const DIAG_LAYOUT_LUA_EXTENSION: &str = "layout/unsupported-lua-extension";
 pub const DIAG_IMPORT_UNKNOWN_ALIAS: &str = "import/unknown-alias";
 pub const DIAG_IMPORT_NOT_FOUND: &str = "import/not-found";
 pub const DIAG_IMPORT_CROSS_REALM: &str = "import/cross-realm";
 pub const DIAG_IMPORT_CROSS_PLACE: &str = "import/cross-place";
 pub const DIAG_IMPORT_DUPLICATE_MODULE: &str = "import/duplicate-module";
+pub const DIAG_IMPORT_ENTRYPOINT: &str = "import/entrypoint";
+pub const DIAG_ENTRYPOINT_RETURN_VALUE: &str = "entrypoint/return-value";
+pub const DIAG_ENTRYPOINT_EXPORT_FORBIDDEN: &str = "entrypoint/export-forbidden";
 
 /// Shared RoGrid framework constants (virtual namespace, stubs, boot files, and Roblox container).
 pub const ALIAS_ROGRID: &str = "rogrid";
@@ -133,6 +157,7 @@ pub const DIAG_NET_UNRELIABLE_REQUEST: &str = "net/unreliable-request";
 pub const DIAG_NET_MISSING_TYPE: &str = "net/missing-type";
 pub const DIAG_NET_UNSUPPORTED_TYPE: &str = "net/unsupported-type";
 pub const DIAG_NET_INVALID_REALM: &str = "net/invalid-realm";
+pub const DIAG_NET_ENTRYPOINT_FORBIDDEN: &str = "net/entrypoint-forbidden";
 pub const DIAG_NET_DUPLICATE_ENDPOINT: &str = "net/duplicate-endpoint";
 pub const DIAG_NET_UNEXPORTED_REMOTE: &str = "net/unexported-remote";
 
@@ -156,6 +181,7 @@ pub const GENERATED_STATE_DIR: &str = "_State";
 pub const ROBLOX_STATE_REMOTE: &str = "RoGridState";
 
 pub const DIAG_STATE_INVALID_REALM: &str = "state/invalid-realm";
+pub const DIAG_STATE_ENTRYPOINT_FORBIDDEN: &str = "state/entrypoint-forbidden";
 pub const DIAG_STATE_NON_TOP_LEVEL: &str = "state/non-top-level";
 pub const DIAG_STATE_UNEXPORTED_STATE: &str = "state/unexported-state";
 pub const DIAG_STATE_INVALID_CALL: &str = "state/invalid-call";

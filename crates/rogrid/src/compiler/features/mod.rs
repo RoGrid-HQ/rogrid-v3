@@ -1,3 +1,4 @@
+pub mod entrypoints;
 pub mod imports;
 pub mod net;
 pub mod packages;
@@ -11,6 +12,7 @@ use crate::compiler::feature::Feature;
 /// implements `Feature`, and is registered here.
 pub fn registered_features() -> Vec<Box<dyn Feature>> {
     vec![
+        Box::new(entrypoints::EntrypointsFeature),
         Box::new(imports::ImportsFeature),
         Box::new(packages::PackagesFeature),
         Box::new(net::NetFeature),

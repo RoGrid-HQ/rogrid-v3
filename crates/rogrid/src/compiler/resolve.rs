@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::compiler::ir::{ModuleIr, ProjectIr, Realm, Scope, VirtualModule};
-use crate::compiler::layout::{is_init_file, logical_key};
+use crate::compiler::ir::{ModuleIr, ModuleKind, ProjectIr, Realm, Scope, VirtualModule};
+use crate::compiler::layout::{display_forward_slashes, is_init_file, logical_key};
 use crate::config::ProjectConfig;
 use crate::constants;
 
@@ -18,6 +18,7 @@ pub enum ResolveErrorKind {
     NotFound,
     CrossRealm,
     CrossPlace,
+    Entrypoint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,15 @@ impl ModuleIndex {
         };
 
         let target = &project.modules[target_idx];
+        if target.kind == ModuleKind::Entrypoint {
+            return Err(ResolveError {
+                kind: ResolveErrorKind::Entrypoint,
+                message: format!(
+                    "cannot require entrypoint `{}`; move shared code into a regular module",
+                    display_forward_slashes(&target.relative_path)
+                ),
+            });
+        }
         check_scope_access(
             importer,
             &target.scope,
@@ -378,5 +388,6 @@ pub fn diagnostic_code(kind: ResolveErrorKind) -> &'static str {
         ResolveErrorKind::NotFound => constants::DIAG_IMPORT_NOT_FOUND,
         ResolveErrorKind::CrossRealm => constants::DIAG_IMPORT_CROSS_REALM,
         ResolveErrorKind::CrossPlace => constants::DIAG_IMPORT_CROSS_PLACE,
+        ResolveErrorKind::Entrypoint => constants::DIAG_IMPORT_ENTRYPOINT,
     }
 }

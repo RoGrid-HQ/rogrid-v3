@@ -20,7 +20,7 @@ fn cli_check_validates_without_writing_and_build_emits() {
         "export local pi = 3.14\n",
     );
     write_file(
-        &dir.path().join("src/server/Main.luau"),
+        &dir.path().join("src/server/main.luau"),
         "local Math = require(\"@shared/Math\")\nprint(Math.pi)\n",
     );
 
@@ -53,7 +53,12 @@ fn cli_check_validates_without_writing_and_build_emits() {
     assert!(dir.path().join(".rogrid/default.project.json").is_file());
     assert!(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/RoGrid/Main.luau")
+            .join(".rogrid/out/ServerScriptService/RoGrid/main.luau")
+            .is_file()
+    );
+    assert!(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau")
             .is_file()
     );
 }

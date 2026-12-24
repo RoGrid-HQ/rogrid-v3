@@ -426,8 +426,8 @@ fn link_stage_reports_generated_output_and_module_folder_collisions() {
         "[project]\nname = \"out-collision\"\n",
     );
     write_file(
-        &out_col.path().join("src/server/_Boot.server.luau"),
-        "--!strict\nprint(\"user boot\")\n",
+        &out_col.path().join("src/server/_Boot.luau"),
+        "--!strict\nreturn {}\n",
     );
     write_file(
         &out_col.path().join("src/shared/_Runtime.luau"),

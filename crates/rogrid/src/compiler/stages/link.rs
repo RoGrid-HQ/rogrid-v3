@@ -8,11 +8,11 @@ use serde_json::{Map, Value, json};
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::ir::{
-    EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm, Scope, ServiceMount, TextEdit,
+    EmitMode, EmitPlan, ModuleIr, ModuleKind, ProjectIr, Realm, Scope, ServiceMount, TextEdit,
 };
 use crate::compiler::layout::{
     display_forward_slashes, is_init_file, logical_key, path_segments, realm_rogrid_dir,
-    service_subpath,
+    roblox_instance_key, service_subpath,
 };
 use crate::constants;
 
@@ -86,7 +86,7 @@ fn validate_module_folder_collisions(project: &ProjectIr, diagnostics: &mut Diag
             });
             if has_child_in_same_realm && reported.insert(module.relative_path.clone()) {
                 let rel_display = display_forward_slashes(&module.relative_path);
-                let folder_rel = module.relative_path.with_extension("");
+                let folder_rel = logical_key(&module.relative_path);
                 let folder_display = display_forward_slashes(&folder_rel);
                 let suggested =
                     display_forward_slashes(&folder_rel.join(constants::LUAU_INIT_FILE));
@@ -122,8 +122,33 @@ fn emit_place_package(
         }
     }
 
+    let has_preload_entrypoint = project.modules.iter().any(|m| {
+        m.realm == Realm::Preload
+            && m.kind == ModuleKind::Entrypoint
+            && project.config.includes_scope(&m.scope, place_name)
+    });
+
+    // Snapshot generated `.luau` files already in `emit_plan` for this place so we can
+    // catch user files colliding with RoGrid-generated folders or scripts (e.g. `_Net.luau`
+    // vs `_Net/server/Shop.luau`, or `_Runtime/Foo.luau` vs `_Runtime.luau`).
+    let generated_entries: Vec<(PathBuf, PathBuf)> = emit_plan
+        .files()
+        .keys()
+        .filter(|path| {
+            path.starts_with(&out_dir)
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e == constants::LUAU_EXTENSION)
+        })
+        .map(|path| (path.clone(), roblox_instance_key(path)))
+        .collect();
+
     for module in &project.modules {
         if !project.config.includes_scope(&module.scope, place_name) {
+            continue;
+        }
+        if module.realm == Realm::Preload && !has_preload_entrypoint {
             continue;
         }
 
@@ -135,6 +160,24 @@ fn emit_place_package(
             .unwrap_or_else(|| module.source.clone());
         let dest =
             realm_rogrid_dir(&out_dir, module.realm).join(service_subpath(module, is_multi_place));
+        let dest_key = roblox_instance_key(&dest);
+
+        if let Some((gen_path, _)) = generated_entries.iter().find(|(_, gen_key)| {
+            gen_key == &dest_key || gen_key.starts_with(&dest_key) || dest_key.starts_with(gen_key)
+        }) {
+            diagnostics.error(
+                constants::DIAG_LAYOUT_OUTPUT_COLLISION,
+                format!(
+                    "output file `{}` collides with RoGrid-generated `{}` (rename `{}`)",
+                    display_forward_slashes(&dest),
+                    display_forward_slashes(gen_path),
+                    display_forward_slashes(&module.relative_path),
+                ),
+                Some(module.relative_path.clone()),
+                None,
+            );
+            continue;
+        }
 
         emit_plan.insert_checked(
             dest,
@@ -464,8 +507,9 @@ pub(crate) fn apply_edits(source: &str, edits: &[TextEdit]) -> String {
         })
         .collect();
 
-    // Sort descending by start offset so earlier offsets stay valid during replacement.
-    byte_edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    // Sort descending by `(start, end)` so earlier offsets stay valid and any non-empty
+    // replacement starting at `pos` runs BEFORE a zero-length prefix insert at `(pos, pos)`.
+    byte_edits.sort_by_key(|a| (std::cmp::Reverse(a.0), std::cmp::Reverse(a.1)));
 
     let mut output = source.to_string();
     for (start, end, replacement) in byte_edits {
