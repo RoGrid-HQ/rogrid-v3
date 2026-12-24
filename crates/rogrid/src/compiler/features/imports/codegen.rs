@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::imports::ir::ImportsIr;
 use crate::compiler::features::imports::rewrite::{TextEdit, apply_edits, format_roblox_require};
-use crate::compiler::ir::{EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm, Scope};
+use crate::compiler::ir::{EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm, Scope, ServiceMount};
 use crate::compiler::layout::{
     display_forward_slashes, path_segments, realm_rogrid_dir, service_subpath,
 };
@@ -250,12 +250,19 @@ fn emit_place_build(
         emit_plan.insert(dest, compiled_source);
     }
 
+    let mut extra_mounts: BTreeSet<&ServiceMount> = BTreeSet::new();
+    for (scope, mounts) in &project.extra_service_mounts {
+        if project.config.includes_scope(scope, place_name) {
+            extra_mounts.extend(mounts.iter());
+        }
+    }
+
     if project.emit_mode == EmitMode::Dev {
         active_realms.insert(Realm::Shared);
         emit_dev_place_metadata(project, &out_dir, place_name, emit_plan);
     }
 
-    let project_json = build_rojo_project(project_name, &active_realms);
+    let project_json = build_rojo_project(project_name, base_dir, &active_realms, &extra_mounts);
     let serialized =
         serde_json::to_string_pretty(&project_json).expect("serialize default.project.json") + "\n";
     emit_plan.insert(base_dir.join(constants::ROJO_PROJECT_FILE_NAME), serialized);
@@ -320,7 +327,12 @@ fn rewrite_module_source(
     apply_edits(&module.source, edits)
 }
 
-fn build_rojo_project(name: &str, active_realms: &BTreeSet<Realm>) -> Value {
+fn build_rojo_project(
+    name: &str,
+    base_dir: &Path,
+    active_realms: &BTreeSet<Realm>,
+    extra_mounts: &BTreeSet<&ServiceMount>,
+) -> Value {
     let mut tree = Map::new();
     tree.insert("$className".into(), json!("DataModel"));
 
@@ -393,6 +405,19 @@ fn build_rojo_project(name: &str, active_realms: &BTreeSet<Realm>) -> Value {
                 ),
             ),
         );
+    }
+
+    for mount in extra_mounts {
+        let rel_path = format_relative_luaurc_path(base_dir, &mount.target_path);
+        let service_entry = tree.entry(mount.service.clone()).or_insert_with(|| {
+            let mut obj = Map::new();
+            obj.insert("$className".into(), json!(mount.service));
+            obj.insert("$ignoreUnknownInstances".into(), json!(true));
+            Value::Object(obj)
+        });
+        if let Value::Object(service_obj) = service_entry {
+            service_obj.insert(mount.instance_name.clone(), json!({ "$path": rel_path }));
+        }
     }
 
     json!({

@@ -983,3 +983,71 @@ return {}
     assert_eq!(unexported_count, 3, "{:?}", bad_out.diagnostics);
     assert_eq!(invalid_realm_count, 1, "{:?}", bad_out.diagnostics);
 }
+
+#[test]
+fn local_type_aliases_take_precedence_over_roblox_class_names_and_checks_pass_flag() {
+    let dir = TempDir::new("net-type-shadow-and-check-flag");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"shadow-type\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Tools.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+type Tool = {
+	id: string,
+	tier: number,
+}
+
+local function isAllowed(_player: Player, _tool: Tool): boolean
+	return true
+end
+
+local equip = Net.remote({ check = isAllowed }, function(player: Player, tool: Tool): string
+	local _ = player
+	return tool.id
+end)
+
+local unguarded = Net.remote(function(player: Player, tool: Tool)
+	local _ = player
+	local _ = tool
+end)
+
+return {
+	equip = equip,
+	unguarded = unguarded,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    // Local `type Tool` resolves to record `{ id: string, tier: number }`, NOT Roblox `IsA("Tool")`.
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Tools.luau")).unwrap();
+    assert!(stub.contains("tool: { id: string, tier: number }"));
+
+    let server_boot = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(!server_boot.contains(":IsA(\"Tool\")"));
+    assert!(server_boot.contains("t[\"id\"]"));
+    assert!(server_boot.contains("t[\"tier\"]"));
+    // `equip` passes `requireCheck = true`, while `unguarded` passes `requireCheck = false`.
+    assert!(
+        server_boot.contains("Runtime.registerServerRequest(\"@net/server/Tools:equip\", true,")
+    );
+    assert!(
+        server_boot
+            .contains("Runtime.registerServerEvent(\"@net/server/Tools:unguarded\", false, false,")
+    );
+}

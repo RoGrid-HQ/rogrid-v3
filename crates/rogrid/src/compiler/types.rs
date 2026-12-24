@@ -494,10 +494,8 @@ fn resolve_reference(
         _ => {}
     }
 
-    if let Some(rt) = RobloxType::from_name(name) {
-        return Ok(LuauType::Roblox(rt));
-    }
-
+    // Local module type aliases take precedence over global Roblox class/datatype names
+    // (e.g. a user-defined `type Tool = { id: string }` must not be shadowed by Roblox's `Tool`).
     if let Some(alias) = project
         .type_registry
         .type_aliases
@@ -513,6 +511,10 @@ fn resolve_reference(
             visiting,
             depth,
         );
+    }
+
+    if let Some(rt) = RobloxType::from_name(name) {
+        return Ok(LuauType::Roblox(rt));
     }
 
     Err(format!("unsupported or unknown boundary type `{name}`"))

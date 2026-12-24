@@ -130,11 +130,19 @@ end
 local function registerServerEvent<A...>(
 	id: string,
 	unreliable: boolean,
+	requireCheck: boolean,
 	validator: (...unknown) -> boolean,
 	handler: (Player, A...) -> ()
 )
 	local ev = ensureEvent(id, unreliable)
 	local checks = handlerChecks[handler]
+	if requireCheck and (checks == nil or #checks == 0) then
+		error(
+			"RoGrid: remote `"
+				.. id
+				.. "` declared `check`, but no check function was registered at runtime"
+		)
+	end
 	local erasedHandler = (handler :: unknown) :: ErasedServerEventHandler
 	local function onEvent(player: Player, ...: unknown)
 		if not validator(...) then
@@ -154,11 +162,19 @@ end
 
 local function registerServerRequest<A..., R...>(
 	id: string,
+	requireCheck: boolean,
 	validator: (...unknown) -> boolean,
 	handler: (Player, A...) -> R...
 )
 	local fn = ensureFunction(id)
 	local checks = handlerChecks[handler]
+	if requireCheck and (checks == nil or #checks == 0) then
+		error(
+			"RoGrid: remote `"
+				.. id
+				.. "` declared `check`, but no check function was registered at runtime"
+		)
+	end
 	local erasedHandler = (handler :: unknown) :: ErasedServerRequestHandler
 	fn.OnServerInvoke = function(player: Player, ...: unknown): ...unknown
 		if not validator(...) then

@@ -79,16 +79,21 @@ pub fn format_table_type_key(name: &str) -> String {
     }
 }
 
-/// Builds a `game:GetService("<service>").RoGrid.<segments...>` Roblox instance expression.
-pub fn service_instance_expr(service: &str, segments: &[String]) -> String {
-    let mut expr = format!(
-        "game:GetService(\"{service}\").{}",
-        constants::ROGRID_SERVICE_FOLDER
-    );
+/// Builds a `game:GetService("<service>").<segments...>` Roblox instance expression.
+pub fn service_path_expr(service: &str, segments: &[String]) -> String {
+    let mut expr = format!("game:GetService(\"{service}\")");
     for seg in segments {
         append_index(&mut expr, seg);
     }
     expr
+}
+
+/// Builds a `game:GetService("<service>").RoGrid.<segments...>` Roblox instance expression.
+pub fn service_instance_expr(service: &str, segments: &[String]) -> String {
+    let mut full = Vec::with_capacity(segments.len() + 1);
+    full.push(constants::ROGRID_SERVICE_FOLDER.to_string());
+    full.extend_from_slice(segments);
+    service_path_expr(service, &full)
 }
 
 /// Builds `local Runtime = require(game:GetService("ReplicatedStorage").RoGrid.<module>)\n\n`.

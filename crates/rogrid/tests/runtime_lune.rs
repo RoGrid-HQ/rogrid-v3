@@ -573,12 +573,16 @@ world.removePlayer(bob)
 assert(badgeCount == 1, "PlayerRemoving must notify watchers of public player stores")
 badgeConn:Disconnect()
 
--- 4. Fault isolation: a buggy watcher logs an error without stopping sibling watchers.
+-- 4. Fault isolation & recovery: a buggy watcher logs an error without stopping sibling
+--    watchers, keeps its tracked stores intact, and recovers on subsequent updates.
 local shouldFail = false
+local recoveredCoins = 0
 local brokenConn = aliceState.watch(function()
-	local _ = aliceState.wallet
 	if shouldFail then
-		error("boom in broken widget")
+		error("boom before reading state")
+	end
+	if aliceState.wallet then
+		recoveredCoins = aliceState.wallet.coins
 	end
 end)
 
@@ -586,17 +590,84 @@ shouldFail = true
 serverGame.wallet[alice].coins = 300
 world.stepHeartbeat()
 assert(#world.spawnedErrors == 1, "expected broken watcher error to be reported")
+assert(brokenConn.Connected == true)
 assert(hudRuns == 4 and lastText == "R2:300", "sibling watcher must still update after another watcher errors")
+
+shouldFail = false
+serverGame.wallet[alice].coins = 350
+world.stepHeartbeat()
+assert(recoveredCoins == 350, "watcher must keep subscriptions and recover after a transient error")
+assert(hudRuns == 5 and lastText == "R2:350")
 brokenConn:Disconnect()
 
 -- 5. Disconnect runs final cleanup, flips Connected = false, and stops future runs.
 hudConn:Disconnect()
 assert(hudConn.Connected == false)
-assert(cleanups == 4, "Disconnect must run final cleanup")
+assert(cleanups == 5, "Disconnect must run final cleanup")
 
 serverGame.wallet[alice].coins = 999
 world.stepHeartbeat()
-assert(hudRuns == 4, "disconnected watcher must never re-run")
+assert(hudRuns == 5, "disconnected watcher must never re-run")
+"#,
+    );
+}
+
+#[test]
+fn lune_fails_closed_when_declared_check_is_missing_at_runtime() {
+    if !lune_available() {
+        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+        return;
+    }
+
+    let dir = TempDir::new("lune-check-fail-closed");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"check-fail-closed\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Admin.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+local Checks: { [string]: ((Player) -> boolean)? } = {}
+local ran = false
+
+-- Simulates a typo like `check = Checks.isAdmim` that evaluates to `nil` at runtime.
+local nuke = Net.remote({ check = Checks.isAdmim :: any }, function(_player: Player)
+	ran = true
+end)
+
+return {
+	nuke = nuke,
+	wasRan = function(): boolean
+		return ran
+	end,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+world.server.require(world.services.ServerScriptService.RoGrid:WaitForChild("_Boot"))
+assert(#world.spawnedErrors == 1, "expected missing runtime check to error at registration")
+assert(string.find(tostring(world.spawnedErrors[1]), "declared `check`") ~= nil)
+
+local _alice, aliceClient = world.addPlayer("Alice", nil)
+local aliceAdmin = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Admin)
+local serverAdmin = world.server.require(world.services.ServerScriptService.RoGrid.Admin)
+
+-- Firing the remote must NOT run the unguarded handler.
+aliceAdmin.nuke()
+assert(serverAdmin.wasRan() == false, "handler with missing runtime check must never execute")
 "#,
     );
 }

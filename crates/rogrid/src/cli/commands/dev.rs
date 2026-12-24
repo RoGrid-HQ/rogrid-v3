@@ -238,16 +238,39 @@ fn path_is_relevant(
         }
     }
 
-    if rel == Path::new(constants::CONFIG_FILE_NAME) {
+    if rel == Path::new(constants::CONFIG_FILE_NAME)
+        || constants::PACKAGE_CONFIG_FILES
+            .iter()
+            .any(|cfg| rel == Path::new(cfg))
+    {
         return true;
     }
 
-    let Some(Component::Normal(top_level)) = rel.components().next() else {
+    let mut comps = rel.components();
+    let Some(Component::Normal(top_level)) = comps.next() else {
         return false;
     };
     let Some(top_str) = top_level.to_str() else {
         return false;
     };
+
+    if constants::PACKAGE_ROOT_DIRS.contains(&top_str) {
+        // Skip internal package manager folders (`_Index`, `.pesde`, etc.).
+        for comp in comps {
+            if let Component::Normal(name) = comp
+                && let Some(s) = name.to_str()
+                && (s.starts_with('_') || s.starts_with('.'))
+            {
+                return false;
+            }
+        }
+        let is_lua_or_luau = rel
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == constants::LUAU_EXTENSION || ext == constants::LUA_EXTENSION);
+        return is_lua_or_luau || (is_structural && (path.is_dir() || rel.extension().is_none()));
+    }
+
     if !constants::SOURCE_ROOT_DIRS.contains(&top_str) {
         return false;
     }
@@ -308,14 +331,50 @@ mod tests {
             out_dir,
             true
         ));
-        assert!(!path_is_relevant(
+        assert!(path_is_relevant(
+            Path::new("/tmp/proj/wally.toml"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(path_is_relevant(
+            Path::new("/tmp/proj/pesde.toml"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(path_is_relevant(
             Path::new("/tmp/proj/Packages/Roact/init.luau"),
             root,
             out_dir,
             false
         ));
-        assert!(!path_is_relevant(
+        assert!(path_is_relevant(
+            Path::new("/tmp/proj/Packages/React.lua"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(path_is_relevant(
             Path::new("/tmp/proj/ServerPackages/ProfileService/init.luau"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(path_is_relevant(
+            Path::new("/tmp/proj/roblox_packages/vide.luau"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/Packages/_Index/jsdotlua_react@17.1.0/react/src/init.lua"),
+            root,
+            out_dir,
+            false
+        ));
+        assert!(!path_is_relevant(
+            Path::new("/tmp/proj/roblox_packages/.pesde/vide/init.luau"),
             root,
             out_dir,
             false

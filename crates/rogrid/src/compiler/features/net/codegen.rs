@@ -245,13 +245,14 @@ fn build_server_boot_blocks(
             match ep.kind() {
                 EndpointKind::Request => {
                     registrations.push_str(&format!(
-                        "\t\tRuntime.registerServerRequest(\"{id}\", {validator_src}, {handler_expr})\n"
+                        "\t\tRuntime.registerServerRequest(\"{id}\", {}, {validator_src}, {handler_expr})\n",
+                        ep.options.has_check
                     ));
                 }
                 EndpointKind::Event => {
                     registrations.push_str(&format!(
-                        "\t\tRuntime.registerServerEvent(\"{id}\", {}, {validator_src}, {handler_expr})\n",
-                        ep.options.unreliable
+                        "\t\tRuntime.registerServerEvent(\"{id}\", {}, {}, {validator_src}, {handler_expr})\n",
+                        ep.options.unreliable, ep.options.has_check
                     ));
                 }
             }
