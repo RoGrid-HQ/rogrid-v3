@@ -223,7 +223,7 @@ local function isViewerSetEmpty(viewers: ViewerSet): boolean
 end
 
 local function canView(viewers: ViewerSet, player: Player): boolean
-	local team = player.Team
+	local team: Team? = if player.Neutral then nil else player.Team
 	if viewers.defaultPublic then
 		if viewers.excludedPlayers[player] then
 			return false

@@ -158,6 +158,7 @@ pub fn compile_with_features(
         for feature in features {
             feature.generate(&project, &mut emit_plan, &mut diagnostics);
         }
+        emit_plan.finalize_boot_scripts();
     }
 
     // Stage 5: Emit (only if no errors and an output directory was requested)

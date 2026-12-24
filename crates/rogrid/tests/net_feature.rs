@@ -601,14 +601,14 @@ end)
             .exists()
     );
 
-    // Verify dense array validator (`maxIdx` + `_isFinite`) and `do local _m = ... end` in server boot.
+    // Verify dense array validator (`maxIdx` + `_isFinite`) and `task.spawn` module isolation in server boot.
     let server_boot = fs::read_to_string(
         nested
             .path()
             .join(".rogrid/places/lobby/out/ServerScriptService/RoGrid/_Boot.server.luau"),
     )
     .unwrap();
-    assert!(server_boot.contains("do\n\tlocal _m = require("));
+    assert!(server_boot.contains("task.spawn(function()\n\t\tlocal _m = require("));
     assert!(server_boot.contains("local maxIdx = 0"));
     assert!(server_boot.contains("not _isFinite(k :: number)"));
     assert!(server_boot.contains("return count == maxIdx"));
@@ -825,4 +825,161 @@ end)
             .iter()
             .all(|d| d.code == constants::DIAG_NET_UNSUPPORTED_TYPE)
     );
+}
+
+#[test]
+fn supports_local_remote_bindings_and_rejects_unexported_or_nested_remotes() {
+    // Valid local variable binding patterns: `return { buy = buy }`, `M.sell = sell`,
+    // and `local M = { ping = ping }; return M`.
+    let ok_dir = TempDir::new("net-local-binding-ok");
+    write_file(
+        &ok_dir.path().join("rogrid.toml"),
+        "[project]\nname = \"local-remotes\"\n",
+    );
+    write_file(
+        &ok_dir.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+local buy = Net.remote(function(player: Player, item: string): boolean
+    local _ = player
+    local _ = item
+    return true
+end)
+
+return {
+    buy = buy,
+}
+"#,
+    );
+    write_file(
+        &ok_dir.path().join("src/server/Trade.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+local sell = Net.remote(function(player: Player, count: number)
+    local _ = player
+    local _ = count
+end)
+
+local Trade = {}
+Trade.sell = sell
+return Trade
+"#,
+    );
+    write_file(
+        &ok_dir.path().join("src/client/Hud.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local Shop = require("@net/server/Shop")
+local Trade = require("@net/server/Trade")
+
+local notify = Net.remote(function(msg: string)
+    local _ = msg
+    local _ok = Shop.buy("sword")
+    Trade.sell(1)
+end)
+
+local Hud = {
+    notify = notify,
+}
+return Hud
+"#,
+    );
+
+    let ok_out = compile(&CompileOptions {
+        root_dir: ok_dir.path().to_path_buf(),
+        out_dir: Some(ok_dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!ok_out.diagnostics.has_errors(), "{:?}", ok_out.diagnostics);
+
+    let shop_stub =
+        fs::read_to_string(ok_dir.path().join(".rogrid/stubs/net/server/Shop.luau")).unwrap();
+    assert!(shop_stub.contains("function Net.buy(item: string): boolean"));
+
+    let trade_stub =
+        fs::read_to_string(ok_dir.path().join(".rogrid/stubs/net/server/Trade.luau")).unwrap();
+    assert!(trade_stub.contains("function Net.sell(count: number): ()"));
+
+    let hud_stub =
+        fs::read_to_string(ok_dir.path().join(".rogrid/stubs/net/client/Hud.luau")).unwrap();
+    assert!(hud_stub.contains("Net.notify = {"));
+
+    let server_boot = fs::read_to_string(
+        ok_dir
+            .path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(server_boot.contains("@net/server/Shop:buy"));
+    assert!(server_boot.contains("@net/server/Trade:sell"));
+
+    // Invalid: unexported local, overwritten local, nested inside `if`, and unexported in `shared`.
+    let bad_dir = TempDir::new("net-unexported-bad");
+    write_file(
+        &bad_dir.path().join("rogrid.toml"),
+        "[project]\nname = \"unexported-remotes\"\n",
+    );
+    write_file(
+        &bad_dir.path().join("src/server/Bad.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+local forgotten = Net.remote(function(player: Player)
+    local _ = player
+end)
+local _ = forgotten
+
+local overwritten = Net.remote(function(player: Player)
+    local _ = player
+end)
+overwritten = function(player: Player)
+    local _ = player
+end
+
+if true then
+    local nested = Net.remote(function(player: Player)
+        local _ = player
+    end)
+    local _ = nested
+end
+
+return {
+    overwritten = overwritten,
+}
+"#,
+    );
+    write_file(
+        &bad_dir.path().join("src/shared/BadShared.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local nope = Net.remote(function() end)
+local _ = nope
+return {}
+"#,
+    );
+
+    let bad_out = compile(&CompileOptions {
+        root_dir: bad_dir.path().to_path_buf(),
+        out_dir: None,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(bad_out.diagnostics.has_errors());
+    let unexported_count = bad_out
+        .diagnostics
+        .items()
+        .iter()
+        .filter(|d| d.code == constants::DIAG_NET_UNEXPORTED_REMOTE)
+        .count();
+    let invalid_realm_count = bad_out
+        .diagnostics
+        .items()
+        .iter()
+        .filter(|d| d.code == constants::DIAG_NET_INVALID_REALM)
+        .count();
+    assert_eq!(unexported_count, 3, "{:?}", bad_out.diagnostics);
+    assert_eq!(invalid_realm_count, 1, "{:?}", bad_out.diagnostics);
 }

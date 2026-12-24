@@ -50,7 +50,7 @@ pub struct StateDeclIr {
 pub struct StateIr {
     /// Scopes containing at least one module that imports `@rogrid/state`.
     pub state_importer_scopes: BTreeSet<Scope>,
-    /// Server modules that declare at least one state (loaded by `_StateBoot.server.luau`).
+    /// Server modules that declare at least one state (loaded by `_Boot.server.luau`).
     pub decl_modules: BTreeSet<PathBuf>,
     /// All state declarations extracted across the project in deterministic order.
     pub decls: Vec<StateDeclIr>,

@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::compiler::ir::EmitPlan;
 use crate::compiler::layout::display_forward_slashes;
@@ -89,12 +90,39 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
         }
         let stale_path = out_dir.join(rel_path);
         if stale_path.is_file() {
-            fs::remove_file(&stale_path)?;
-            summary.removed += 1;
+            prune_stale_external_file(&stale_path, &mut summary)?;
         }
     }
 
     Ok(summary)
+}
+
+fn prune_stale_external_file(stale_path: &Path, summary: &mut EmitSummary) -> io::Result<()> {
+    if stale_path.file_name().and_then(|n| n.to_str()) == Some(constants::LUAURC_FILE_NAME) {
+        let raw = fs::read_to_string(stale_path)?;
+        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) else {
+            // Never delete a malformed or non-object `.luaurc` we cannot safely inspect.
+            return Ok(());
+        };
+        if obj.remove("aliases").is_none() {
+            return Ok(());
+        }
+        if obj.is_empty() {
+            fs::remove_file(stale_path)?;
+            summary.removed += 1;
+        } else {
+            let serialized = serde_json::to_string_pretty(&Value::Object(obj))
+                .map_err(|err| io::Error::other(format!("serialize .luaurc: {err}")))?
+                + "\n";
+            fs::write(stale_path, serialized)?;
+            summary.written += 1;
+        }
+        return Ok(());
+    }
+
+    fs::remove_file(stale_path)?;
+    summary.removed += 1;
+    Ok(())
 }
 
 fn verify_and_load_manifest(

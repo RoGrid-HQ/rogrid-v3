@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{EndpointDirection, EndpointKind, NetIr, NetModuleIr};
 use crate::compiler::features::net::{stubs, validators};
-use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Realm};
+use crate::compiler::ir::{BootPhase, EmitPlan, ModuleIr, ProjectIr, Realm};
 use crate::compiler::layout::{logical_key, path_segments, realm_rogrid_dir, service_subpath};
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
@@ -95,15 +95,19 @@ fn emit_place_net_runtime(
         emit_plan.insert(proxy_path, build_proxy_module(net_mod));
     }
 
-    // 3. Emit `_Boot.server.luau` (pre-creates all remotes & registers C->S handlers)
+    // 3. Contribute to shared `_Boot.server.luau` (frame-1 remote pre-creation + C->S handlers)
     let server_boot_path =
         realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_SERVER_BOOT_FILE);
-    emit_plan.insert(
-        server_boot_path,
-        build_server_boot(&active_net_modules, is_multi_place),
-    );
+    let (prepare_block, register_block) =
+        build_server_boot_blocks(&active_net_modules, is_multi_place);
+    if !prepare_block.is_empty() {
+        emit_plan.add_boot_block(&server_boot_path, BootPhase::Prepare, prepare_block);
+    }
+    if !register_block.is_empty() {
+        emit_plan.add_boot_block(server_boot_path, BootPhase::Modules, register_block);
+    }
 
-    // 4. Emit `_Boot.client.luau` only when this place actually has S->C endpoints
+    // 4. Contribute to shared `_Boot.client.luau` only when this place actually has S->C endpoints
     let has_any_s2c = active_net_modules.iter().any(|(_, net_mod)| {
         net_mod
             .endpoints
@@ -113,9 +117,10 @@ fn emit_place_net_runtime(
     if has_any_s2c {
         let client_boot_path =
             realm_rogrid_dir(&out_dir, Realm::Client).join(constants::GENERATED_CLIENT_BOOT_FILE);
-        emit_plan.insert(
+        emit_plan.add_boot_block(
             client_boot_path,
-            build_client_boot(&active_net_modules, is_multi_place),
+            BootPhase::Modules,
+            build_client_boot_block(&active_net_modules, is_multi_place),
         );
     }
 }
@@ -163,36 +168,44 @@ fn endpoint_wire_id(net_mod: &NetModuleIr, ep_name: &str) -> String {
     format!("{}:{}", net_mod.net_specifier, ep_name)
 }
 
-fn build_server_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_place: bool) -> String {
-    let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str(&luau::runtime_require_line(
-        constants::GENERATED_RUNTIME_MODULE,
-    ));
-
-    // Pre-create all remote instances on frame 1 before requiring any user server modules
-    // so yielding module startup never stalls remote discovery.
+fn build_server_boot_blocks(
+    active_modules: &[(&ModuleIr, &NetModuleIr)],
+    is_multi_place: bool,
+) -> (String, String) {
+    // Phase 1 (`Prepare`): pre-create all remote instances synchronously on frame 1
+    // before any user server modules load so yielding startup never stalls remote discovery.
+    let mut prepare = String::new();
     let mut precreated_any = false;
     for (_, net_mod) in active_modules {
         for ep in &net_mod.endpoints {
+            if !precreated_any {
+                prepare.push_str("do\n\t");
+                prepare.push_str(
+                    luau::runtime_require_line(constants::GENERATED_RUNTIME_MODULE).trim_end(),
+                );
+                prepare.push('\n');
+                precreated_any = true;
+            }
             let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
             match (ep.direction, ep.kind()) {
                 (EndpointDirection::ClientToServer, EndpointKind::Request) => {
-                    out.push_str(&format!("Runtime.ensureFunction(\"{id}\")\n"));
+                    prepare.push_str(&format!("\tRuntime.ensureFunction(\"{id}\")\n"));
                 }
                 _ => {
-                    out.push_str(&format!(
-                        "Runtime.ensureEvent(\"{id}\", {})\n",
+                    prepare.push_str(&format!(
+                        "\tRuntime.ensureEvent(\"{id}\", {})\n",
                         ep.options.unreliable
                     ));
                 }
             }
-            precreated_any = true;
         }
     }
     if precreated_any {
-        out.push('\n');
+        prepare.push_str("end\n");
     }
 
+    // Phase 2 (`Modules`): register C->S handlers, spawning each user module independently
+    // so a yielding or failing user module never stalls other modules' remotes.
     let mut registry = validators::ValidatorRegistry::new();
     let mut registrations = String::new();
 
@@ -207,10 +220,8 @@ fn build_server_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_plac
 
         let req_expr = luau::server_module_instance_expr(module, is_multi_place);
 
-        // Wrap each module in `do ... end` so root-scope local usage stays O(1)
-        // and never hits Luau's 200-local-variable limit.
-        registrations.push_str("do\n");
-        registrations.push_str(&format!("\tlocal _m = require({req_expr})\n"));
+        registrations.push_str("\ttask.spawn(function()\n");
+        registrations.push_str(&format!("\t\tlocal _m = require({req_expr})\n"));
 
         for ep in &net_mod.endpoints {
             if ep.direction != EndpointDirection::ClientToServer {
@@ -234,31 +245,52 @@ fn build_server_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_plac
             match ep.kind() {
                 EndpointKind::Request => {
                     registrations.push_str(&format!(
-                        "\tRuntime.registerServerRequest(\"{id}\", {validator_src}, {handler_expr})\n"
+                        "\t\tRuntime.registerServerRequest(\"{id}\", {validator_src}, {handler_expr})\n"
                     ));
                 }
                 EndpointKind::Event => {
                     registrations.push_str(&format!(
-                        "\tRuntime.registerServerEvent(\"{id}\", {}, {validator_src}, {handler_expr})\n",
+                        "\t\tRuntime.registerServerEvent(\"{id}\", {}, {validator_src}, {handler_expr})\n",
                         ep.options.unreliable
                     ));
                 }
             }
         }
-        registrations.push_str("end\n\n");
+        registrations.push_str("\tend)\n");
     }
 
-    out.push_str(&registry.emit_prelude());
-    out.push_str(&registrations);
+    let mut register = String::new();
+    if !registrations.is_empty() {
+        register.push_str("do\n\t");
+        register
+            .push_str(luau::runtime_require_line(constants::GENERATED_RUNTIME_MODULE).trim_end());
+        register.push('\n');
+        let prelude = registry.emit_prelude();
+        if !prelude.is_empty() {
+            for line in prelude.lines() {
+                if line.is_empty() {
+                    register.push('\n');
+                } else {
+                    register.push('\t');
+                    register.push_str(line);
+                    register.push('\n');
+                }
+            }
+        }
+        register.push_str(&registrations);
+        register.push_str("end\n");
+    }
 
-    out
+    (prepare, register)
 }
 
-fn build_client_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_place: bool) -> String {
-    let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str(&luau::runtime_require_line(
-        constants::GENERATED_RUNTIME_MODULE,
-    ));
+fn build_client_boot_block(
+    active_modules: &[(&ModuleIr, &NetModuleIr)],
+    is_multi_place: bool,
+) -> String {
+    let mut out = String::from("do\n\t");
+    out.push_str(luau::runtime_require_line(constants::GENERATED_RUNTIME_MODULE).trim_end());
+    out.push('\n');
 
     for (module, net_mod) in active_modules {
         let has_s2c = net_mod
@@ -282,8 +314,8 @@ fn build_client_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_plac
             format!("\"./{}\"", luau::escape_string(&segments.join("/")))
         };
 
-        out.push_str("do\n");
-        out.push_str(&format!("\tlocal _m = require({req_expr})\n"));
+        out.push_str("\ttask.spawn(function()\n");
+        out.push_str(&format!("\t\tlocal _m = require({req_expr})\n"));
         for ep in &net_mod.endpoints {
             if ep.direction != EndpointDirection::ServerToClient {
                 continue;
@@ -292,13 +324,14 @@ fn build_client_boot(active_modules: &[(&ModuleIr, &NetModuleIr)], is_multi_plac
             let mut handler_expr = String::from("_m");
             luau::append_index(&mut handler_expr, &ep.name);
             out.push_str(&format!(
-                "\tRuntime.registerClientEvent(\"{id}\", {}, {handler_expr})\n",
+                "\t\tRuntime.registerClientEvent(\"{id}\", {}, {handler_expr})\n",
                 ep.options.unreliable
             ));
         }
-        out.push_str("end\n\n");
+        out.push_str("\tend)\n");
     }
 
+    out.push_str("end\n");
     out
 }
 

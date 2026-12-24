@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use rogrid_luau::ParseOutput;
 
+use crate::compiler::luau;
 use crate::compiler::resolve::{ModuleIndex, ResolveError, ResolvedTarget};
 use crate::compiler::types::TypeRegistry;
 use crate::config::ProjectConfig;
@@ -219,10 +220,28 @@ impl ProjectIr {
     }
 }
 
+/// Ordered startup phases inside a unified generated `_Boot.{server,client}.luau` script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BootPhase {
+    /// Runs synchronously on frame 1 before any user modules load (e.g. creating
+    /// remote instances and connecting core server/client listeners).
+    Prepare,
+    /// Loads user modules and registers feature handlers (wrapped in `task.spawn`
+    /// so a yielding or failing user module never stalls other modules).
+    Modules,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct BootScript {
+    prepare: Vec<String>,
+    modules: Vec<String>,
+}
+
 /// Virtual output map produced by `generate` stages before touching disk.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EmitPlan {
     files: BTreeMap<PathBuf, String>,
+    boot_scripts: BTreeMap<PathBuf, BootScript>,
 }
 
 impl EmitPlan {
@@ -232,6 +251,49 @@ impl EmitPlan {
 
     pub fn insert(&mut self, relative_path: impl Into<PathBuf>, contents: impl Into<String>) {
         self.files.insert(relative_path.into(), contents.into());
+    }
+
+    /// Contributes a feature startup block to a shared `_Boot.{server,client}.luau`
+    /// script without coupling features to each other.
+    pub fn add_boot_block(
+        &mut self,
+        boot_path: impl Into<PathBuf>,
+        phase: BootPhase,
+        block: impl Into<String>,
+    ) {
+        let block = block.into();
+        if block.trim().is_empty() {
+            return;
+        }
+        let entry = self.boot_scripts.entry(boot_path.into()).or_default();
+        match phase {
+            BootPhase::Prepare => entry.prepare.push(block),
+            BootPhase::Modules => entry.modules.push(block),
+        }
+    }
+
+    /// Renders all contributed boot blocks into unified `--!strict` Luau boot scripts.
+    pub(crate) fn finalize_boot_scripts(&mut self) {
+        let boot_scripts = std::mem::take(&mut self.boot_scripts);
+        for (boot_path, script) in boot_scripts {
+            let mut out = String::from(luau::GENERATED_HEADER);
+            let mut first = true;
+            for block in script.prepare.into_iter().chain(script.modules) {
+                let trimmed = block.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !first {
+                    out.push('\n');
+                }
+                out.push_str(trimmed);
+                out.push('\n');
+                first = false;
+            }
+            if !first {
+                self.files.insert(boot_path, out);
+            }
+        }
     }
 
     pub fn files(&self) -> &BTreeMap<PathBuf, String> {
