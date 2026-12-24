@@ -13,15 +13,15 @@ export type ServerMessage = {
 	server: ServerInfo?,
 }
 
-export type SocketCallbacks = {
-	onOpen: () -> (),
-	onMessage: (message: ServerMessage) -> (),
-	onClosed: (reason: string?) -> (),
-}
-
 export type SocketHandle = {
 	send: (payload: { [string]: unknown }) -> boolean,
 	close: () -> (),
+}
+
+export type SocketCallbacks = {
+	onOpen: (socket: SocketHandle) -> (),
+	onMessage: (message: ServerMessage) -> (),
+	onClosed: (reason: string?) -> (),
 }
 
 local Transport = {}
@@ -93,11 +93,30 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 		end
 	end
 
+	local handle: SocketHandle = {
+		send = function(payload: { [string]: unknown }): boolean
+			if closed then
+				return false
+			end
+			local encOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
+			if not encOk then
+				return false
+			end
+			local sendOk = pcall(function()
+				client:Send(encoded)
+			end)
+			return sendOk
+		end,
+		close = function()
+			cleanup(nil, false)
+		end,
+	}
+
 	table.insert(
 		conns,
 		client.Opened:Connect(function()
 			if not closed then
-				callbacks.onOpen()
+				callbacks.onOpen(handle)
 			end
 		end)
 	)
@@ -139,25 +158,6 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 			cleanup(nil, true)
 		end)
 	)
-
-	local handle: SocketHandle = {
-		send = function(payload: { [string]: unknown }): boolean
-			if closed then
-				return false
-			end
-			local encOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
-			if not encOk then
-				return false
-			end
-			local sendOk = pcall(function()
-				client:Send(encoded)
-			end)
-			return sendOk
-		end,
-		close = function()
-			cleanup(nil, false)
-		end,
-	}
 
 	return handle, nil
 end
