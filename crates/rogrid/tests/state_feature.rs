@@ -87,9 +87,11 @@ return {
         r#"--!strict
 local Game = require("@server/Game")
 
-export function charge(player: Player, amount: number)
+local function charge(player: Player, amount: number)
 	Game.wallet.edit(player).coins -= amount
 end
+
+return { charge = charge }
 "#,
     );
 
@@ -100,7 +102,7 @@ end
 local State = require("@rogrid/state")
 local Game = require("@state/server/Game")
 
-export function render(otherPlayer: Player, team: Team)
+local function render(otherPlayer: Player, team: Team)
 	local conn = State.watch(function()
 		if Game.match then
 			print(Game.match.arena, Game.match.timeLeft)
@@ -129,6 +131,8 @@ export function render(otherPlayer: Player, team: Team)
 	end)
 	conn:Disconnect()
 end
+
+return { render = render }
 "#,
     );
 
@@ -302,7 +306,8 @@ groups = ["gameplay"]
         &dir.path().join("groups/gameplay/server/GroupState.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
-export const groupStats = State.global({ kills = 0 })
+local groupStats = State.global({ kills = 0 })
+return { groupStats = groupStats }
 "#,
     );
     write_file(
@@ -317,7 +322,8 @@ if GroupState.groupStats then print(GroupState.groupStats.kills) end
         &dir.path().join("src/server/CoreState.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
-export const coreData = State.global({ version = 1 })
+local coreData = State.global({ version = 1 })
+return { coreData = coreData }
 "#,
     );
 
@@ -325,8 +331,9 @@ export const coreData = State.global({ version = 1 })
         &dir.path().join("places/lobby/src/server/LobbyState.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
-export const lobbyQueue = State.global({ waiting = 0 })
-export const round = State.global({ stage = "idle" })
+local lobbyQueue = State.global({ waiting = 0 })
+local round = State.global({ stage = "idle" })
+return { lobbyQueue = lobbyQueue, round = round }
 "#,
     );
     write_file(
@@ -344,8 +351,9 @@ end
         &dir.path().join("places/arena/server/ArenaState.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
-export const arenaMatch = State.global({ timeLeft = 120 })
-export const round = State.global({ roundNum = 1 })
+local arenaMatch = State.global({ timeLeft = 120 })
+local round = State.global({ roundNum = 1 })
+return { arenaMatch = arenaMatch, round = round }
 "#,
     );
     write_file(
@@ -511,7 +519,7 @@ return { nope = nope }
         &dir.path().join("src/shared/BadShared.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
-export const x = State
+return { x = State }
 "#,
     );
 
@@ -592,15 +600,20 @@ fn state_and_net_coexist_cleanly_in_same_modules() {
 local Net = require("@rogrid/net")
 local State = require("@rogrid/state")
 
-export const wallet = State.player({ coins = 100 })
+local wallet = State.player({ coins = 100 })
 
-export const buy = Net.remote(function(player: Player, cost: number): boolean
+local buy = Net.remote(function(player: Player, cost: number): boolean
 	if wallet.get(player).coins < cost then
 		return false
 	end
 	wallet.edit(player).coins -= cost
 	return true
 end)
+
+return {
+	wallet = wallet,
+	buy = buy,
+}
 "#,
     );
 
@@ -610,11 +623,13 @@ end)
 local Shop = require("@net/server/Shop")
 local ShopState = require("@state/server/Shop")
 
-export function buyItem()
+local function buyItem()
 	if ShopState.wallet and ShopState.wallet.coins >= 50 then
 		Shop.buy(50)
 	end
 end
+
+return { buyItem = buyItem }
 "#,
     );
 
@@ -679,7 +694,8 @@ fn validates_state_watch_realm_and_args_and_allows_former_reserved_names() {
         &dir.path().join("src/server/Good.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
-export const watch = State.global({ ok = true })
+local watch = State.global({ ok = true })
+return { watch = watch }
 "#,
     );
     write_file(

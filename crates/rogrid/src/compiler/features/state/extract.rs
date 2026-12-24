@@ -204,8 +204,8 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
                     diagnostics.error(
                         constants::DIAG_STATE_UNEXPORTED_STATE,
                         format!(
-                            "`State.{}(...)` must be exported on the module's return table (e.g. `return {{ name = State.{}(...) }}` or `export const name = State.{}(...)`)",
-                            call.method, call.method, call.method
+                            "`State.{}(...)` must be exported on the module's return table (e.g. `return {{ name = State.{}(...) }}`)",
+                            call.method, call.method
                         ),
                         Some(file.source.relative_path.clone()),
                         Some(call.span),

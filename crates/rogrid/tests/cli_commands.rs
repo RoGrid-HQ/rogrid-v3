@@ -17,7 +17,7 @@ fn cli_check_validates_without_writing_and_build_emits() {
     );
     write_file(
         &dir.path().join("src/shared/Math.luau"),
-        "export local pi = 3.14\n",
+        "return { pi = 3.14 }\n",
     );
     write_file(
         &dir.path().join("src/server/main.luau"),
