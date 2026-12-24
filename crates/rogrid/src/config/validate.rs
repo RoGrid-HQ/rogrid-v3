@@ -55,10 +55,14 @@ fn validate_relative_out_dir(out: &str) -> Result<(), ConfigError> {
         });
     }
 
-    let mut has_normal = false;
+    let mut first_normal: Option<&std::ffi::OsStr> = None;
     for component in path.components() {
         match component {
-            Component::Normal(_) => has_normal = true,
+            Component::Normal(name) => {
+                if first_normal.is_none() {
+                    first_normal = Some(name);
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(ConfigError::Validation {
@@ -70,10 +74,27 @@ fn validate_relative_out_dir(out: &str) -> Result<(), ConfigError> {
         }
     }
 
-    if !has_normal {
+    let Some(first_name) = first_normal else {
         return Err(ConfigError::Validation {
             message: format!("`project.out` (`{out}`) must name a subdirectory"),
         });
+    };
+
+    if let Some(first_str) = first_name.to_str() {
+        let is_reserved_root = first_str.eq_ignore_ascii_case(".git")
+            || constants::SOURCE_ROOT_DIRS
+                .iter()
+                .any(|dir| first_str.eq_ignore_ascii_case(dir))
+            || constants::PACKAGE_ROOT_DIRS
+                .iter()
+                .any(|dir| first_str.eq_ignore_ascii_case(dir));
+        if is_reserved_root {
+            return Err(ConfigError::Validation {
+                message: format!(
+                    "`project.out` (`{out}`) cannot overlap reserved source, package, or `.git` directory `{first_str}`"
+                ),
+            });
+        }
     }
 
     Ok(())
