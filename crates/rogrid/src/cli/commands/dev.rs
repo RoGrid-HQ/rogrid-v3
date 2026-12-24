@@ -9,8 +9,7 @@ use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::cli::output;
 use crate::companion::CompanionServer;
-use crate::compiler::EmitMode;
-use crate::config;
+use crate::config::{self, ConfigError};
 use crate::constants;
 use crate::plugin;
 
@@ -24,22 +23,37 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    // Fail fast if there is no `rogrid.toml` in the current directory.
+    let initial_config = match config::load(&root_dir) {
+        Ok(cfg) => Some(cfg),
+        Err(err @ ConfigError::NotFound { .. }) => {
+            output::print_error(&err.to_string(), err.hint());
+            return ExitCode::FAILURE;
+        }
+        Err(_) => None,
+    };
+
     // Canonicalize for reliable prefix comparison against OS watcher paths (e.g. macOS `/var`).
     let watch_root = fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
-    let mut out_dir_rel = load_out_dir_rel(&root_dir);
+    let mut out_dir_rel = initial_config
+        .as_ref()
+        .map(|cfg| cfg.out_dir_path())
+        .unwrap_or_else(|| PathBuf::from(constants::DEFAULT_OUT_DIR));
 
-    let initial_compile = output::run_compile_report(&root_dir, true, EmitMode::Dev);
-    if let Ok(ref out) = initial_compile {
+    output::print_dev_header();
+
+    let initial_compile = output::run_dev_compile(&root_dir, true);
+    if let Ok((ref out, _)) = initial_compile {
         out_dir_rel = out.project.config.out_dir_path();
     } else if let Err(ref err) = initial_compile {
-        eprintln!("error: {err}");
+        output::print_compile_error(err);
     }
 
-    let companion = if no_companion {
+    let mut companion = if no_companion {
         None
     } else {
         sync_outdated_plugins();
-        start_companion(&root_dir, port, &initial_compile)
+        start_companion_if_config_ready(&root_dir, port, &initial_compile)
     };
 
     let (tx, rx) = mpsc::channel::<DevEvent>();
@@ -47,7 +61,7 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
     if let Err(err) = ctrlc::set_handler(move || {
         let _ = shutdown_tx.send(DevEvent::Shutdown);
     }) {
-        eprintln!("warning: failed to install Ctrl+C handler: {err}");
+        output::print_warning(&format!("failed to install Ctrl+C handler: {err}"), None);
     }
 
     let fs_tx = tx;
@@ -56,17 +70,20 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
     }) {
         Ok(watcher) => watcher,
         Err(err) => {
-            eprintln!("error: failed to start file watcher: {err}");
+            output::print_error(&format!("failed to start file watcher: {err}"), None);
             return ExitCode::FAILURE;
         }
     };
 
     if let Err(err) = watcher.watch(&watch_root, RecursiveMode::Recursive) {
-        eprintln!("error: failed to watch `{}`: {err}", watch_root.display());
+        output::print_error(
+            &format!("failed to watch `{}`: {err}", watch_root.display()),
+            None,
+        );
         return ExitCode::FAILURE;
     }
 
-    println!("rogrid: watching for changes...");
+    output::print_kv("watching", "for changes...");
 
     let debounce = Duration::from_millis(constants::DEFAULT_WATCH_DEBOUNCE_MS);
 
@@ -102,15 +119,17 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
         }
 
         out_dir_rel = load_out_dir_rel(&root_dir);
-        match output::run_compile_report(&root_dir, true, EmitMode::Dev) {
-            Ok(out) => {
+        match output::run_dev_compile(&root_dir, false) {
+            Ok((out, _)) => {
                 out_dir_rel = out.project.config.out_dir_path();
                 if let Some(ref server) = companion {
                     server.state().update_from_compile(&out);
+                } else if !no_companion {
+                    companion = start_companion_with_config(&root_dir, port, &out.project.config, Some(&out));
                 }
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                output::print_compile_error(&err);
                 if let Some(ref server) = companion {
                     server.state().update_compile_error(&err.to_string());
                 }
@@ -125,43 +144,44 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
 fn sync_outdated_plugins() {
     for outcome in plugin::sync_installed_if_outdated() {
         match outcome {
-            Ok(path) => println!("rogrid: auto-updated Studio plugin -> {}", path.display()),
-            Err(err) => eprintln!("warning: failed to auto-update Studio plugin: {err}"),
+            Ok(path) => output::print_kv("plugin", &format!("updated {}", path.display())),
+            Err(err) => output::print_warning(
+                &format!("failed to auto-update Studio plugin: {}", err.message),
+                err.hint.as_deref(),
+            ),
         }
     }
 }
 
-fn start_companion(
+fn start_companion_if_config_ready(
     root_dir: &Path,
     port: Option<u16>,
-    initial_compile: &Result<crate::compiler::CompileOutput, crate::compiler::CompileError>,
+    initial_compile: &Result<(crate::compiler::CompileOutput, u128), crate::compiler::CompileError>,
 ) -> Option<CompanionServer> {
-    let cfg = match initial_compile {
-        Ok(out) => out.project.config.clone(),
-        Err(_) => match config::load(root_dir) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!("warning: companion server not started ({err})");
-                return None;
-            }
-        },
+    let Ok((out, _)) = initial_compile else {
+        // Error was already reported above; wait until `rogrid.toml` is fixed on save.
+        return None;
     };
+    start_companion_with_config(root_dir, port, &out.project.config, Some(out))
+}
 
+fn start_companion_with_config(
+    root_dir: &Path,
+    port: Option<u16>,
+    cfg: &config::ProjectConfig,
+    compile_out: Option<&crate::compiler::CompileOutput>,
+) -> Option<CompanionServer> {
     let requested_port = port.unwrap_or(constants::DEFAULT_COMPANION_PORT);
-    match CompanionServer::start(root_dir, &cfg, requested_port) {
+    match CompanionServer::start(root_dir, cfg, requested_port) {
         Ok(server) => {
-            match initial_compile {
-                Ok(out) => server.state().update_from_compile(out),
-                Err(err) => server.state().update_compile_error(&err.to_string()),
+            if let Some(out) = compile_out {
+                server.state().update_from_compile(out);
             }
-            println!(
-                "rogrid: Studio Companion listening on ws://127.0.0.1:{}/v1/ws",
-                server.port()
-            );
+            output::print_kv("companion", &format!("127.0.0.1:{}", server.port()));
             Some(server)
         }
         Err(err) => {
-            eprintln!("warning: {err}");
+            output::print_warning(&err.to_string(), err.hint());
             None
         }
     }

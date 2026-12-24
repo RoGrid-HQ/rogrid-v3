@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 
+use crate::cli::output;
 use crate::plugin::{self, PluginStatus, UninstallOutcome};
 
 #[derive(Debug, Subcommand)]
@@ -37,12 +38,12 @@ pub fn run(command: PluginCommand) -> ExitCode {
         PluginCommand::Install { path } => match plugin::install(path.as_deref()) {
             Ok(installed) => {
                 for p in installed {
-                    println!("rogrid: installed Studio plugin -> {}", p.display());
+                    output::print_success("installed", &p.display().to_string());
                 }
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                output::print_error(&err.message, err.hint.as_deref());
                 ExitCode::FAILURE
             }
         },
@@ -51,17 +52,17 @@ pub fn run(command: PluginCommand) -> ExitCode {
                 for outcome in outcomes {
                     match outcome {
                         UninstallOutcome::Removed(p) => {
-                            println!("rogrid: removed Studio plugin -> {}", p.display());
+                            output::print_success("removed", &p.display().to_string());
                         }
                         UninstallOutcome::NotInstalled(p) => {
-                            println!("rogrid: Studio plugin not installed at {}", p.display());
+                            output::print_notice("-", "not installed", &p.display().to_string(), None);
                         }
                     }
                 }
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                output::print_error(&err.message, err.hint.as_deref());
                 ExitCode::FAILURE
             }
         },
@@ -70,39 +71,48 @@ pub fn run(command: PluginCommand) -> ExitCode {
                 for st in statuses {
                     match st {
                         PluginStatus::UpToDate { path, .. } => {
-                            println!("rogrid: up to date -> {}", path.display());
+                            output::print_success("up to date", &path.display().to_string());
                         }
                         PluginStatus::Outdated { path, .. } => {
-                            println!(
-                                "rogrid: outdated -> {} (run `rogrid plugin install` to update)",
-                                path.display()
+                            output::print_notice(
+                                "!",
+                                "outdated",
+                                &path.display().to_string(),
+                                Some("run `rogrid plugin install` to update"),
                             );
                         }
                         PluginStatus::NotInstalled { path } => {
-                            println!(
-                                "rogrid: not installed -> {} (run `rogrid plugin install`)",
-                                path.display()
+                            output::print_notice(
+                                "-",
+                                "not installed",
+                                &path.display().to_string(),
+                                Some("run `rogrid plugin install`"),
                             );
                         }
                         PluginStatus::Foreign { path, reason } => {
-                            println!("rogrid: unmanaged -> {} ({reason})", path.display());
+                            output::print_notice(
+                                "!",
+                                "unmanaged",
+                                &format!("{} ({reason})", path.display()),
+                                None,
+                            );
                         }
                     }
                 }
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                output::print_error(&err.message, err.hint.as_deref());
                 ExitCode::FAILURE
             }
         },
         PluginCommand::Export { file } => match plugin::export(&file) {
             Ok(dest) => {
-                println!("rogrid: exported Studio plugin -> {}", dest.display());
+                output::print_success("exported", &dest.display().to_string());
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                output::print_error(&err.message, err.hint.as_deref());
                 ExitCode::FAILURE
             }
         },

@@ -43,6 +43,9 @@ pub struct PlaceConfig {
 
 #[derive(Debug)]
 pub enum ConfigError {
+    NotFound {
+        dir: PathBuf,
+    },
     Io {
         path: PathBuf,
         source: io::Error,
@@ -56,9 +59,24 @@ pub enum ConfigError {
     },
 }
 
+impl ConfigError {
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::NotFound { .. } => Some("run this inside a RoGrid project directory"),
+            Self::Io { .. } | Self::Parse { .. } | Self::Validation { .. } => None,
+        }
+    }
+}
+
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotFound { dir } => write!(
+                f,
+                "no `{}` found in `{}`",
+                constants::CONFIG_FILE_NAME,
+                dir.display()
+            ),
             Self::Io { path, source } => {
                 write!(f, "failed to read `{}`: {source}", path.display())
             }
@@ -158,9 +176,17 @@ impl ProjectConfig {
 /// Loads and validates `rogrid.toml` from `root_dir`.
 pub fn load(root_dir: &Path) -> Result<ProjectConfig, ConfigError> {
     let path = root_dir.join(constants::CONFIG_FILE_NAME);
-    let raw = fs::read_to_string(&path).map_err(|source| ConfigError::Io {
-        path: path.clone(),
-        source,
+    let raw = fs::read_to_string(&path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            ConfigError::NotFound {
+                dir: root_dir.to_path_buf(),
+            }
+        } else {
+            ConfigError::Io {
+                path: path.clone(),
+                source,
+            }
+        }
     })?;
 
     let config: ProjectConfig = toml::from_str(&raw).map_err(|err| ConfigError::Parse {

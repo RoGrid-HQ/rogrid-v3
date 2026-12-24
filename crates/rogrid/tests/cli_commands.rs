@@ -80,7 +80,58 @@ fn cli_reports_formatted_diagnostic_and_exits_nonzero_on_error() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("src/client/Leak.luau:2:19 error [import/cross-realm]:"),
+        stderr.contains("error[import/cross-realm]:")
+            && stderr.contains("--> src/client/Leak.luau:2:19"),
+        "unexpected stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn cli_dev_fails_fast_when_rogrid_toml_is_missing() {
+    let dir = TempDir::new("dev-missing-config");
+
+    let out = Command::new(rogrid_bin())
+        .arg("dev")
+        .current_dir(dir.path())
+        .output()
+        .expect("run rogrid dev");
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains("no `rogrid.toml` found"),
+        "unexpected stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hint:"),
+        "expected hint in stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("companion server not started"),
+        "should not print duplicate companion warning:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("watching"),
+        "should not start watching when rogrid.toml is missing:\n{stdout}"
+    );
+}
+
+#[test]
+fn cli_mcp_fails_fast_on_nonexistent_path() {
+    let dir = TempDir::new("mcp-bad-path");
+    let missing = dir.path().join("does-not-exist");
+
+    let out = Command::new(rogrid_bin())
+        .args(["mcp", "--path"])
+        .arg(&missing)
+        .output()
+        .expect("run rogrid mcp");
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not exist"),
         "unexpected stderr:\n{stderr}"
     );
 }

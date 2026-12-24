@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod output;
+pub mod style;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

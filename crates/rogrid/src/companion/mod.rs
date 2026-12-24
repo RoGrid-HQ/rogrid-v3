@@ -4,6 +4,7 @@ pub mod lockfile;
 pub mod state;
 pub mod ws;
 
+use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,36 @@ use lockfile::CompanionLockfile;
 use state::{CompanionState, StudioSession};
 use ws::{WebSocketConn, WsEvent};
 
+#[derive(Debug)]
+pub enum CompanionStartError {
+    AddrInUse { port: u16 },
+    Other(String),
+}
+
+impl CompanionStartError {
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::AddrInUse { .. } => {
+                Some("another `rogrid dev` may be running, or pass `--port <port>`")
+            }
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for CompanionStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AddrInUse { port } => {
+                write!(f, "port {port} is already in use — Studio Companion not started")
+            }
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CompanionStartError {}
+
 pub struct CompanionServer {
     port: u16,
     token: String,
@@ -36,19 +67,30 @@ impl CompanionServer {
         project_root: &Path,
         config: &ProjectConfig,
         requested_port: u16,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CompanionStartError> {
         let addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
-        let listener = TcpListener::bind(addr)
-            .map_err(|err| format!("failed to bind companion server on 127.0.0.1:{requested_port}: {err}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|err| format!("failed to configure companion listener: {err}"))?;
+        let listener = TcpListener::bind(addr).map_err(|err| {
+            if err.kind() == io::ErrorKind::AddrInUse {
+                CompanionStartError::AddrInUse {
+                    port: requested_port,
+                }
+            } else {
+                CompanionStartError::Other(format!(
+                    "failed to bind companion server on 127.0.0.1:{requested_port}: {err}"
+                ))
+            }
+        })?;
+        listener.set_nonblocking(true).map_err(|err| {
+            CompanionStartError::Other(format!("failed to configure companion listener: {err}"))
+        })?;
 
         let actual_port = listener
             .local_addr()
-            .map_err(|err| format!("failed to read bound companion port: {err}"))?
+            .map_err(|err| {
+                CompanionStartError::Other(format!("failed to read bound companion port: {err}"))
+            })?
             .port();
-        let token = crypto::generate_session_token()?;
+        let token = crypto::generate_session_token().map_err(CompanionStartError::Other)?;
         let state = Arc::new(CompanionState::new(config));
 
         let lockfile = CompanionLockfile {
@@ -62,9 +104,12 @@ impl CompanionServer {
         let lockfile_path = project_root
             .join(config.out_dir_path())
             .join(constants::COMPANION_LOCKFILE_NAME);
-        lockfile
-            .write_to(&lockfile_path)
-            .map_err(|err| format!("failed to write `{}`: {err}", lockfile_path.display()))?;
+        lockfile.write_to(&lockfile_path).map_err(|err| {
+            CompanionStartError::Other(format!(
+                "failed to write `{}`: {err}",
+                lockfile_path.display()
+            ))
+        })?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_conns = Arc::new(AtomicUsize::new(0));

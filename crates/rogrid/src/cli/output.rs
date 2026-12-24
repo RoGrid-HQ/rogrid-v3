@@ -3,56 +3,83 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use crate::cli::style::Styler;
 use crate::compiler::diagnostics::{Diagnostic, Severity};
 use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::{CompileError, CompileOptions, CompileOutput, EmitMode, compile};
 
+const KV_LABEL_WIDTH: usize = 11;
+const STATUS_LABEL_WIDTH: usize = 12;
+
 pub fn current_project_dir() -> Result<PathBuf, ExitCode> {
     env::current_dir().map_err(|err| {
-        eprintln!("error: failed to read current directory: {err}");
+        print_error(&format!("failed to read current directory: {err}"), None);
         ExitCode::FAILURE
     })
 }
 
+pub fn print_error(message: &str, hint: Option<&str>) {
+    let s = Styler::stderr();
+    eprintln!("{} {}", s.red_bold("error:"), message);
+    if let Some(hint) = hint {
+        eprintln!("  {} {}", s.dim("hint:"), s.dim(hint));
+    }
+}
+
+pub fn print_warning(message: &str, hint: Option<&str>) {
+    let s = Styler::stderr();
+    eprintln!("{} {}", s.yellow_bold("warn:"), message);
+    if let Some(hint) = hint {
+        eprintln!("  {} {}", s.dim("hint:"), s.dim(hint));
+    }
+}
+
+pub fn print_success(label: &str, detail: &str) {
+    let s = Styler::stdout();
+    let padded = format!("{label:<STATUS_LABEL_WIDTH$}");
+    println!("{} {} {}", s.green_bold("✓"), s.bold(&padded), detail);
+}
+
+pub fn print_notice(symbol: &str, label: &str, detail: &str, hint: Option<&str>) {
+    let s = Styler::stdout();
+    let padded = format!("{label:<STATUS_LABEL_WIDTH$}");
+    let styled_sym = if symbol == "!" {
+        s.yellow_bold(symbol)
+    } else {
+        s.dim(symbol)
+    };
+    println!("{styled_sym} {} {}", s.bold(&padded), detail);
+    if let Some(hint) = hint {
+        println!("  {} {}", s.dim("hint:"), s.dim(hint));
+    }
+}
+
+pub fn print_dev_header() {
+    let s = Styler::stdout();
+    println!(
+        "{} {}",
+        s.blue_bold("rogrid"),
+        s.dim(format!("v{}", env!("CARGO_PKG_VERSION")))
+    );
+    println!();
+}
+
+pub fn print_kv(label: &str, value: &str) {
+    let s = Styler::stdout();
+    let padded = format!("{label:<KV_LABEL_WIDTH$}");
+    println!("  {} {}", s.dim(&padded), value);
+}
+
+pub fn print_compile_error(err: &CompileError) {
+    let hint = match err {
+        CompileError::Config(cfg_err) => cfg_err.hint(),
+        CompileError::Io(_) => None,
+    };
+    print_error(&err.to_string(), hint);
+}
+
 pub fn run_compile(root_dir: &Path, emit: bool, emit_mode: EmitMode) -> Result<CompileOutput, ExitCode> {
     let started = Instant::now();
-    let output = match compile_and_print(root_dir, emit, emit_mode, started) {
-        Ok(output) => output,
-        Err(()) => return Err(ExitCode::FAILURE),
-    };
-
-    if output.diagnostics.has_errors() {
-        return Err(ExitCode::FAILURE);
-    }
-
-    Ok(output)
-}
-
-/// Runs compilation and prints diagnostics/summary, returning `Ok(CompileOutput)` even when
-/// compilation produced diagnostics (so `rogrid dev` can publish live errors to the Companion Hub).
-pub fn run_compile_report(
-    root_dir: &Path,
-    emit: bool,
-    emit_mode: EmitMode,
-) -> Result<CompileOutput, CompileError> {
-    let started = Instant::now();
-    let options = CompileOptions {
-        root_dir: root_dir.to_path_buf(),
-        out_dir: emit.then(|| root_dir.to_path_buf()),
-        emit_mode,
-    };
-
-    let output = compile(&options)?;
-    print_compile_outcome(&output, started);
-    Ok(output)
-}
-
-fn compile_and_print(
-    root_dir: &Path,
-    emit: bool,
-    emit_mode: EmitMode,
-    started: Instant,
-) -> Result<CompileOutput, ()> {
     let options = CompileOptions {
         root_dir: root_dir.to_path_buf(),
         out_dir: emit.then(|| root_dir.to_path_buf()),
@@ -62,18 +89,41 @@ fn compile_and_print(
     let output = match compile(&options) {
         Ok(output) => output,
         Err(err) => {
-            eprintln!("error: {err}");
-            return Err(());
+            print_compile_error(&err);
+            return Err(ExitCode::FAILURE);
         }
     };
 
-    print_compile_outcome(&output, started);
+    print_compile_outcome(&output, started.elapsed().as_millis(), false);
+    if output.diagnostics.has_errors() {
+        return Err(ExitCode::FAILURE);
+    }
     Ok(output)
 }
 
-fn print_compile_outcome(output: &CompileOutput, started: Instant) {
+/// Runs compilation for `rogrid dev` without aborting on diagnostics so live errors
+/// can be published to the Companion Hub while keeping the watcher running.
+pub fn run_dev_compile(
+    root_dir: &Path,
+    kv_format: bool,
+) -> Result<(CompileOutput, u128), CompileError> {
+    let started = Instant::now();
+    let options = CompileOptions {
+        root_dir: root_dir.to_path_buf(),
+        out_dir: Some(root_dir.to_path_buf()),
+        emit_mode: EmitMode::Dev,
+    };
+
+    let output = compile(&options)?;
+    let elapsed_ms = started.elapsed().as_millis();
+    print_compile_outcome(&output, elapsed_ms, kv_format);
+    Ok((output, elapsed_ms))
+}
+
+fn print_compile_outcome(output: &CompileOutput, elapsed_ms: u128, kv_format: bool) {
+    let err_styler = Styler::stderr();
     for diag in output.diagnostics.items() {
-        eprintln!("{}", format_diagnostic(diag));
+        eprintln!("{}", format_diagnostic_styled(diag, err_styler));
     }
 
     if output.diagnostics.has_errors() {
@@ -84,60 +134,79 @@ fn print_compile_outcome(output: &CompileOutput, started: Instant) {
             .filter(|d| d.severity == Severity::Error)
             .count();
         eprintln!(
-            "rogrid: failed with {error_count} error{}",
+            "\n{} failed with {error_count} error{}",
+            err_styler.red_bold("✗"),
             if error_count == 1 { "" } else { "s" }
         );
         return;
     }
 
-    let elapsed_ms = started.elapsed().as_millis();
+    let s = Styler::stdout();
     let module_count = output.project.modules.len();
+    let modules_str = format!(
+        "{module_count} module{}",
+        if module_count == 1 { "" } else { "s" }
+    );
+    let time_str = s.dim(format!("in {elapsed_ms}ms"));
+
+    if kv_format {
+        print_kv("build", &format!("{modules_str} {time_str}"));
+        return;
+    }
 
     if let Some(summary) = output.emit_summary {
-        if summary.removed > 0 {
-            println!(
-                "rogrid: built {module_count} module{} ({} written, {} unchanged, {} removed) in {elapsed_ms}ms",
-                if module_count == 1 { "" } else { "s" },
-                summary.written,
-                summary.unchanged,
-                summary.removed
-            );
+        let counts = if summary.removed > 0 {
+            format!(
+                "({} written, {} unchanged, {} removed)",
+                summary.written, summary.unchanged, summary.removed
+            )
         } else {
-            println!(
-                "rogrid: built {module_count} module{} ({} written, {} unchanged) in {elapsed_ms}ms",
-                if module_count == 1 { "" } else { "s" },
-                summary.written,
-                summary.unchanged
-            );
-        }
+            format!(
+                "({} written, {} unchanged)",
+                summary.written, summary.unchanged
+            )
+        };
+        println!(
+            "{} built {} {} {}",
+            s.green_bold("✓"),
+            s.bold(&modules_str),
+            s.dim(&counts),
+            time_str
+        );
     } else {
         println!(
-            "rogrid: checked {module_count} module{} with 0 errors in {elapsed_ms}ms",
-            if module_count == 1 { "" } else { "s" }
+            "{} checked {} {} {}",
+            s.green_bold("✓"),
+            s.bold(&modules_str),
+            s.dim("with 0 errors"),
+            time_str
         );
     }
 }
 
 pub fn format_diagnostic(diag: &Diagnostic) -> String {
-    let severity = match diag.severity {
-        Severity::Error => "error",
-        Severity::Warning => "warning",
+    format_diagnostic_styled(diag, Styler::plain())
+}
+
+fn format_diagnostic_styled(diag: &Diagnostic, s: Styler) -> String {
+    let header = match diag.severity {
+        Severity::Error => s.red_bold(format!("error[{}]:", diag.code)),
+        Severity::Warning => s.yellow_bold(format!("warn[{}]:", diag.code)),
     };
 
     let location = match (&diag.file, diag.span) {
-        (Some(file), Some(span)) => format!(
+        (Some(file), Some(span)) => Some(format!(
             "{}:{}:{}",
             display_forward_slashes(file),
             span.begin.line + 1,
             span.begin.column + 1
-        ),
-        (Some(file), None) => display_forward_slashes(file),
-        (None, _) => String::new(),
+        )),
+        (Some(file), None) => Some(display_forward_slashes(file)),
+        (None, _) => None,
     };
 
-    if location.is_empty() {
-        format!("{severity} [{}]: {}", diag.code, diag.message)
-    } else {
-        format!("{location} {severity} [{}]: {}", diag.code, diag.message)
+    match location {
+        Some(loc) => format!("{header} {}\n  {} {}", diag.message, s.dim("-->"), s.cyan(loc)),
+        None => format!("{header} {}", diag.message),
     }
 }
