@@ -1143,3 +1143,146 @@ return {
         bad_out.diagnostics
     );
 }
+
+#[test]
+fn enforces_wire_safe_map_keys_finite_datatypes_and_void_alias() {
+    // 1. Valid wire-safe maps, finite sequence/physics datatypes, and `type Void = nil`.
+    let ok_dir = TempDir::new("net-wire-safe-ok");
+    write_file(
+        &ok_dir.path().join("rogrid.toml"),
+        "[project]\nname = \"wire-safe-ok\"\n",
+    );
+    write_file(
+        &ok_dir.path().join("src/server/Vfx.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+type Void = nil
+type TeamKey = "red" | "blue"
+
+return {
+	apply = Net.remote(
+		function(
+			_p: Player,
+			counts: { [string]: number },
+			teamScores: { [TeamKey]: number },
+			tags: { string },
+			curve: NumberSequence,
+			grad: ColorSequence,
+			phys: PhysicalProperties
+		): { [string]: boolean }
+			local _ = counts
+			local _ = teamScores
+			local _ = tags
+			local _ = curve
+			local _ = grad
+			local _ = phys
+			return { ok = true }
+		end
+	),
+	ping = Net.remote({ unreliable = true }, function(_p: Player): Void
+		return nil
+	end),
+}
+"#,
+    );
+    write_file(
+        &ok_dir.path().join("src/client/Hud.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+type Void = nil
+
+return {
+	toast = Net.remote(function(_msg: string): Void
+		return nil
+	end),
+}
+"#,
+    );
+
+    let ok_out = compile(&CompileOptions {
+        root_dir: ok_dir.path().to_path_buf(),
+        out_dir: Some(ok_dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!ok_out.diagnostics.has_errors(), "{:?}", ok_out.diagnostics);
+
+    let boot = fs::read_to_string(
+        ok_dir
+            .path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(boot.contains("typeof(v) ~= \"NumberSequence\""), "{boot}");
+    assert!(boot.contains("kp.Envelope"), "{boot}");
+    assert!(boot.contains("typeof(v) ~= \"ColorSequence\""), "{boot}");
+    assert!(
+        boot.contains("typeof(v) ~= \"PhysicalProperties\""),
+        "{boot}"
+    );
+    assert!(boot.contains("x.ElasticityWeight"), "{boot}");
+    assert!(!rogrid_luau::parse(&boot).has_errors());
+
+    // 2. Non-string map keys on Net params, Net returns, and nested State values fail at compile time.
+    let bad_dir = TempDir::new("net-wire-safe-bad");
+    write_file(
+        &bad_dir.path().join("rogrid.toml"),
+        "[project]\nname = \"wire-safe-bad\"\n",
+    );
+    write_file(
+        &bad_dir.path().join("src/server/Bad.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local State = require("@rogrid/state")
+
+type BadPayload = {
+	byPlayer: { [Player]: number },
+}
+
+return {
+	playerKeys = Net.remote(function(_p: Player, scores: { [Player]: number })
+		local _ = scores
+	end),
+	vectorKeys = Net.remote(function(_p: Player, flags: { [Vector3]: boolean })
+		local _ = flags
+	end),
+	mixedKeys = Net.remote(function(_p: Player, mixed: { [string | number]: boolean })
+		local _ = mixed
+	end),
+	badReturn = Net.remote(function(_p: Player): BadPayload
+		return { byPlayer = {} }
+	end),
+	badState = State.global({ byPlayer = {} :: { [Player]: number } }),
+}
+"#,
+    );
+
+    let bad_out = compile(&CompileOptions {
+        root_dir: bad_dir.path().to_path_buf(),
+        out_dir: None,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(bad_out.diagnostics.has_errors());
+
+    let net_errors = bad_out
+        .diagnostics
+        .items()
+        .iter()
+        .filter(|d| {
+            d.code == constants::DIAG_NET_UNSUPPORTED_TYPE
+                && d.message.contains("cannot be sent over Roblox remotes")
+        })
+        .count();
+    let state_errors = bad_out
+        .diagnostics
+        .items()
+        .iter()
+        .filter(|d| {
+            d.code == constants::DIAG_STATE_UNSUPPORTED_TYPE
+                && d.message.contains("cannot be sent over Roblox remotes")
+        })
+        .count();
+    assert_eq!(net_errors, 4, "{:?}", bad_out.diagnostics);
+    assert_eq!(state_errors, 1, "{:?}", bad_out.diagnostics);
+}

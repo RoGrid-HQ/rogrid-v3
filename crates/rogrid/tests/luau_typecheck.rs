@@ -244,10 +244,24 @@ local ping = Net.remote({ unreliable = true }, function(_player: Player, pos: Ve
 	local _ = pos.X
 end)
 
+local applyStyle = Net.remote(
+	function(
+		_player: Player,
+		curve: NumberSequence,
+		grad: ColorSequence,
+		phys: PhysicalProperties
+	)
+		local _ = curve
+		local _ = grad
+		local _ = phys
+	end
+)
+
 return {
 	buy = buy,
 	bulkBuy = bulkBuy,
 	ping = ping,
+	applyStyle = applyStyle,
 }
 "#,
     );
