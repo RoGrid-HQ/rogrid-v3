@@ -1,44 +1,46 @@
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use rogrid_luau::{Expr, MemberCall, Span, TableItem};
+use rogrid_luau::{AstType, ExportedCall, Expr, MemberCall, Span, TableItem};
 
 use crate::compiler::diagnostics::Diagnostics;
-use crate::compiler::features::state::ir::{StateDeclIr, StateIr, StateKind, StateVisibility};
+use crate::compiler::features::state::ir::{
+    StateDeclIr, StateIr, StateKind, StateModuleIr, StateVisibility,
+};
 use crate::compiler::ir::{ParsedFile, ProjectIr, Realm, Scope, VirtualModule};
-use crate::compiler::layout::rogrid_realm_stub_dir;
+use crate::compiler::layout::{logical_key, path_segments};
 use crate::compiler::luau;
 use crate::compiler::types::{TypeExpr, lower_ast_type};
 use crate::constants;
 
-/// Registers `@rogrid/state` and per-realm `@rogrid` `.luaurc` overrides so server and
-/// client scripts each see exact autocomplete for `State.<name>` and realm-appropriate methods.
+/// Registers `@rogrid` and `@state` aliases and the `@rogrid/state` virtual module
+/// unconditionally so even empty projects emit `.luaurc` aliases and the editor stub.
 pub fn init(project: &mut ProjectIr) {
     let state_spec = constants::ROGRID_STATE_SPECIFIER;
     if project.virtual_modules.contains_key(state_spec) {
         return;
     }
 
-    let out_dir = project.config.out_dir_path();
-    let stubs_root = out_dir.join(constants::STUBS_DIR_NAME);
+    let stubs_root = project
+        .config
+        .out_dir_path()
+        .join(constants::STUBS_DIR_NAME);
 
     project
         .luaurc_aliases
         .entry(constants::ALIAS_ROGRID.to_string())
         .or_insert_with(|| stubs_root.join(constants::ALIAS_ROGRID));
+    project.luaurc_aliases.insert(
+        constants::ALIAS_STATE.to_string(),
+        stubs_root.join(constants::ALIAS_STATE),
+    );
+
     project
         .virtual_alias_prefixes
         .insert(constants::ALIAS_ROGRID.to_string());
-
-    let scopes: Vec<Scope> = project.scope_roots.keys().cloned().collect();
-    for scope in scopes {
-        for realm in [Realm::Server, Realm::Client] {
-            project.realm_luaurc_aliases.insert(
-                (scope.clone(), realm, constants::ALIAS_ROGRID.to_string()),
-                rogrid_realm_stub_dir(&out_dir, &scope, realm),
-            );
-        }
-    }
+    project
+        .virtual_alias_prefixes
+        .insert(constants::ALIAS_STATE.to_string());
 
     let runtime_expr = luau::service_instance_expr(
         constants::SERVICE_REPLICATED_STORAGE,
@@ -75,10 +77,83 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         project.add_active_realm(file.source.scope.clone(), Realm::Shared);
     }
 
-    let mut extracted_decls = Vec::new();
+    // Index binding annotations captured on top-level `MemberCall`s (covering both
+    // `local x: T = State.dict(...)` and `State.dict(...) :: T`).
+    let member_annotations: HashMap<Span, &AstType> = file
+        .ast
+        .member_calls
+        .iter()
+        .filter_map(|call| call.binding_annotation.as_ref().map(|ann| (call.span, ann)))
+        .collect();
+
+    let mut decls = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    let mut exported_spans = HashSet::new();
+
+    for call in &file.ast.exported_calls {
+        if call.require_target != state_spec {
+            continue;
+        }
+        let Some(kind) = state_kind_from_method(&call.method) else {
+            continue;
+        };
+
+        if file.source.realm != Realm::Server {
+            exported_spans.insert(call.span);
+            diagnostics.error(
+                constants::DIAG_STATE_INVALID_REALM,
+                format!(
+                    "`State.{}` can only be declared in `server` modules (found in `{}`)",
+                    call.method, file.source.realm
+                ),
+                Some(file.source.relative_path.clone()),
+                Some(call.span),
+            );
+            continue;
+        }
+
+        if !seen_names.insert(call.export_name.clone()) {
+            exported_spans.insert(call.span);
+            diagnostics.error(
+                constants::DIAG_STATE_DUPLICATE_NAME,
+                format!(
+                    "duplicate state export `{}` in `{}`",
+                    call.export_name,
+                    file.source.relative_path.display()
+                ),
+                Some(file.source.relative_path.clone()),
+                Some(call.span),
+            );
+            continue;
+        }
+
+        if !exported_spans.insert(call.span) {
+            diagnostics.error(
+                constants::DIAG_STATE_DUPLICATE_NAME,
+                format!(
+                    "state handle `{}` cannot be exported under multiple names",
+                    call.export_name
+                ),
+                Some(file.source.relative_path.clone()),
+                Some(call.span),
+            );
+            continue;
+        }
+
+        let binding_annotation = member_annotations.get(&call.span).copied();
+        if let Some(decl) = extract_state_decl(
+            call,
+            kind,
+            binding_annotation,
+            &file.source.relative_path,
+            &file.source.scope,
+            diagnostics,
+        ) {
+            decls.push(decl);
+        }
+    }
+
     for call in &file.ast.member_calls {
-        // Match exact `LocalId` require target so shadowed local bindings named `State`
-        // cannot be mistaken for `@rogrid/state`.
         if call.require_target != state_spec {
             continue;
         }
@@ -87,20 +162,39 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
             constants::STATE_METHOD_GLOBAL
             | constants::STATE_METHOD_PLAYER
             | constants::STATE_METHOD_DICT => {
-                let kind = match call.method.as_str() {
-                    constants::STATE_METHOD_GLOBAL => StateKind::Global,
-                    constants::STATE_METHOD_PLAYER => StateKind::Player,
-                    _ => StateKind::Dict,
-                };
-                if let Some(decl) = extract_state_decl(
-                    call,
-                    kind,
-                    file.source.realm,
-                    &file.source.relative_path,
-                    &file.source.scope,
-                    diagnostics,
-                ) {
-                    extracted_decls.push(decl);
+                if exported_spans.contains(&call.span) {
+                    continue;
+                }
+                if file.source.realm != Realm::Server {
+                    diagnostics.error(
+                        constants::DIAG_STATE_INVALID_REALM,
+                        format!(
+                            "`State.{}` can only be declared in `server` modules (found in `{}`)",
+                            call.method, file.source.realm
+                        ),
+                        Some(file.source.relative_path.clone()),
+                        Some(call.span),
+                    );
+                } else if !call.top_level {
+                    diagnostics.error(
+                        constants::DIAG_STATE_NON_TOP_LEVEL,
+                        format!(
+                            "`State.{}` must be declared at module top level and exported on the module's return table",
+                            call.method
+                        ),
+                        Some(file.source.relative_path.clone()),
+                        Some(call.span),
+                    );
+                } else {
+                    diagnostics.error(
+                        constants::DIAG_STATE_UNEXPORTED_STATE,
+                        format!(
+                            "`State.{}(...)` must be exported on the module's return table (e.g. `return {{ name = State.{}(...) }}` or `export const name = State.{}(...)`)",
+                            call.method, call.method, call.method
+                        ),
+                        Some(file.source.relative_path.clone()),
+                        Some(call.span),
+                    );
                 }
             }
             constants::STATE_METHOD_SHOW | constants::STATE_METHOD_HIDE => {
@@ -125,19 +219,48 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         }
     }
 
-    if extracted_decls.is_empty() {
+    if decls.is_empty() {
         return;
     }
+
+    let (state_specifier, state_rel_path, roblox_require) = build_state_paths(
+        &file.source.scope,
+        file.source.realm,
+        &file.source.module_path,
+    );
+
+    project.virtual_modules.insert(
+        state_specifier.clone(),
+        VirtualModule {
+            specifier: state_specifier.clone(),
+            scope: file.source.scope.clone(),
+            allowed_realms: vec![Realm::Client],
+            roblox_require,
+        },
+    );
 
     project.add_active_realm(file.source.scope.clone(), Realm::Shared);
     project.add_active_realm(file.source.scope.clone(), Realm::Server);
     project.add_active_realm(file.source.scope.clone(), Realm::Client);
 
     let state_ir = project.features.get_or_default::<StateIr>();
-    state_ir
-        .decl_modules
-        .insert(file.source.relative_path.clone());
-    state_ir.decls.extend(extracted_decls);
+    state_ir.modules.insert(
+        file.source.relative_path.clone(),
+        StateModuleIr {
+            state_specifier,
+            state_rel_path,
+            decls,
+        },
+    );
+}
+
+fn state_kind_from_method(method: &str) -> Option<StateKind> {
+    match method {
+        constants::STATE_METHOD_GLOBAL => Some(StateKind::Global),
+        constants::STATE_METHOD_PLAYER => Some(StateKind::Player),
+        constants::STATE_METHOD_DICT => Some(StateKind::Dict),
+        _ => None,
+    }
 }
 
 fn validate_visibility_call(
@@ -209,47 +332,21 @@ fn validate_watch_call(
 }
 
 fn extract_state_decl(
-    call: &MemberCall,
+    call: &ExportedCall,
     kind: StateKind,
-    realm: Realm,
+    binding_annotation: Option<&AstType>,
     file_path: &Path,
     scope: &Scope,
     diagnostics: &mut Diagnostics,
 ) -> Option<StateDeclIr> {
-    if realm != Realm::Server {
-        diagnostics.error(
-            constants::DIAG_STATE_INVALID_REALM,
-            format!(
-                "`State.{}` can only be declared in `server` modules (found in `{realm}`)",
-                call.method
-            ),
-            Some(file_path.to_path_buf()),
-            Some(call.span),
-        );
-        return None;
-    }
-
-    if !call.top_level {
-        diagnostics.error(
-            constants::DIAG_STATE_NON_TOP_LEVEL,
-            format!(
-                "`State.{}` must be declared at module top level so RoGrid can type and replicate it",
-                call.method
-            ),
-            Some(file_path.to_path_buf()),
-            Some(call.span),
-        );
-        return None;
-    }
-
-    let (name_arg, opts_arg, initial_arg) = match call.args.as_slice() {
-        [name_arg, initial_arg] => (name_arg, None, initial_arg),
-        [name_arg, opts_arg, initial_arg] => (name_arg, Some(opts_arg), initial_arg),
+    let (opts_arg, initial_arg) = match call.args.as_slice() {
+        [initial_arg] => (None, initial_arg),
+        [opts_arg, initial_arg] => (Some(opts_arg), initial_arg),
         _ => {
             diagnostics.error(
                 constants::DIAG_STATE_INVALID_CALL,
                 format!(
-                    "`State.{}` expects `(name, initial)` or `(name, options, initial)`",
+                    "`State.{}` expects `(initial)` or `(options, initial)`",
                     call.method
                 ),
                 Some(file_path.to_path_buf()),
@@ -259,46 +356,9 @@ fn extract_state_decl(
         }
     };
 
-    let name = match name_arg.unwrap_group() {
-        Expr::String { value, .. } => value.clone(),
-        _ => {
-            diagnostics.error(
-                constants::DIAG_STATE_INVALID_NAME,
-                format!(
-                    "first argument to `State.{}` must be a string literal state name",
-                    call.method
-                ),
-                Some(file_path.to_path_buf()),
-                Some(name_arg.span()),
-            );
-            return None;
-        }
-    };
-
-    if !luau::is_identifier(&name) {
-        diagnostics.error(
-            constants::DIAG_STATE_INVALID_NAME,
-            format!(
-                "state name `{name}` must be a valid Luau identifier (letters, digits, underscores)"
-            ),
-            Some(file_path.to_path_buf()),
-            Some(name_arg.span()),
-        );
-        return None;
-    }
-
-    if constants::STATE_RESERVED_NAMES.contains(&name.as_str()) {
-        diagnostics.error(
-            constants::DIAG_STATE_RESERVED_NAME,
-            format!("state name `{name}` is reserved by `@rogrid/state`"),
-            Some(file_path.to_path_buf()),
-            Some(name_arg.span()),
-        );
-        return None;
-    }
-
+    let name = call.export_name.clone();
     let visibility = parse_visibility_options(kind, opts_arg, file_path, diagnostics);
-    let binding_annotation = call.binding_annotation.as_ref().map(lower_ast_type);
+    let binding_annotation = binding_annotation.map(lower_ast_type);
 
     let (nullable, initial_type) = match kind {
         StateKind::Global => {
@@ -621,4 +681,30 @@ fn infer_table_type(
         indexer: None,
         span,
     })
+}
+
+fn build_state_paths(scope: &Scope, realm: Realm, module_path: &Path) -> (String, PathBuf, String) {
+    let logical = logical_key(module_path);
+    let mut segments: Vec<String> = Vec::new();
+
+    match scope {
+        Scope::Root => {}
+        Scope::Group(name) | Scope::Place(name) => segments.push(name.clone()),
+    }
+    segments.push(realm.dir_name().to_string());
+    segments.extend(path_segments(&logical));
+
+    let specifier = format!("@{}/{}", constants::ALIAS_STATE, segments.join("/"));
+    let mut rel_path = PathBuf::new();
+    for seg in &segments {
+        rel_path.push(seg);
+    }
+
+    let mut instance_segments = Vec::with_capacity(segments.len() + 1);
+    instance_segments.push(constants::GENERATED_STATE_DIR.to_string());
+    instance_segments.extend(segments);
+
+    let expr =
+        luau::service_instance_expr(constants::SERVICE_REPLICATED_STORAGE, &instance_segments);
+    (specifier, rel_path, format!("require({expr})"))
 }

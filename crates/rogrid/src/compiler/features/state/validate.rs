@@ -1,4 +1,3 @@
-use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use rogrid_luau::Span;
@@ -6,7 +5,6 @@ use rogrid_luau::Span;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{ResolvedStateSchema, StateDeclIr, StateIr, StateKind};
 use crate::compiler::ir::ProjectIr;
-use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::types::{LuauType, resolve_type};
 use crate::constants;
 
@@ -17,27 +15,29 @@ struct SchemaError {
 }
 
 pub fn validate(project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
-    let mut resolved_schemas: Vec<(usize, ResolvedStateSchema)> = Vec::new();
+    let mut resolved_schemas: Vec<(PathBuf, usize, ResolvedStateSchema)> = Vec::new();
 
     if let Some(state_ir) = project.features.get::<StateIr>() {
-        validate_unique_names(project, state_ir, diagnostics);
-
-        for (idx, decl) in state_ir.decls.iter().enumerate() {
-            match resolve_state_schema(decl, project) {
-                Ok(schema) => resolved_schemas.push((idx, schema)),
-                Err(err) => diagnostics.error(
-                    err.code,
-                    err.message,
-                    Some(decl.source_module.clone()),
-                    Some(err.span),
-                ),
+        for (mod_path, state_mod) in &state_ir.modules {
+            for (idx, decl) in state_mod.decls.iter().enumerate() {
+                match resolve_state_schema(decl, project) {
+                    Ok(schema) => resolved_schemas.push((mod_path.clone(), idx, schema)),
+                    Err(err) => diagnostics.error(
+                        err.code,
+                        err.message,
+                        Some(decl.source_module.clone()),
+                        Some(err.span),
+                    ),
+                }
             }
         }
     }
 
     if let Some(state_ir) = project.features.get_mut::<StateIr>() {
-        for (idx, schema) in resolved_schemas {
-            if let Some(decl) = state_ir.decls.get_mut(idx) {
+        for (mod_path, idx, schema) in resolved_schemas {
+            if let Some(state_mod) = state_ir.modules.get_mut(&mod_path)
+                && let Some(decl) = state_mod.decls.get_mut(idx)
+            {
                 decl.resolved = Some(schema);
             }
         }
@@ -196,43 +196,6 @@ fn resolve_state_schema(
                     value_type,
                     dict_key: Some(LuauType::String),
                 })
-            }
-        }
-    }
-}
-
-fn validate_unique_names(project: &ProjectIr, state_ir: &StateIr, diagnostics: &mut Diagnostics) {
-    let mut reported_duplicates: HashSet<(PathBuf, Span)> = HashSet::new();
-
-    for target in project.config.place_targets() {
-        let mut seen: BTreeMap<&str, &StateDeclIr> = BTreeMap::new();
-        for decl in &state_ir.decls {
-            if !project
-                .config
-                .includes_scope(&decl.scope, target.place_name)
-            {
-                continue;
-            }
-            if let Some(prev) = seen.get(decl.name.as_str()) {
-                let key = (decl.source_module.clone(), decl.span);
-                if reported_duplicates.insert(key) {
-                    let place_suffix = target
-                        .place_name
-                        .map(|p| format!(" in place `{p}`"))
-                        .unwrap_or_default();
-                    diagnostics.error(
-                        constants::DIAG_STATE_DUPLICATE_NAME,
-                        format!(
-                            "duplicate state `{}`{place_suffix} (already declared in `{}`)",
-                            decl.name,
-                            display_forward_slashes(&prev.source_module)
-                        ),
-                        Some(decl.source_module.clone()),
-                        Some(decl.span),
-                    );
-                }
-            } else {
-                seen.insert(decl.name.as_str(), decl);
             }
         }
     }

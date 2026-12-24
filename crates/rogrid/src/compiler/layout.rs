@@ -1,7 +1,6 @@
-use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use crate::compiler::ir::{ModuleIr, ProjectIr, Realm, Scope};
+use crate::compiler::ir::{ModuleIr, Realm, Scope};
 use crate::constants;
 
 pub fn is_init_file(path: &Path) -> bool {
@@ -59,64 +58,15 @@ pub fn realm_rogrid_dir(out_dir: &Path, realm: Realm) -> PathBuf {
     out_dir.join(service).join(constants::ROGRID_SERVICE_FOLDER)
 }
 
-/// Describes one directory where `@rogrid/<pillar>.luau` editor stubs should be emitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoGridStubTarget {
-    pub scope: Scope,
-    pub realm: Option<Realm>,
-    pub dir: PathBuf,
-}
-
-/// Computes the canonical `@rogrid` stub directory for a `(scope, realm)` pair.
-pub fn rogrid_realm_stub_dir(out_dir: &Path, scope: &Scope, realm: Realm) -> PathBuf {
-    let stubs_root = out_dir.join(constants::STUBS_DIR_NAME);
-    match scope {
-        Scope::Place(place) => stubs_root
-            .join(constants::PLACES_DIR_NAME)
-            .join(place)
-            .join(realm.dir_name())
-            .join(constants::ALIAS_ROGRID),
-        Scope::Group(group) => stubs_root
-            .join(constants::GROUPS_DIR_NAME)
-            .join(group)
-            .join(realm.dir_name())
-            .join(constants::ALIAS_ROGRID),
-        Scope::Root => stubs_root
-            .join(realm.dir_name())
-            .join(constants::ALIAS_ROGRID),
+/// Resolves whether a generated proxy or stub module path should be emitted as
+/// `<rel>/init.luau` (when another generated module sits underneath it) or `<rel>.luau`.
+pub fn generated_module_file_path(rel_path: &Path, all_paths: &[&Path]) -> PathBuf {
+    let has_child = all_paths
+        .iter()
+        .any(|other| *other != rel_path && other.starts_with(rel_path));
+    if has_child {
+        rel_path.join(constants::LUAU_INIT_FILE)
+    } else {
+        rel_path.with_extension(constants::LUAU_EXTENSION)
     }
-}
-
-/// Returns every `@rogrid` stub directory active in `project`: the default root stub
-/// directory plus any per-(scope, realm) `@rogrid` directories registered in `realm_luaurc_aliases`.
-pub fn rogrid_stub_targets(project: &ProjectIr) -> Vec<RoGridStubTarget> {
-    let mut targets = Vec::new();
-    let mut seen_dirs = BTreeSet::new();
-
-    let default_dir = project
-        .config
-        .out_dir_path()
-        .join(constants::STUBS_DIR_NAME)
-        .join(constants::ALIAS_ROGRID);
-    seen_dirs.insert(default_dir.clone());
-    targets.push(RoGridStubTarget {
-        scope: Scope::Root,
-        realm: None,
-        dir: default_dir,
-    });
-
-    for ((scope, realm, alias), dir) in &project.realm_luaurc_aliases {
-        if alias != constants::ALIAS_ROGRID {
-            continue;
-        }
-        if seen_dirs.insert(dir.clone()) {
-            targets.push(RoGridStubTarget {
-                scope: scope.clone(),
-                realm: Some(*realm),
-                dir: dir.clone(),
-            });
-        }
-    }
-
-    targets
 }

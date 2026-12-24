@@ -186,7 +186,7 @@ groups = ["hud"]
         r#"
 --!strict
 local State = require("@rogrid/state")
-local banner = State.global("banner", { text = "Welcome" })
+local banner = State.global({ text = "Welcome" })
 return { banner = banner }
 "#,
     );

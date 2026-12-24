@@ -337,16 +337,26 @@ local function assertServer(methodName: string)
 	end
 end
 
-local function registerStore(store: StoreRecord, handle: unknown)
-	if storesByName[store.name] ~= nil then
-		error("RoGrid: duplicate state `" .. store.name .. "`")
+local function registerStore(id: string, handle: unknown)
+	assertServer("_rogridRegister")
+	local store = storeByHandle[handle]
+	if store == nil then
+		error("RoGrid: cannot register unknown state handle for `" .. id .. "`")
 	end
-	storesByName[store.name] = store
-	storeByHandle[handle] = store
-	State[store.name] = handle
+	if store.name ~= "" then
+		error("RoGrid: state handle already registered as `" .. store.name .. "`")
+	end
+	if storesByName[id] ~= nil then
+		error("RoGrid: duplicate state `" .. id .. "`")
+	end
+	store.name = id
+	storesByName[id] = store
+	for _, existingPlayer in Players:GetPlayers() do
+		initPlayerRows(store, existingPlayer)
+	end
 end
 
-local function global<T>(name: string, ...: unknown): T
+local function global<T>(...: unknown): T
 	assertServer("global")
 	local argCount = select("#", ...)
 	local isPrivate = false
@@ -361,12 +371,12 @@ local function global<T>(name: string, ...: unknown): T
 	end
 
 	if typeof(initial) ~= "table" then
-		error("RoGrid: `State.global` requires an initial table for `" .. name .. "`")
+		error("RoGrid: `State.global` requires an initial table")
 	end
 
 	local data = deepClone(initial)
 	local store: StoreRecord = {
-		name = name,
+		name = "",
 		kind = "global",
 		public = not isPrivate,
 		data = data,
@@ -380,11 +390,11 @@ local function global<T>(name: string, ...: unknown): T
 		privateSeen = nil,
 		keyedSeen = nil,
 	}
-	registerStore(store, data)
+	storeByHandle[data] = store
 	return data :: T
 end
 
-local function player<T>(name: string, ...: unknown): { [Player]: T }
+local function player<T>(...: unknown): { [Player]: T }
 	assertServer("player")
 	local argCount = select("#", ...)
 	local isPublic = false
@@ -400,7 +410,7 @@ local function player<T>(name: string, ...: unknown): { [Player]: T }
 
 	local rows: { [Player]: unknown } = {}
 	local store: StoreRecord = {
-		name = name,
+		name = "",
 		kind = "player",
 		public = isPublic,
 		data = rows,
@@ -414,7 +424,7 @@ local function player<T>(name: string, ...: unknown): { [Player]: T }
 		privateSeen = if isPublic then nil else {},
 		keyedSeen = if isPublic then {} else nil,
 	}
-	registerStore(store, rows)
+	storeByHandle[rows] = store
 
 	for _, existingPlayer in Players:GetPlayers() do
 		initPlayerRows(store, existingPlayer)
@@ -423,7 +433,7 @@ local function player<T>(name: string, ...: unknown): { [Player]: T }
 	return (rows :: unknown) :: { [Player]: T }
 end
 
-local function dict<V>(name: string, ...: unknown): { [string]: V }
+local function dict<V>(...: unknown): { [string]: V }
 	assertServer("dict")
 	local argCount = select("#", ...)
 	local isPublic = false
@@ -457,7 +467,7 @@ local function dict<V>(name: string, ...: unknown): { [string]: V }
 	})
 
 	local store: StoreRecord = {
-		name = name,
+		name = "",
 		kind = "dict",
 		public = isPublic,
 		data = proxy,
@@ -471,7 +481,7 @@ local function dict<V>(name: string, ...: unknown): { [string]: V }
 		privateSeen = nil,
 		keyedSeen = {},
 	}
-	registerStore(store, proxy)
+	storeByHandle[proxy] = store
 	return (proxy :: unknown) :: { [string]: V }
 end
 
@@ -729,7 +739,7 @@ end
 
 local function cleanupPlayer(player: Player)
 	subscribedPlayers[player] = nil
-	for _, store in storesByName do
+	for _, store in storeByHandle do
 		if store.globalViewers ~= nil then
 			store.globalViewers.players[player] = nil
 			store.globalViewers.excludedPlayers[player] = nil
@@ -766,7 +776,7 @@ local function cleanupPlayer(player: Player)
 	-- Defer clearing `rows[player]` until after all synchronous `PlayerRemoving`
 	-- listeners run so user DataStore save hooks can safely read player state first.
 	task.defer(function()
-		for _, store in storesByName do
+		for _, store in storeByHandle do
 			if store.kind == "player" then
 				local rows = store.data :: { [Player]: unknown }
 				rows[player] = nil
@@ -812,14 +822,14 @@ local function startServer()
 	local remote = ensureStateRemote()
 
 	Players.PlayerAdded:Connect(function(player: Player)
-		for _, store in storesByName do
+		for _, store in storeByHandle do
 			initPlayerRows(store, player)
 		end
 	end)
 
 	-- Backfill any players who joined while server modules were loading.
 	for _, existingPlayer in Players:GetPlayers() do
-		for _, store in storesByName do
+		for _, store in storeByHandle do
 			initPlayerRows(store, existingPlayer)
 		end
 	end
@@ -831,7 +841,7 @@ local function startServer()
 			return
 		end
 		subscribedPlayers[player] = true
-		for _, store in storesByName do
+		for _, store in storeByHandle do
 			initPlayerRows(store, player)
 		end
 	end)
@@ -1069,31 +1079,15 @@ local function startClient()
 	remote:FireServer()
 end
 
-State.global = (global :: unknown) :: (<T>(name: string, initial: T) -> T)
-	& (<T>(name: string, options: GlobalOptions, initial: T) -> T)
-State.player = (player :: unknown) :: (<T>(name: string, initial: T) -> { [Player]: T })
-	& (<T>(name: string, options: PublicOptions, initial: T) -> { [Player]: T })
-State.dict = (dict :: unknown) :: (<V>(name: string, initial: V) -> { [string]: V })
-	& (<V>(name: string, options: PublicOptions, initial: V) -> { [string]: V })
-	& (<V>(name: string, initial: V) -> { [number]: V })
-	& (<V>(name: string, options: PublicOptions, initial: V) -> { [number]: V })
-	& (<V>(name: string, initial: V) -> { [Team]: V })
-	& (<V>(name: string, options: PublicOptions, initial: V) -> { [Team]: V })
-State.show = (show :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
-	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
-State.hide = (hide :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
-	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
-State.watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
-	& ((effect: () -> ()) -> WatchConnection)
-State._rogridStartServer = startServer
-State._rogridStartClient = startClient
-
-if not RunService:IsServer() then
-	setmetatable(State, {
+local function makeClientModule(keyToId: { [string]: string }): unknown
+	return setmetatable({}, {
 		__index = function(_self: unknown, key: unknown): unknown
 			if typeof(key) == "string" then
-				trackClientRead(key)
-				return clientValues[key]
+				local id = keyToId[key]
+				if id ~= nil then
+					trackClientRead(id)
+					return clientValues[id]
+				end
 			end
 			return nil
 		end,
@@ -1102,5 +1096,26 @@ if not RunService:IsServer() then
 		end,
 	})
 end
+
+State.global = (global :: unknown) :: (<T>(initial: T) -> T)
+	& (<T>(options: GlobalOptions, initial: T) -> T)
+State.player = (player :: unknown) :: (<T>(initial: T) -> { [Player]: T })
+	& (<T>(options: PublicOptions, initial: T) -> { [Player]: T })
+State.dict = (dict :: unknown) :: (<V>(initial: V) -> { [string]: V })
+	& (<V>(options: PublicOptions, initial: V) -> { [string]: V })
+	& (<V>(initial: V) -> { [number]: V })
+	& (<V>(options: PublicOptions, initial: V) -> { [number]: V })
+	& (<V>(initial: V) -> { [Team]: V })
+	& (<V>(options: PublicOptions, initial: V) -> { [Team]: V })
+State.show = (show :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
+	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
+State.hide = (hide :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
+	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
+State.watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
+	& ((effect: () -> ()) -> WatchConnection)
+State._rogridRegister = registerStore
+State._rogridMakeClientModule = makeClientModule
+State._rogridStartServer = startServer
+State._rogridStartClient = startClient
 
 return State

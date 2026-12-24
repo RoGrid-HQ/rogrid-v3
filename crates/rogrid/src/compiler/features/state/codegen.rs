@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use crate::compiler::diagnostics::Diagnostics;
-use crate::compiler::features::state::ir::StateIr;
+use crate::compiler::features::state::ir::{StateIr, StateModuleIr};
 use crate::compiler::features::state::stubs;
 use crate::compiler::ir::{BootPhase, EmitPlan, ModuleIr, ProjectIr, Realm};
-use crate::compiler::layout::realm_rogrid_dir;
+use crate::compiler::layout::{generated_module_file_path, realm_rogrid_dir};
 use crate::compiler::luau;
 use crate::constants;
 
@@ -38,21 +38,23 @@ fn emit_place_state_runtime(
     let is_multi_place = place_name.is_some();
     let out_dir = base_dir.join(constants::OUT_SUBDIR_NAME);
 
-    let active_decl_modules: Vec<&ModuleIr> = project
-        .modules
-        .iter()
-        .filter(|m| {
-            state_ir.decl_modules.contains(&m.relative_path)
-                && project.config.includes_scope(&m.scope, place_name)
-        })
-        .collect();
+    let mut active_state_modules: Vec<(&ModuleIr, &StateModuleIr)> = Vec::new();
+    for module in &project.modules {
+        let Some(state_mod) = state_ir.modules.get(&module.relative_path) else {
+            continue;
+        };
+        if !project.config.includes_scope(&module.scope, place_name) {
+            continue;
+        }
+        active_state_modules.push((module, state_mod));
+    }
 
     let has_state_importer = state_ir
         .state_importer_scopes
         .iter()
         .any(|scope| project.config.includes_scope(scope, place_name));
 
-    if active_decl_modules.is_empty() && !has_state_importer {
+    if active_state_modules.is_empty() && !has_state_importer {
         return;
     }
 
@@ -64,14 +66,31 @@ fn emit_place_state_runtime(
     ));
     emit_plan.insert(runtime_path, state_runtime_source());
 
-    if active_decl_modules.is_empty() {
+    if active_state_modules.is_empty() {
         return;
     }
 
-    // 2. Contribute to shared `_Boot.server.luau`:
+    // 2. Emit generated `_State/<...>.luau` client proxy modules
+    let active_paths: Vec<&Path> = active_state_modules
+        .iter()
+        .map(|(_, state_mod)| state_mod.state_rel_path.as_path())
+        .collect();
+
+    for (_, state_mod) in &active_state_modules {
+        let proxy_path = realm_rogrid_dir(&out_dir, Realm::Shared)
+            .join(constants::GENERATED_STATE_DIR)
+            .join(generated_module_file_path(
+                &state_mod.state_rel_path,
+                &active_paths,
+            ));
+        emit_plan.insert(proxy_path, build_client_proxy_module(state_mod));
+    }
+
+    // 3. Contribute to shared `_Boot.server.luau`:
     //    - `Prepare` starts server listeners & Heartbeat on frame 1 before any user
     //      module can yield, so client initial-subscribe handshakes are never dropped.
-    //    - `Modules` loads each declaring server module in its own `task.spawn`.
+    //    - `Modules` loads each declaring server module in its own `task.spawn` and
+    //      registers each exported state handle under its canonical wire ID.
     let server_boot_path =
         realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_SERVER_BOOT_FILE);
     emit_plan.add_boot_block(
@@ -82,10 +101,10 @@ fn emit_place_state_runtime(
     emit_plan.add_boot_block(
         server_boot_path,
         BootPhase::Modules,
-        build_server_modules_block(&active_decl_modules, is_multi_place),
+        build_server_modules_block(&active_state_modules, is_multi_place),
     );
 
-    // 3. Contribute to shared `_Boot.client.luau` (connects client sync listener first on frame 1)
+    // 4. Contribute to shared `_Boot.client.luau` (connects client sync listener first on frame 1)
     let client_boot_path =
         realm_rogrid_dir(&out_dir, Realm::Client).join(constants::GENERATED_CLIENT_BOOT_FILE);
     emit_plan.add_boot_block(
@@ -93,6 +112,30 @@ fn emit_place_state_runtime(
         BootPhase::Prepare,
         build_client_prepare_block(),
     );
+}
+
+fn state_wire_id(state_mod: &StateModuleIr, export_name: &str) -> String {
+    format!("{}:{export_name}", state_mod.state_specifier)
+}
+
+fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
+    let mut out = String::from(luau::GENERATED_HEADER);
+    out.push_str(&luau::runtime_require_line(
+        constants::GENERATED_STATE_RUNTIME_MODULE,
+    ));
+    out.push_str(&format!(
+        "return Runtime.{}({{\n",
+        constants::STATE_INTERNAL_MAKE_CLIENT_MODULE
+    ));
+
+    for decl in &state_mod.decls {
+        let key = luau::format_table_type_key(&decl.name);
+        let wire_id = luau::escape_string(&state_wire_id(state_mod, &decl.name));
+        out.push_str(&format!("\t{key} = \"{wire_id}\",\n"));
+    }
+
+    out.push_str("})\n");
+    out
 }
 
 fn build_server_prepare_block() -> String {
@@ -107,14 +150,31 @@ fn build_server_prepare_block() -> String {
     out
 }
 
-fn build_server_modules_block(active_modules: &[&ModuleIr], is_multi_place: bool) -> String {
-    let mut out = String::new();
-    for module in active_modules {
+fn build_server_modules_block(
+    active_modules: &[(&ModuleIr, &StateModuleIr)],
+    is_multi_place: bool,
+) -> String {
+    let mut out = String::from("do\n\t");
+    out.push_str(luau::runtime_require_line(constants::GENERATED_STATE_RUNTIME_MODULE).trim_end());
+    out.push('\n');
+
+    for (module, state_mod) in active_modules {
         let req_expr = luau::server_module_instance_expr(module, is_multi_place);
-        out.push_str("task.spawn(function()\n");
-        out.push_str(&format!("\tlocal _ = require({req_expr})\n"));
-        out.push_str("end)\n");
+        out.push_str("\ttask.spawn(function()\n");
+        out.push_str(&format!("\t\tlocal _m = require({req_expr})\n"));
+        for decl in &state_mod.decls {
+            let wire_id = luau::escape_string(&state_wire_id(state_mod, &decl.name));
+            let mut handle_expr = String::from("_m");
+            luau::append_index(&mut handle_expr, &decl.name);
+            out.push_str(&format!(
+                "\t\tRuntime.{}(\"{wire_id}\", {handle_expr})\n",
+                constants::STATE_INTERNAL_REGISTER
+            ));
+        }
+        out.push_str("\tend)\n");
     }
+
+    out.push_str("end\n");
     out
 }
 

@@ -31,6 +31,7 @@ pub struct EndpointSchema {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateSchema {
+    pub specifier: String,
     pub name: String,
     pub kind: String,
     pub visibility: String,
