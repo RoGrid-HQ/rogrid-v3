@@ -1,9 +1,8 @@
 use std::path::Path;
 
-use crate::compiler::features::net::codegen::net_module_file_path;
 use crate::compiler::features::net::ir::{EndpointDirection, NetIr, NetModuleIr};
 use crate::compiler::ir::{EmitPlan, ProjectIr};
-use crate::compiler::layout::rogrid_stub_targets;
+use crate::compiler::layout::generated_module_file_path;
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
 use crate::constants;
@@ -14,12 +13,12 @@ pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan)
         .out_dir_path()
         .join(constants::STUBS_DIR_NAME);
 
-    // Emit `@rogrid/net` into every active `@rogrid` stub directory (root + any per-realm dirs).
-    let net_stub_src = rogrid_net_stub_source();
+    // Emit `@rogrid/net` stub once into `.rogrid/stubs/rogrid/net.luau`.
     let net_file_name = format!("{}.{}", constants::ALIAS_NET, constants::LUAU_EXTENSION);
-    for target in rogrid_stub_targets(project) {
-        emit_plan.insert(target.dir.join(&net_file_name), net_stub_src.clone());
-    }
+    emit_plan.insert(
+        stubs_root.join(constants::ALIAS_ROGRID).join(net_file_name),
+        rogrid_net_stub_source(),
+    );
 
     let all_net_paths: Vec<&Path> = net_ir
         .modules
@@ -34,7 +33,10 @@ pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan)
 
         let stub_path = stubs_root
             .join(constants::ALIAS_NET)
-            .join(net_module_file_path(&net_mod.net_rel_path, &all_net_paths));
+            .join(generated_module_file_path(
+                &net_mod.net_rel_path,
+                &all_net_paths,
+            ));
 
         let stub_src = build_net_module_stub(net_mod);
         emit_plan.insert(stub_path, stub_src);

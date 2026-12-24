@@ -337,13 +337,6 @@ fn luaurc_preserves_user_settings_and_replaces_managed_aliases() {
 "#,
     );
     write_file(
-        &dir.path().join("src/server/.luaurc"),
-        r#"{
-  "lint": { "GlobalUsedAsLocal": false }
-}
-"#,
-    );
-    write_file(
         &dir.path().join("src/server/Shop.luau"),
         "--!strict\nreturn {}\n",
     );
@@ -364,30 +357,11 @@ fn luaurc_preserves_user_settings_and_replaces_managed_aliases() {
     assert_eq!(root_luaurc["lint"]["LocalUnused"], false);
     assert_eq!(root_luaurc["globals"][0], "CUSTOM_GLOBAL");
     assert_eq!(root_luaurc["aliases"]["server"], "./src/server");
+    assert_eq!(root_luaurc["aliases"]["state"], "./.rogrid/stubs/state");
     assert!(root_luaurc["aliases"].get("stale").is_none());
 
-    // Realm `.luaurc` preserves user lint settings alongside managed `@rogrid` alias.
-    let server_luaurc_path = dir.path().join("src/server/.luaurc");
-    let server_luaurc: Value =
-        serde_json::from_str(&fs::read_to_string(&server_luaurc_path).unwrap()).unwrap();
-    assert_eq!(server_luaurc["lint"]["GlobalUsedAsLocal"], false);
-    assert!(server_luaurc["aliases"]["rogrid"].is_string());
-
-    // Removing the last server module strips `aliases` from `src/server/.luaurc`
-    // without deleting the user's lint settings.
-    fs::remove_file(dir.path().join("src/server/Shop.luau")).unwrap();
-    let second = compile(&CompileOptions {
-        root_dir: dir.path().to_path_buf(),
-        out_dir: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(!second.diagnostics.has_errors(), "{:?}", second.diagnostics);
-    assert!(server_luaurc_path.is_file());
-    let cleaned_server_luaurc: Value =
-        serde_json::from_str(&fs::read_to_string(&server_luaurc_path).unwrap()).unwrap();
-    assert_eq!(cleaned_server_luaurc["lint"]["GlobalUsedAsLocal"], false);
-    assert!(cleaned_server_luaurc.get("aliases").is_none());
+    // RoGrid does not create nested realm `.luaurc` files inside `src/server/`.
+    assert!(!dir.path().join("src/server/.luaurc").exists());
 }
 
 #[test]

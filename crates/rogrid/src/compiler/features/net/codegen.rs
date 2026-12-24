@@ -1,10 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{EndpointDirection, EndpointKind, NetIr, NetModuleIr};
 use crate::compiler::features::net::{stubs, validators};
 use crate::compiler::ir::{BootPhase, EmitPlan, ModuleIr, ProjectIr, Realm};
-use crate::compiler::layout::{logical_key, path_segments, realm_rogrid_dir, service_subpath};
+use crate::compiler::layout::{
+    generated_module_file_path, logical_key, path_segments, realm_rogrid_dir, service_subpath,
+};
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
 use crate::constants;
@@ -24,19 +26,6 @@ pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mu
             target.place_name,
             emit_plan,
         );
-    }
-}
-
-/// Resolves whether a net module path should be emitted as `<rel>/init.luau` (when another
-/// net module sits underneath it) or `<rel>.luau`.
-pub(crate) fn net_module_file_path(rel_path: &Path, all_paths: &[&Path]) -> PathBuf {
-    let has_child = all_paths
-        .iter()
-        .any(|other| *other != rel_path && other.starts_with(rel_path));
-    if has_child {
-        rel_path.join(constants::LUAU_INIT_FILE)
-    } else {
-        rel_path.with_extension(constants::LUAU_EXTENSION)
     }
 }
 
@@ -91,7 +80,10 @@ fn emit_place_net_runtime(
     for (_, net_mod) in &active_net_modules {
         let proxy_path = realm_rogrid_dir(&out_dir, Realm::Shared)
             .join(constants::GENERATED_NET_DIR)
-            .join(net_module_file_path(&net_mod.net_rel_path, &active_paths));
+            .join(generated_module_file_path(
+                &net_mod.net_rel_path,
+                &active_paths,
+            ));
         emit_plan.insert(proxy_path, build_proxy_module(net_mod));
     }
 

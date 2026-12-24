@@ -234,7 +234,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     let dir = TempDir::new("empty-and-prune");
     write_minimal_config(dir.path());
 
-    // 0 .luau files still emits `.luaurc` with `@rogrid`/`@net` and `@rogrid/net` stub!
+    // 0 .luau files still emits `.luaurc` with `@rogrid`/`@net`/`@state` and base stubs!
     let empty_out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
@@ -244,6 +244,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     assert!(!empty_out.diagnostics.has_errors());
     assert!(dir.path().join(".luaurc").exists());
     assert!(dir.path().join(".rogrid/stubs/rogrid/net.luau").exists());
+    assert!(dir.path().join(".rogrid/stubs/rogrid/state.luau").exists());
 
     // Add a module, compile, then delete it and verify stale output is pruned.
     let mod_path = dir.path().join("src/server/Temp.luau");
@@ -260,9 +261,8 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     let emitted = dir
         .path()
         .join(".rogrid/out/ServerScriptService/RoGrid/Temp.luau");
-    let server_luaurc = dir.path().join("src/server/.luaurc");
     assert!(emitted.exists());
-    assert!(server_luaurc.exists());
+    assert!(!dir.path().join("src/server/.luaurc").exists());
     assert!(
         dir.path()
             .join(".rogrid")
@@ -270,7 +270,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
             .is_file()
     );
 
-    // Deleting the last server file prunes both stale compiled output and leftover `src/server/.luaurc`.
+    // Deleting the last server file prunes stale compiled output.
     fs::remove_file(&mod_path).unwrap();
     let second = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
@@ -280,8 +280,7 @@ fn empty_project_emits_base_stubs_and_emit_prunes_stale_files() {
     .unwrap();
     assert!(!second.diagnostics.has_errors());
     assert!(!emitted.exists());
-    assert!(!server_luaurc.exists());
-    assert!(second.emit_summary.unwrap().removed >= 2);
+    assert!(second.emit_summary.unwrap().removed >= 1);
 }
 
 #[test]

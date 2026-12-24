@@ -177,11 +177,8 @@ pub struct ProjectIr {
     pub module_index: ModuleIndex,
     /// Project-wide Luau type aliases and require bindings populated during Stage 2.
     pub type_registry: TypeRegistry,
-    /// Extra `.luaurc` aliases contributed by features (e.g. `rogrid`, `net`).
+    /// Extra `.luaurc` aliases contributed by features (e.g. `rogrid`, `net`, `state`).
     pub luaurc_aliases: BTreeMap<String, PathBuf>,
-    /// Per-(scope, realm) `.luaurc` alias overrides contributed by features so editor
-    /// stubs can expose distinct server vs. client types without cross-feature coupling.
-    pub realm_luaurc_aliases: BTreeMap<(Scope, Realm, String), PathBuf>,
     /// Virtual alias prefixes claimed by features so missing paths report `not-found`.
     pub virtual_alias_prefixes: BTreeSet<String>,
     /// Virtual modules registered by features, keyed by exact require string.
@@ -211,7 +208,6 @@ impl ProjectIr {
             module_index: ModuleIndex::default(),
             type_registry: TypeRegistry::default(),
             luaurc_aliases: BTreeMap::new(),
-            realm_luaurc_aliases: BTreeMap::new(),
             virtual_alias_prefixes: BTreeSet::new(),
             virtual_modules: BTreeMap::new(),
             extra_active_realms: BTreeMap::new(),

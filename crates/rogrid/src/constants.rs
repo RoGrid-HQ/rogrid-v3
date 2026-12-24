@@ -34,6 +34,7 @@ pub const RESERVED_SCOPE_NAMES: &[&str] = &[
     GROUPS_DIR_NAME,
     ALIAS_ROGRID,
     ALIAS_NET,
+    ALIAS_STATE,
     ALIAS_PKG,
     ALIAS_SERVER_PKG,
     ALIAS_SELF,
@@ -135,8 +136,8 @@ pub const DIAG_NET_INVALID_REALM: &str = "net/invalid-realm";
 pub const DIAG_NET_DUPLICATE_ENDPOINT: &str = "net/duplicate-endpoint";
 pub const DIAG_NET_UNEXPORTED_REMOTE: &str = "net/unexported-remote";
 
-/// State feature constants (specifier, method names, options, generated paths, diagnostics).
-pub const ALIAS_STATE_MODULE: &str = "state";
+/// State feature constants (aliases, method names, options, generated paths, diagnostics).
+pub const ALIAS_STATE: &str = "state";
 pub const ROGRID_STATE_SPECIFIER: &str = "@rogrid/state";
 pub const STATE_METHOD_GLOBAL: &str = "global";
 pub const STATE_METHOD_PLAYER: &str = "player";
@@ -146,26 +147,18 @@ pub const STATE_METHOD_HIDE: &str = "hide";
 pub const STATE_METHOD_WATCH: &str = "watch";
 pub const STATE_OPT_PUBLIC: &str = "public";
 pub const STATE_OPT_PRIVATE: &str = "private";
-pub const STATE_RESERVED_NAMES: &[&str] = &[
-    STATE_METHOD_GLOBAL,
-    STATE_METHOD_PLAYER,
-    STATE_METHOD_DICT,
-    STATE_METHOD_SHOW,
-    STATE_METHOD_HIDE,
-    STATE_METHOD_WATCH,
-    STATE_INTERNAL_START_SERVER,
-    STATE_INTERNAL_START_CLIENT,
-];
 pub const STATE_INTERNAL_START_SERVER: &str = "_rogridStartServer";
 pub const STATE_INTERNAL_START_CLIENT: &str = "_rogridStartClient";
+pub const STATE_INTERNAL_REGISTER: &str = "_rogridRegister";
+pub const STATE_INTERNAL_MAKE_CLIENT_MODULE: &str = "_rogridMakeClientModule";
 pub const GENERATED_STATE_RUNTIME_MODULE: &str = "_StateRuntime";
+pub const GENERATED_STATE_DIR: &str = "_State";
 pub const ROBLOX_STATE_REMOTE: &str = "RoGridState";
 
 pub const DIAG_STATE_INVALID_REALM: &str = "state/invalid-realm";
 pub const DIAG_STATE_NON_TOP_LEVEL: &str = "state/non-top-level";
+pub const DIAG_STATE_UNEXPORTED_STATE: &str = "state/unexported-state";
 pub const DIAG_STATE_INVALID_CALL: &str = "state/invalid-call";
-pub const DIAG_STATE_INVALID_NAME: &str = "state/invalid-name";
-pub const DIAG_STATE_RESERVED_NAME: &str = "state/reserved-name";
 pub const DIAG_STATE_DUPLICATE_NAME: &str = "state/duplicate-name";
 pub const DIAG_STATE_INVALID_OPTION: &str = "state/invalid-option";
 pub const DIAG_STATE_UNSUPPORTED_TYPE: &str = "state/unsupported-type";

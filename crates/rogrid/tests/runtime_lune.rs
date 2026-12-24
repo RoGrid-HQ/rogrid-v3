@@ -241,24 +241,24 @@ fn lune_executes_state_replication_visibility_neutral_and_cleanup() {
         r#"--!strict
 local State = require("@rogrid/state")
 
-local match = State.global("match", {
+local match = State.global({
 	phase = "lobby",
 	round = 1,
 })
 
-local intel = State.global("intel", { private = true }, {
+local intel = State.global({ private = true }, {
 	code = "red-secret",
 })
 
-local wallet = State.player("wallet", {
+local wallet = State.player({
 	coins = 100,
 })
 
-local badges = State.player("badges", { public = true }, {
+local badges = State.player({ public = true }, {
 	stars = 0,
 })
 
-local plots = State.dict("plots", { public = true }, {
+local plots = State.dict({ public = true }, {
 	owner = "",
 })
 
@@ -299,8 +299,8 @@ aliceClient.require(stateClientBoot)
 bobClient.require(stateClientBoot)
 
 local serverGame = world.server.require(world.services.ServerScriptService.RoGrid.GameState)
-local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
-local bobState = bobClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
+local bobState = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
 
 -- Initial Heartbeat delivers full snapshot to both clients.
 world.stepHeartbeat()
@@ -379,7 +379,7 @@ local Net = require("@rogrid/net")
 local State = require("@rogrid/state")
 local Hud = require("@net/client/Hud")
 
-local wallet = State.player("wallet", { coins = 100 })
+local wallet = State.player({ coins = 100 })
 
 local buy = Net.remote(function(player: Player, cost: number): boolean
 	if wallet[player].coins < cost then
@@ -391,6 +391,7 @@ local buy = Net.remote(function(player: Player, cost: number): boolean
 end)
 
 return {
+	wallet = wallet,
 	buy = buy,
 }
 "#,
@@ -445,7 +446,7 @@ local alice, aliceClient = world.addPlayer("Alice", nil)
 aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
 
 local aliceShop = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
-local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Shop)
 local aliceHud = aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid.Hud)
 
 world.stepHeartbeat()
@@ -478,9 +479,9 @@ fn lune_executes_state_watch_atomic_batches_cleanup_disconnect_and_isolation() {
         r#"--!strict
 local State = require("@rogrid/state")
 
-local match = State.global("match", { round = 1 })
-local wallet = State.player("wallet", { coins = 100 })
-local badges = State.player("badges", { public = true }, { stars = 0 })
+local match = State.global({ round = 1 })
+local wallet = State.player({ coins = 100 })
+local badges = State.player({ public = true }, { stars = 0 })
 
 return {
 	match = match,
@@ -510,9 +511,10 @@ aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:Wai
 bobClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
 
 local serverGame = world.server.require(world.services.ServerScriptService.RoGrid.GameState)
-local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local aliceRuntime = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
 
--- 1. Client state is read-only.
+-- 1. Client state module proxy is read-only.
 local okWrite = pcall(function()
 	aliceState.match = { round = 999 }
 end)
@@ -524,7 +526,7 @@ local hudRuns = 0
 local cleanups = 0
 local lastText = ""
 
-local hudConn = aliceState.watch(function()
+local hudConn = aliceRuntime.watch(function()
 	hudRuns += 1
 	if aliceState.match and aliceState.wallet then
 		lastText = "R" .. tostring(aliceState.match.round) .. ":" .. tostring(aliceState.wallet.coins)
@@ -559,7 +561,7 @@ assert(hudRuns == 3, "unrelated store update must not re-run watcher")
 
 -- 3. Public player store watcher updates immediately when a player leaves.
 local badgeCount = 0
-local badgeConn = aliceState.watch(function()
+local badgeConn = aliceRuntime.watch(function()
 	badgeCount = 0
 	if aliceState.badges then
 		for _ in aliceState.badges do
@@ -577,7 +579,7 @@ badgeConn:Disconnect()
 --    watchers, keeps its tracked stores intact, and recovers on subsequent updates.
 local shouldFail = false
 local recoveredCoins = 0
-local brokenConn = aliceState.watch(function()
+local brokenConn = aliceRuntime.watch(function()
 	if shouldFail then
 		error("boom before reading state")
 	end

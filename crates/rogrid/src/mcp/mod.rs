@@ -357,9 +357,10 @@ groups = []
 local Net = require("@rogrid/net")
 local State = require("@rogrid/state")
 
-local coins = State.player("coins", 0)
+local coins = State.player(0)
 
 local Shop = {}
+Shop.coins = coins
 Shop.buy = Net.remote(function(player: Player, itemId: string): boolean
     return itemId ~= ""
 end)

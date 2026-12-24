@@ -227,54 +227,6 @@ fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut 
     ) {
         emit_plan.insert(root_luaurc, serialized);
     }
-
-    emit_realm_luaurcs(project, emit_plan, diagnostics);
-}
-
-fn emit_realm_luaurcs(
-    project: &ProjectIr,
-    emit_plan: &mut EmitPlan,
-    diagnostics: &mut Diagnostics,
-) {
-    if project.realm_luaurc_aliases.is_empty() {
-        return;
-    }
-
-    // Only emit realm `.luaurc` files inside directories that actually have modules
-    // in this project so we never create empty `server/` or `client/` source folders.
-    let active_scope_realms: BTreeSet<(Scope, Realm)> = project
-        .modules
-        .iter()
-        .map(|m| (m.scope.clone(), m.realm))
-        .collect();
-
-    let mut by_scope_realm: BTreeMap<(Scope, Realm), BTreeMap<String, PathBuf>> = BTreeMap::new();
-    for ((scope, realm, alias), target) in &project.realm_luaurc_aliases {
-        if active_scope_realms.contains(&(scope.clone(), *realm)) {
-            by_scope_realm
-                .entry((scope.clone(), *realm))
-                .or_default()
-                .insert(alias.clone(), target.clone());
-        }
-    }
-
-    for ((scope, realm), alias_map) in by_scope_realm {
-        let Some(code_root) = project.scope_roots.get(&scope) else {
-            continue;
-        };
-        let realm_dir = code_root.join(realm.dir_name());
-        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-        for (alias, target) in alias_map {
-            aliases.insert(alias, format_relative_path(&realm_dir, &target));
-        }
-
-        let realm_luaurc = realm_dir.join(constants::LUAURC_FILE_NAME);
-        if let Some(serialized) =
-            build_luaurc_contents(project, &realm_luaurc, aliases, None, diagnostics)
-        {
-            emit_plan.insert(realm_luaurc, serialized);
-        }
-    }
 }
 
 /// Merges RoGrid's managed `"aliases"` (and optional default `"languageMode"`) into
