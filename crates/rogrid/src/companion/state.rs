@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -123,11 +124,12 @@ struct InnerState {
     place_id_to_place: BTreeMap<u64, String>,
     compile: CompileSnapshot,
     schema: ProjectSchema,
-    sessions: BTreeMap<String, StudioSession>,
+    sessions: BTreeMap<String, (u64, StudioSession)>,
 }
 
 pub struct CompanionState {
     inner: RwLock<InnerState>,
+    next_conn_id: AtomicU64,
 }
 
 impl CompanionState {
@@ -150,7 +152,12 @@ impl CompanionState {
                 schema: ProjectSchema::default(),
                 sessions: BTreeMap::new(),
             }),
+            next_conn_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn next_connection_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn update_from_compile(&self, output: &CompileOutput) {
@@ -320,11 +327,11 @@ impl CompanionState {
         ))
     }
 
-    pub fn upsert_session(&self, mut session: StudioSession) -> bool {
+    pub fn upsert_session(&self, connection_id: u64, mut session: StudioSession) -> bool {
         let now = now_unix_ms();
         let mut inner = self.inner.write().expect("companion state lock");
 
-        if let Some(existing) = inner.sessions.get(&session.instance_id) {
+        if let Some((_, existing)) = inner.sessions.get(&session.instance_id) {
             session.connected_at_ms = existing.connected_at_ms;
         } else {
             if inner.sessions.len() >= constants::COMPANION_MAX_SESSIONS {
@@ -333,13 +340,23 @@ impl CompanionState {
             session.connected_at_ms = now;
         }
         session.last_seen_ms = now;
-        inner.sessions.insert(session.instance_id.clone(), session);
+        inner
+            .sessions
+            .insert(session.instance_id.clone(), (connection_id, session));
         true
     }
 
-    pub fn remove_session(&self, instance_id: &str) {
+    /// Removes `instance_id` only if it is still owned by `connection_id`, so an old closing
+    /// WebSocket can never delete a newer reconnected session that reused the same `instance_id`.
+    pub fn remove_session(&self, instance_id: &str, connection_id: u64) {
         let mut inner = self.inner.write().expect("companion state lock");
-        inner.sessions.remove(instance_id);
+        if inner
+            .sessions
+            .get(instance_id)
+            .is_some_and(|(owner_id, _)| *owner_id == connection_id)
+        {
+            inner.sessions.remove(instance_id);
+        }
     }
 
     pub fn compile_revision(&self) -> u64 {
@@ -364,7 +381,11 @@ impl CompanionState {
 
     pub fn status_response(&self) -> StatusResponse {
         let inner = self.inner.read().expect("companion state lock");
-        let sessions: Vec<StudioSession> = inner.sessions.values().cloned().collect();
+        let sessions: Vec<StudioSession> = inner
+            .sessions
+            .values()
+            .map(|(_, session)| session.clone())
+            .collect();
         let is_multi_place = !inner.places.is_empty();
 
         let places = inner

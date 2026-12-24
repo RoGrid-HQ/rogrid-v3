@@ -334,6 +334,7 @@ fn handle_studio_websocket(
     state: &Arc<CompanionState>,
     shutdown: &Arc<AtomicBool>,
 ) {
+    let conn_id = state.next_connection_id();
     let mut registered_id: Option<String> = None;
     let mut last_pushed_rev = state.compile_revision();
 
@@ -387,19 +388,22 @@ fn handle_studio_websocket(
                             if let Some(prev) = &registered_id
                                 && prev != &payload.instance_id
                             {
-                                state.remove_session(prev);
+                                state.remove_session(prev, conn_id);
                             }
-                            if state.upsert_session(StudioSession {
-                                instance_id: payload.instance_id.clone(),
-                                mode: payload.mode,
-                                project: resolved_project,
-                                place: resolved_place,
-                                place_id: payload.place_id,
-                                game_id: payload.game_id,
-                                transport: "websocket".to_string(),
-                                connected_at_ms: 0,
-                                last_seen_ms: 0,
-                            }) {
+                            if state.upsert_session(
+                                conn_id,
+                                StudioSession {
+                                    instance_id: payload.instance_id.clone(),
+                                    mode: payload.mode,
+                                    project: resolved_project,
+                                    place: resolved_place,
+                                    place_id: payload.place_id,
+                                    game_id: payload.game_id,
+                                    transport: "websocket".to_string(),
+                                    connected_at_ms: 0,
+                                    last_seen_ms: 0,
+                                },
+                            ) {
                                 registered_id = Some(payload.instance_id);
                             } else {
                                 break;
@@ -428,7 +432,7 @@ fn handle_studio_websocket(
     }
 
     if let Some(id) = registered_id {
-        state.remove_session(&id);
+        state.remove_session(&id, conn_id);
     }
     ws.send_close();
 }
@@ -538,6 +542,82 @@ groups = ["shared_ui"]
             thread::sleep(Duration::from_millis(20));
         }
         assert!(removed, "expected session to be removed on WS close");
+
+        // Reconnect race: an old socket closing after a new socket reuses the same `instanceId`
+        // must NOT delete the live new session.
+        let open_and_hello = |place: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(handshake.as_bytes()).unwrap();
+            let mut b = [0u8; 1024];
+            let n = s.read(&mut b).unwrap();
+            assert!(String::from_utf8_lossy(&b[..n]).contains("101 Switching Protocols"));
+            let payload = json!({
+                "type": "hello",
+                "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+                "instanceId": "studio-reconnect",
+                "mode": "edit",
+                "project": "arena-game",
+                "place": place,
+                "placeId": 0,
+                "gameId": 0
+            })
+            .to_string();
+            let pbytes = payload.as_bytes();
+            let mut f = vec![0x81];
+            if pbytes.len() < 126 {
+                f.push(0x80 | (pbytes.len() as u8));
+            } else {
+                f.push(0x80 | 126);
+                f.extend_from_slice(&(pbytes.len() as u16).to_be_bytes());
+            }
+            f.extend_from_slice(&mask);
+            for (i, byte) in pbytes.iter().enumerate() {
+                f.push(byte ^ mask[i % 4]);
+            }
+            s.write_all(&f).unwrap();
+            s
+        };
+
+        let old_ws = open_and_hello("lobby");
+        for _ in 0..40 {
+            if server.state().status_response().sessions.len() == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let new_ws = open_and_hello("arena");
+        let mut switched = false;
+        for _ in 0..40 {
+            let status = server.state().status_response();
+            if status.sessions.len() == 1 && status.sessions[0].place.as_deref() == Some("arena") {
+                switched = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(switched, "expected new socket to take over session");
+
+        drop(old_ws);
+        thread::sleep(Duration::from_millis(120));
+        let after_old_close = server.state().status_response();
+        assert_eq!(
+            after_old_close.sessions.len(),
+            1,
+            "closing old socket must not remove live reconnected session"
+        );
+        assert_eq!(after_old_close.sessions[0].place.as_deref(), Some("arena"));
+
+        drop(new_ws);
+        let mut final_removed = false;
+        for _ in 0..40 {
+            if server.state().status_response().sessions.is_empty() {
+                final_removed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(final_removed, "closing new socket must remove session");
 
         let lock_path = dir.join(".rogrid").join(constants::COMPANION_LOCKFILE_NAME);
         assert!(lock_path.is_file());
