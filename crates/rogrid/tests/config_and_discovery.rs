@@ -269,4 +269,32 @@ fn rejects_reserved_alias_and_internal_scope_names() {
 
     let cfg = config::parse_str("[project]\nname = \"x\"\nout = \"./dist\"\n").unwrap();
     assert_eq!(cfg.out_dir_path(), std::path::Path::new("dist"));
+
+    // `project.out` must never overlap source, package, or `.git` directories (including nested or case variants).
+    for forbidden_out in [
+        "src",
+        "SRC",
+        "./src/nested",
+        "server",
+        "Server",
+        "client",
+        "shared",
+        "preload",
+        "places",
+        "places/lobby",
+        "groups",
+        "Packages",
+        "packages/sub",
+        "ServerPackages",
+        "roblox_packages",
+        "roblox_server_packages",
+        ".git",
+        ".git/hooks",
+    ] {
+        let toml = format!("[project]\nname = \"x\"\nout = \"{forbidden_out}\"\n");
+        assert!(
+            config::parse_str(&toml).is_err(),
+            "expected `project.out = \"{forbidden_out}\"` to be rejected"
+        );
+    }
 }

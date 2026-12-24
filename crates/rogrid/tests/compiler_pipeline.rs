@@ -322,3 +322,56 @@ fn refuses_non_empty_unmanaged_out_dir_and_allows_empty_dir() {
     assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
     assert!(assets_dir.join(constants::OUT_MANIFEST_FILE_NAME).is_file());
 }
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinked_output_dir_or_destination_file() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked `.rogrid` directory pointing outside the project must be refused.
+    let outside = TempDir::new("symlink-outside-dir");
+    let outside_secret = outside.path().join("keep.txt");
+    fs::write(&outside_secret, "untouched").unwrap();
+
+    let project_a = TempDir::new("symlink-out-dir");
+    write_minimal_config(project_a.path());
+    symlink(outside.path(), project_a.path().join(".rogrid")).unwrap();
+
+    let err = compile(&CompileOptions {
+        root_dir: project_a.path().to_path_buf(),
+        out_dir: Some(project_a.path().to_path_buf()),
+        ..Default::default()
+    })
+    .err()
+    .expect("expected refusal for symlinked .rogrid directory");
+    assert!(
+        err.to_string().contains("refusing to follow symlink"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read_to_string(&outside_secret).unwrap(), "untouched");
+
+    // 2. Symlinked `.luaurc` pointing to an outside file must be refused before overwriting.
+    let outside_file_dir = TempDir::new("symlink-outside-file");
+    let outside_target = outside_file_dir.path().join("target.json");
+    fs::write(&outside_target, "{\"keep\": true}\n").unwrap();
+
+    let project_b = TempDir::new("symlink-luaurc");
+    write_minimal_config(project_b.path());
+    symlink(&outside_target, project_b.path().join(".luaurc")).unwrap();
+
+    let err = compile(&CompileOptions {
+        root_dir: project_b.path().to_path_buf(),
+        out_dir: Some(project_b.path().to_path_buf()),
+        ..Default::default()
+    })
+    .err()
+    .expect("expected refusal for symlinked .luaurc file");
+    assert!(
+        err.to_string().contains("refusing to follow symlink"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_target).unwrap(),
+        "{\"keep\": true}\n"
+    );
+}

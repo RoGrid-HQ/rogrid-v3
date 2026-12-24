@@ -32,6 +32,14 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
     let companion_lock_rel = managed_out_dir.join(constants::COMPANION_LOCKFILE_NAME);
     let manifest_path = out_dir.join(&manifest_rel);
 
+    // Reject symlinks on the managed output root, manifest, and every planned destination
+    // before touching the filesystem so RoGrid can never write or delete outside `out_dir`.
+    reject_symlinks_under(out_dir, managed_out_dir)?;
+    reject_symlinks_under(out_dir, &manifest_rel)?;
+    for relative_path in plan.files().keys() {
+        reject_symlinks_under(out_dir, relative_path)?;
+    }
+
     let prev_manifest = verify_and_load_manifest(&managed_root, &manifest_path, managed_out_dir)?;
 
     // Claim ownership of `managed_root` before writing any files so an interrupted
@@ -98,6 +106,7 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
         if !is_safe_relative_path(rel_path) {
             continue;
         }
+        reject_symlinks_under(out_dir, rel_path)?;
         let stale_path = out_dir.join(rel_path);
         if stale_path.is_file() {
             prune_stale_external_file(&stale_path, &mut summary)?;
@@ -199,6 +208,42 @@ fn is_safe_relative_path(path: &Path) -> bool {
     has_normal
 }
 
+fn reject_symlinks_under(base_dir: &Path, relative_path: &Path) -> io::Result<()> {
+    if !is_safe_relative_path(relative_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write unsafe path `{}` outside the output directory",
+                display_forward_slashes(relative_path)
+            ),
+        ));
+    }
+
+    let mut cur = base_dir.to_path_buf();
+    for component in relative_path.components() {
+        cur.push(component);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to follow symlink at `{}`",
+                            display_forward_slashes(
+                                cur.strip_prefix(base_dir).unwrap_or(relative_path)
+                            )
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
 fn prune_stale_entries(
     dir: &Path,
     out_dir: &Path,
@@ -213,6 +258,17 @@ fn prune_stale_entries(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
+
+        if file_type.is_symlink() {
+            let rel = path.strip_prefix(out_dir).unwrap_or(&path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to follow symlink at `{}`",
+                    display_forward_slashes(rel)
+                ),
+            ));
+        }
 
         if file_type.is_dir() {
             if prune_stale_entries(
