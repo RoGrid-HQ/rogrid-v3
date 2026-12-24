@@ -15,8 +15,30 @@ pub fn validate(config: &ProjectConfig) -> Result<(), ConfigError> {
         validate_relative_out_dir(out)?;
     }
 
+    if !config.places.is_empty() && !config.project.place_ids.is_empty() {
+        return Err(ConfigError::Validation {
+            message: "`project.place_ids` cannot be set in multi-place projects; set `place_ids` on each `[places.<name>]` instead".to_string(),
+        });
+    }
+
+    validate_place_ids("`project.place_ids`", &config.project.place_ids)?;
+
+    let mut seen_place_ids: BTreeSet<u64> = BTreeSet::new();
     for (place_name, place_cfg) in &config.places {
         validate_scope_name("place", place_name)?;
+        validate_place_ids(
+            &format!("`places.{place_name}.place_ids`"),
+            &place_cfg.place_ids,
+        )?;
+        for &pid in &place_cfg.place_ids {
+            if !seen_place_ids.insert(pid) {
+                return Err(ConfigError::Validation {
+                    message: format!(
+                        "place ID `{pid}` is listed in multiple `[places.*]` entries (each Roblox place ID may belong to only one RoGrid place)"
+                    ),
+                });
+            }
+        }
 
         let mut seen_groups = BTreeSet::new();
         for group_name in &place_cfg.groups {
@@ -76,6 +98,23 @@ fn validate_relative_out_dir(out: &str) -> Result<(), ConfigError> {
         });
     }
 
+    Ok(())
+}
+
+fn validate_place_ids(field: &str, ids: &[u64]) -> Result<(), ConfigError> {
+    let mut seen = BTreeSet::new();
+    for &id in ids {
+        if id == 0 {
+            return Err(ConfigError::Validation {
+                message: format!("{field} cannot contain `0` (Roblox place IDs must be positive)"),
+            });
+        }
+        if !seen.insert(id) {
+            return Err(ConfigError::Validation {
+                message: format!("{field} lists duplicate place ID `{id}`"),
+            });
+        }
+    }
     Ok(())
 }
 

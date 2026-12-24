@@ -199,7 +199,13 @@ fn emit_place_package(
         emit_dev_place_metadata(project, &out_dir, place_name, emit_plan);
     }
 
-    let project_json = build_rojo_project(project_name, base_dir, &active_realms, &extra_mounts);
+    let project_json = build_rojo_project(
+        project_name,
+        base_dir,
+        &active_realms,
+        &extra_mounts,
+        project.config.place_ids_for(place_name),
+    );
     let serialized =
         serde_json::to_string_pretty(&project_json).expect("serialize default.project.json") + "\n";
     emit_plan.insert(base_dir.join(constants::ROJO_PROJECT_FILE_NAME), serialized);
@@ -347,6 +353,7 @@ fn build_rojo_project(
     base_dir: &Path,
     active_realms: &BTreeSet<Realm>,
     extra_mounts: &BTreeSet<&ServiceMount>,
+    serve_place_ids: &[u64],
 ) -> Value {
     let mut tree = Map::new();
     tree.insert("$className".into(), json!("DataModel"));
@@ -435,10 +442,13 @@ fn build_rojo_project(
         }
     }
 
-    json!({
-        "name": name,
-        "tree": Value::Object(tree),
-    })
+    let mut root = Map::new();
+    root.insert("name".into(), json!(name));
+    if !serve_place_ids.is_empty() {
+        root.insert("servePlaceIds".into(), json!(serve_place_ids));
+    }
+    root.insert("tree".into(), Value::Object(tree));
+    Value::Object(root)
 }
 
 fn service_mount(class_name: &str, rogrid_path: &str) -> Value {

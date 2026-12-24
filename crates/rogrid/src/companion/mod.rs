@@ -231,6 +231,8 @@ fn accept_loop(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StudioHelloPayload {
+    #[serde(default)]
+    protocol_version: Option<u32>,
     instance_id: String,
     mode: String,
     #[serde(default)]
@@ -393,6 +395,25 @@ fn handle_studio_websocket(
                 if let Ok(msg) = serde_json::from_str::<WsClientMessage>(&text) {
                     match msg {
                         WsClientMessage::Hello(payload) | WsClientMessage::Identity(payload) => {
+                            let (resolved_project, resolved_place) = match state
+                                .validate_and_resolve_session(
+                                    payload.protocol_version,
+                                    payload.project.as_deref(),
+                                    payload.place.as_deref(),
+                                    payload.place_id,
+                                ) {
+                                Ok(resolved) => resolved,
+                                Err(err_msg) => {
+                                    let _ = ws.send_text(
+                                        &json!({
+                                            "type": "error",
+                                            "message": err_msg,
+                                        })
+                                        .to_string(),
+                                    );
+                                    break;
+                                }
+                            };
                             if let Some(prev) = &registered_id
                                 && prev != &payload.instance_id
                             {
@@ -401,8 +422,8 @@ fn handle_studio_websocket(
                             if state.upsert_session(StudioSession {
                                 instance_id: payload.instance_id.clone(),
                                 mode: payload.mode,
-                                project: payload.project,
-                                place: payload.place,
+                                project: resolved_project,
+                                place: resolved_place,
                                 place_id: payload.place_id,
                                 game_id: payload.game_id,
                                 transport: "websocket".to_string(),
@@ -499,6 +520,7 @@ groups = ["shared_ui"]
 
         let hello = json!({
             "type": "hello",
+            "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
             "instanceId": "studio-lobby-1",
             "mode": "edit",
             "project": "arena-game",
