@@ -224,7 +224,6 @@ pub const COMPANION_HTTP_TIMEOUT_SECS: u64 = 5;
 pub const COMPANION_WS_READ_TIMEOUT_MS: u64 = 250;
 pub const COMPANION_ACCEPT_POLL_MS: u64 = 25;
 pub const COMPANION_ACCEPT_ERR_BACKOFF_MS: u64 = 50;
-pub const COMPANION_SESSION_STALE_MS: u64 = 30_000;
 pub const COMPANION_TOKEN_BYTES: usize = 32;
 
 /// Stdio MCP server constants.
