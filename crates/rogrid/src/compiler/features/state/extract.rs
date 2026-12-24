@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use rogrid_luau::{CallArg, LiteralValue, MemberCall, Span, TableField};
+use rogrid_luau::{Expr, MemberCall, Span, TableItem};
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{StateDeclIr, StateIr, StateKind, StateVisibility};
@@ -77,7 +77,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
 
     let mut extracted_decls = Vec::new();
     for call in &file.ast.member_calls {
-        // Match exact `AstLocal` require target so shadowed local bindings named `State`
+        // Match exact `LocalId` require target so shadowed local bindings named `State`
         // cannot be mistaken for `@rogrid/state`.
         if call.require_target != state_spec {
             continue;
@@ -259,8 +259,8 @@ fn extract_state_decl(
         }
     };
 
-    let name = match name_arg {
-        CallArg::String { value, .. } => value.clone(),
+    let name = match name_arg.unwrap_group() {
+        Expr::String { value, .. } => value.clone(),
         _ => {
             diagnostics.error(
                 constants::DIAG_STATE_INVALID_NAME,
@@ -269,7 +269,7 @@ fn extract_state_decl(
                     call.method
                 ),
                 Some(file_path.to_path_buf()),
-                Some(call_arg_span(name_arg)),
+                Some(name_arg.span()),
             );
             return None;
         }
@@ -282,7 +282,7 @@ fn extract_state_decl(
                 "state name `{name}` must be a valid Luau identifier (letters, digits, underscores)"
             ),
             Some(file_path.to_path_buf()),
-            Some(call_arg_span(name_arg)),
+            Some(name_arg.span()),
         );
         return None;
     }
@@ -292,7 +292,7 @@ fn extract_state_decl(
             constants::DIAG_STATE_RESERVED_NAME,
             format!("state name `{name}` is reserved by `@rogrid/state`"),
             Some(file_path.to_path_buf()),
-            Some(call_arg_span(name_arg)),
+            Some(name_arg.span()),
         );
         return None;
     }
@@ -302,34 +302,33 @@ fn extract_state_decl(
 
     let (nullable, initial_type) = match kind {
         StateKind::Global => {
-            if is_nil_arg(initial_arg) {
+            if initial_arg.is_nil_literal() {
                 diagnostics.error(
                     constants::DIAG_STATE_UNSUPPORTED_TYPE,
                     format!("global state `{name}` must start with a table, not `nil`"),
                     Some(file_path.to_path_buf()),
-                    Some(call_arg_span(initial_arg)),
+                    Some(initial_arg.span()),
                 );
                 return None;
             }
             let ty = if binding_annotation.is_some() {
                 None
             } else {
-                Some(infer_type_from_call_arg(
+                Some(infer_type_from_expr(
                     initial_arg,
                     file_path,
                     &name,
+                    None,
                     diagnostics,
                 )?)
             };
             (false, ty)
         }
-        StateKind::Player => match initial_arg {
-            CallArg::TypeAssertion { expr, ty, .. }
-                if matches!(expr.as_ref(), CallArg::Nil { .. }) =>
-            {
+        StateKind::Player => match initial_arg.unwrap_group() {
+            Expr::TypeAssertion { expr, ty, .. } if expr.is_nil_literal() => {
                 (true, Some(lower_ast_type(ty)))
             }
-            CallArg::Nil { span } => {
+            Expr::Nil { span } => {
                 if binding_annotation.is_some() {
                     (true, None)
                 } else {
@@ -348,10 +347,11 @@ fn extract_state_decl(
                 let ty = if binding_annotation.is_some() {
                     None
                 } else {
-                    Some(infer_type_from_call_arg(
+                    Some(infer_type_from_expr(
                         initial_arg,
                         file_path,
                         &name,
+                        None,
                         diagnostics,
                     )?)
                 };
@@ -359,22 +359,23 @@ fn extract_state_decl(
             }
         },
         StateKind::Dict => {
-            if is_nil_arg(initial_arg) {
+            if initial_arg.is_nil_literal() {
                 diagnostics.error(
                     constants::DIAG_STATE_UNSUPPORTED_TYPE,
                     format!("dict state `{name}` cannot have a `nil` initial template"),
                     Some(file_path.to_path_buf()),
-                    Some(call_arg_span(initial_arg)),
+                    Some(initial_arg.span()),
                 );
                 return None;
             }
             let ty = if binding_annotation.is_some() {
                 None
             } else {
-                Some(infer_type_from_call_arg(
+                Some(infer_type_from_expr(
                     initial_arg,
                     file_path,
                     &name,
+                    None,
                     diagnostics,
                 )?)
             };
@@ -396,17 +397,9 @@ fn extract_state_decl(
     })
 }
 
-fn is_nil_arg(arg: &CallArg) -> bool {
-    match arg {
-        CallArg::Nil { .. } => true,
-        CallArg::TypeAssertion { expr, .. } => is_nil_arg(expr),
-        _ => false,
-    }
-}
-
 fn parse_visibility_options(
     kind: StateKind,
-    opts_arg: Option<&CallArg>,
+    opts_arg: Option<&Expr>,
     file_path: &Path,
     diagnostics: &mut Diagnostics,
 ) -> StateVisibility {
@@ -419,36 +412,32 @@ fn parse_visibility_options(
         return default;
     };
 
-    let CallArg::Table {
-        fields,
-        non_record_spans,
-        ..
-    } = arg
-    else {
+    let Expr::Table { items, .. } = arg.unwrap_group() else {
         diagnostics.error(
             constants::DIAG_STATE_INVALID_OPTION,
             "state options argument must be a table literal",
             Some(file_path.to_path_buf()),
-            Some(call_arg_span(arg)),
+            Some(arg.span()),
         );
         return default;
     };
 
-    for &span in non_record_spans {
-        diagnostics.error(
-            constants::DIAG_STATE_INVALID_OPTION,
-            "state options table must only contain named fields",
-            Some(file_path.to_path_buf()),
-            Some(span),
-        );
-    }
-
     let mut visibility = default;
-    for field in fields {
-        match (kind, field.key.as_str()) {
-            (StateKind::Global, constants::STATE_OPT_PRIVATE) => match field.value {
-                LiteralValue::Bool { value } => {
-                    visibility = if value {
+    for item in items {
+        let Some(key) = item.record_key() else {
+            diagnostics.error(
+                constants::DIAG_STATE_INVALID_OPTION,
+                "state options table must only contain named fields",
+                Some(file_path.to_path_buf()),
+                Some(item.span),
+            );
+            continue;
+        };
+
+        match (kind, key) {
+            (StateKind::Global, constants::STATE_OPT_PRIVATE) => match item.value.unwrap_group() {
+                Expr::Bool { value, .. } => {
+                    visibility = if *value {
                         StateVisibility::Private
                     } else {
                         StateVisibility::Public
@@ -461,13 +450,13 @@ fn parse_visibility_options(
                         constants::STATE_OPT_PRIVATE
                     ),
                     Some(file_path.to_path_buf()),
-                    Some(field.span),
+                    Some(item.span),
                 ),
             },
             (StateKind::Player | StateKind::Dict, constants::STATE_OPT_PUBLIC) => {
-                match field.value {
-                    LiteralValue::Bool { value } => {
-                        visibility = if value {
+                match item.value.unwrap_group() {
+                    Expr::Bool { value, .. } => {
+                        visibility = if *value {
                             StateVisibility::Public
                         } else {
                             StateVisibility::Private
@@ -480,7 +469,7 @@ fn parse_visibility_options(
                             constants::STATE_OPT_PUBLIC
                         ),
                         Some(file_path.to_path_buf()),
-                        Some(field.span),
+                        Some(item.span),
                     ),
                 }
             }
@@ -500,7 +489,7 @@ fn parse_visibility_options(
                         }
                     ),
                     Some(file_path.to_path_buf()),
-                    Some(field.span),
+                    Some(item.span),
                 );
             }
         }
@@ -509,51 +498,64 @@ fn parse_visibility_options(
     visibility
 }
 
-fn infer_type_from_call_arg(
-    arg: &CallArg,
+/// Infers a static `TypeExpr` from any Luau initial-value expression (top-level or nested field).
+fn infer_type_from_expr(
+    expr: &Expr,
     file_path: &Path,
     state_name: &str,
+    field_name: Option<&str>,
     diagnostics: &mut Diagnostics,
 ) -> Option<TypeExpr> {
-    match arg {
-        CallArg::TypeAssertion { ty, .. } => Some(lower_ast_type(ty)),
-        CallArg::Table {
-            fields,
-            non_record_spans,
-            span,
-        } => infer_table_type(
-            fields,
-            non_record_spans,
-            *span,
-            file_path,
-            state_name,
-            None,
-            diagnostics,
-        ),
-        CallArg::Bool { span, .. } => Some(TypeExpr::Reference {
+    let unwrapped = expr.unwrap_group();
+    match unwrapped {
+        Expr::TypeAssertion { ty, .. } => Some(lower_ast_type(ty)),
+        Expr::Table { items, span } => {
+            infer_table_type(items, *span, file_path, state_name, field_name, diagnostics)
+        }
+        Expr::Bool { span, .. } => Some(TypeExpr::Reference {
             prefix: None,
             name: "boolean".to_string(),
             span: *span,
         }),
-        CallArg::Number { span, .. } => Some(TypeExpr::Reference {
+        e if e.as_number_literal().is_some() => Some(TypeExpr::Reference {
             prefix: None,
             name: "number".to_string(),
-            span: *span,
+            span: e.span(),
         }),
-        CallArg::String { span, .. } => Some(TypeExpr::Reference {
+        Expr::String { span, .. } => Some(TypeExpr::Reference {
             prefix: None,
             name: "string".to_string(),
             span: *span,
         }),
-        CallArg::Nil { span } => Some(TypeExpr::Nil { span: *span }),
-        CallArg::Function { span, .. } | CallArg::Other { span } => {
-            diagnostics.error(
-                constants::DIAG_STATE_UNSUPPORTED_TYPE,
-                format!(
+        Expr::Nil { span } => {
+            if let Some(field) = field_name {
+                diagnostics.error(
+                    constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                    format!(
+                        "`nil` on field `{field}` of state `{state_name}` needs a type assertion (for example `nil :: Player?`)"
+                    ),
+                    Some(file_path.to_path_buf()),
+                    Some(*span),
+                );
+                None
+            } else {
+                Some(TypeExpr::Nil { span: *span })
+            }
+        }
+        other => {
+            let message = match field_name {
+                Some(field) => format!(
+                    "cannot infer static type for field `{field}` of state `{state_name}`; add a type assertion (`:: Type`)"
+                ),
+                None => format!(
                     "cannot infer static type for state `{state_name}` from this expression; use a literal table or add a type assertion (`:: MyType`)"
                 ),
+            };
+            diagnostics.error(
+                constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                message,
                 Some(file_path.to_path_buf()),
-                Some(*span),
+                Some(other.span()),
             );
             None
         }
@@ -561,27 +563,26 @@ fn infer_type_from_call_arg(
 }
 
 fn infer_table_type(
-    fields: &[TableField],
-    non_record_spans: &[Span],
+    items: &[TableItem],
     span: Span,
     file_path: &Path,
     state_name: &str,
     field_context: Option<&str>,
     diagnostics: &mut Diagnostics,
 ) -> Option<TypeExpr> {
-    if !non_record_spans.is_empty() {
+    if let Some(bad) = items.iter().find(|item| item.record_key().is_none()) {
         diagnostics.error(
             constants::DIAG_STATE_UNSUPPORTED_TYPE,
             format!(
                 "state `{state_name}` initial table contains non-named entries; annotate the table with a type assertion (e.g. `{{ ... }} :: {{ string }}`)"
             ),
             Some(file_path.to_path_buf()),
-            Some(non_record_spans[0]),
+            Some(bad.span),
         );
         return None;
     }
 
-    if fields.is_empty() {
+    if items.is_empty() {
         let location = match field_context {
             Some(field_name) => format!("on field `{field_name}` of state `{state_name}`"),
             None => format!("for state `{state_name}`"),
@@ -598,29 +599,21 @@ fn infer_table_type(
     }
 
     let mut seen_keys = BTreeSet::new();
-    let mut props = Vec::with_capacity(fields.len());
-    for field in fields {
-        if !seen_keys.insert(field.key.as_str()) {
+    let mut props = Vec::with_capacity(items.len());
+    for item in items {
+        let key = item.record_key().expect("checked non-record items above");
+        if !seen_keys.insert(key) {
             diagnostics.error(
                 constants::DIAG_STATE_UNSUPPORTED_TYPE,
-                format!(
-                    "duplicate field `{}` in initial table for state `{state_name}`",
-                    field.key
-                ),
+                format!("duplicate field `{key}` in initial table for state `{state_name}`"),
                 Some(file_path.to_path_buf()),
-                Some(field.span),
+                Some(item.span),
             );
             return None;
         }
-        let field_ty = infer_literal_value_type(
-            &field.value,
-            field.span,
-            file_path,
-            state_name,
-            &field.key,
-            diagnostics,
-        )?;
-        props.push((field.key.clone(), field_ty));
+        let field_ty =
+            infer_type_from_expr(&item.value, file_path, state_name, Some(key), diagnostics)?;
+        props.push((key.to_string(), field_ty));
     }
 
     Some(TypeExpr::Table {
@@ -628,79 +621,4 @@ fn infer_table_type(
         indexer: None,
         span,
     })
-}
-
-fn infer_literal_value_type(
-    value: &LiteralValue,
-    span: Span,
-    file_path: &Path,
-    state_name: &str,
-    field_name: &str,
-    diagnostics: &mut Diagnostics,
-) -> Option<TypeExpr> {
-    match value {
-        LiteralValue::TypeAssertion { ty } => Some(lower_ast_type(ty)),
-        LiteralValue::Bool { .. } => Some(TypeExpr::Reference {
-            prefix: None,
-            name: "boolean".to_string(),
-            span,
-        }),
-        LiteralValue::Number { .. } => Some(TypeExpr::Reference {
-            prefix: None,
-            name: "number".to_string(),
-            span,
-        }),
-        LiteralValue::String { .. } => Some(TypeExpr::Reference {
-            prefix: None,
-            name: "string".to_string(),
-            span,
-        }),
-        LiteralValue::Table {
-            fields,
-            non_record_spans,
-        } => infer_table_type(
-            fields,
-            non_record_spans,
-            span,
-            file_path,
-            state_name,
-            Some(field_name),
-            diagnostics,
-        ),
-        LiteralValue::Nil => {
-            diagnostics.error(
-                constants::DIAG_STATE_UNSUPPORTED_TYPE,
-                format!(
-                    "`nil` on field `{field_name}` of state `{state_name}` needs a type assertion (for example `nil :: Player?`)"
-                ),
-                Some(file_path.to_path_buf()),
-                Some(span),
-            );
-            None
-        }
-        LiteralValue::Other => {
-            diagnostics.error(
-                constants::DIAG_STATE_UNSUPPORTED_TYPE,
-                format!(
-                    "cannot infer static type for field `{field_name}` of state `{state_name}`; add a type assertion (`:: Type`)"
-                ),
-                Some(file_path.to_path_buf()),
-                Some(span),
-            );
-            None
-        }
-    }
-}
-
-fn call_arg_span(arg: &CallArg) -> Span {
-    match arg {
-        CallArg::Function { span, .. }
-        | CallArg::Table { span, .. }
-        | CallArg::Nil { span }
-        | CallArg::Bool { span, .. }
-        | CallArg::Number { span, .. }
-        | CallArg::String { span, .. }
-        | CallArg::TypeAssertion { span, .. }
-        | CallArg::Other { span } => *span,
-    }
 }

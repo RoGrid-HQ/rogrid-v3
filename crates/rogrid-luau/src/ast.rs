@@ -2,19 +2,331 @@ use serde::Deserialize;
 
 use crate::Span;
 
+/// Dense per-file lexical identifier assigned to each distinct `Luau::AstLocal*`.
+/// Two locals with the same name in different/shadowed scopes always have distinct `LocalId`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(transparent)]
+pub struct LocalId(pub u32);
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct RequireBinding {
-    pub binding: String,
-    pub target: String,
+pub struct LocalBinding {
+    pub id: LocalId,
+    pub name: String,
+    pub is_const: bool,
+    pub is_exported: bool,
+    pub annotation: Option<AstType>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TypeAliasDecl {
-    pub name: String,
-    pub exported: bool,
-    pub ty: AstType,
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Block {
+    pub body: Vec<Stat>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FunctionExpr {
+    pub params: Vec<LocalBinding>,
+    pub return_types: Vec<AstType>,
+    pub is_vararg: bool,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Stat {
+    Local {
+        vars: Vec<LocalBinding>,
+        values: Vec<Expr>,
+        is_const: bool,
+        is_exported: bool,
+        span: Span,
+    },
+    LocalFunction {
+        name: LocalBinding,
+        func: Box<FunctionExpr>,
+        is_const: bool,
+        span: Span,
+    },
+    Function {
+        name: Box<Expr>,
+        func: Box<FunctionExpr>,
+        span: Span,
+    },
+    Assign {
+        vars: Vec<Expr>,
+        values: Vec<Expr>,
+        span: Span,
+    },
+    CompoundAssign {
+        var: Box<Expr>,
+        value: Box<Expr>,
+        span: Span,
+    },
+    Return {
+        values: Vec<Expr>,
+        span: Span,
+    },
+    Expr {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    TypeAlias {
+        name: String,
+        exported: bool,
+        has_generics: bool,
+        ty: AstType,
+        span: Span,
+    },
+    TypeFunction {
+        name: String,
+        exported: bool,
+        body: Option<Box<FunctionExpr>>,
+        span: Span,
+    },
+    If {
+        condition: Box<Expr>,
+        condition_local: Option<Box<LocalBinding>>,
+        then_body: Block,
+        else_body: Option<Box<Stat>>,
+        span: Span,
+    },
+    While {
+        condition: Box<Expr>,
+        condition_local: Option<Box<LocalBinding>>,
+        body: Block,
+        span: Span,
+    },
+    Repeat {
+        body: Block,
+        condition: Box<Expr>,
+        span: Span,
+    },
+    For {
+        var: Box<LocalBinding>,
+        from: Box<Expr>,
+        to: Box<Expr>,
+        step: Option<Box<Expr>>,
+        body: Block,
+        span: Span,
+    },
+    ForIn {
+        vars: Vec<LocalBinding>,
+        values: Vec<Expr>,
+        body: Block,
+        span: Span,
+    },
+    Block {
+        block: Block,
+    },
+    TryCatch {
+        try_body: Block,
+        catch_var: Option<LocalBinding>,
+        catch_body: Block,
+        span: Span,
+    },
+    Other {
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnaryOp {
+    Not,
+    Minus,
+    Len,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableItemKind {
+    List,
+    Record,
+    General,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TableItem {
+    pub kind: TableItemKind,
+    pub key: Option<Expr>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+impl TableItem {
+    /// Returns the string key name if this item is a named record entry (`foo = val`).
+    pub fn record_key(&self) -> Option<&str> {
+        if self.kind != TableItemKind::Record {
+            return None;
+        }
+        match self.key.as_ref().map(Expr::unwrap_group) {
+            Some(Expr::String { value, .. }) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the string key name if this item is a named record entry (`foo = val`)
+    /// or a bracketed string literal key (`["foo"] = val`).
+    pub fn string_key(&self) -> Option<&str> {
+        match self.kind {
+            TableItemKind::Record | TableItemKind::General => {
+                match self.key.as_ref().map(Expr::unwrap_group) {
+                    Some(Expr::String { value, .. }) => Some(value.as_str()),
+                    _ => None,
+                }
+            }
+            TableItemKind::List => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Expr {
+    Nil {
+        span: Span,
+    },
+    Bool {
+        value: bool,
+        span: Span,
+    },
+    Number {
+        value: Option<f64>,
+        span: Span,
+    },
+    String {
+        value: String,
+        span: Span,
+    },
+    Local {
+        id: LocalId,
+        name: String,
+        span: Span,
+    },
+    Global {
+        name: String,
+        span: Span,
+    },
+    Group {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Binary {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        span: Span,
+    },
+    IndexName {
+        expr: Box<Expr>,
+        index: String,
+        span: Span,
+    },
+    IndexExpr {
+        expr: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
+    Call {
+        func: Box<Expr>,
+        args: Vec<Expr>,
+        is_self: bool,
+        span: Span,
+    },
+    Function {
+        func: Box<FunctionExpr>,
+    },
+    Table {
+        items: Vec<TableItem>,
+        span: Span,
+    },
+    TypeAssertion {
+        expr: Box<Expr>,
+        ty: AstType,
+        span: Span,
+    },
+    IfElse {
+        condition: Box<Expr>,
+        condition_local: Option<Box<LocalBinding>>,
+        then_expr: Box<Expr>,
+        else_expr: Option<Box<Expr>>,
+        span: Span,
+    },
+    InterpString {
+        expressions: Vec<Expr>,
+        span: Span,
+    },
+    Instantiate {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Other {
+        span: Span,
+    },
+}
+
+impl Expr {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Nil { span }
+            | Self::Bool { span, .. }
+            | Self::Number { span, .. }
+            | Self::String { span, .. }
+            | Self::Local { span, .. }
+            | Self::Global { span, .. }
+            | Self::Group { span, .. }
+            | Self::Unary { span, .. }
+            | Self::Binary { span, .. }
+            | Self::IndexName { span, .. }
+            | Self::IndexExpr { span, .. }
+            | Self::Call { span, .. }
+            | Self::Table { span, .. }
+            | Self::TypeAssertion { span, .. }
+            | Self::IfElse { span, .. }
+            | Self::InterpString { span, .. }
+            | Self::Instantiate { span, .. }
+            | Self::Other { span } => *span,
+            Self::Function { func } => func.span,
+        }
+    }
+
+    /// Strips any wrapping parenthesized groups `(expr)`.
+    pub fn unwrap_group(&self) -> &Self {
+        let mut cur = self;
+        while let Self::Group { expr, .. } = cur {
+            cur = expr;
+        }
+        cur
+    }
+
+    /// Returns `Some(value)` if this expression is a numeric literal or negated numeric literal
+    /// (e.g. `42`, `-1`, `(-3.5)`). `Some(None)` represents a non-finite numeric literal.
+    pub fn as_number_literal(&self) -> Option<Option<f64>> {
+        match self.unwrap_group() {
+            Self::Number { value, .. } => Some(*value),
+            Self::Unary {
+                op: UnaryOp::Minus,
+                expr,
+                ..
+            } => expr.as_number_literal().map(|opt| opt.map(|n| -n)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this expression is `nil` (possibly wrapped in groups or type assertions).
+    pub fn is_nil_literal(&self) -> bool {
+        match self.unwrap_group() {
+            Self::Nil { .. } => true,
+            Self::TypeAssertion { expr, .. } => expr.is_nil_literal(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -70,108 +382,47 @@ pub struct AstTableIndexer {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequireCall {
+    pub call_span: Span,
+    pub arg_span: Span,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequireBinding {
+    pub binding: String,
+    pub target: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDecl {
+    pub name: String,
+    pub exported: bool,
+    pub has_generics: bool,
+    pub ty: AstType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExportedCall {
     pub export_name: String,
     pub object: String,
     pub method: String,
     pub require_target: String,
-    pub args: Vec<CallArg>,
+    pub args: Vec<Expr>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MemberCall {
     pub object: String,
     pub method: String,
     pub require_target: String,
-    pub args: Vec<CallArg>,
+    pub args: Vec<Expr>,
     pub top_level: bool,
     pub binding_name: Option<String>,
     pub binding_annotation: Option<AstType>,
     pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CallArg {
-    Function {
-        params: Vec<ParamDecl>,
-        return_types: Vec<AstType>,
-        is_vararg: bool,
-        span: Span,
-    },
-    Table {
-        fields: Vec<TableField>,
-        non_record_spans: Vec<Span>,
-        span: Span,
-    },
-    Nil {
-        span: Span,
-    },
-    Bool {
-        value: bool,
-        span: Span,
-    },
-    Number {
-        value: Option<f64>,
-        span: Span,
-    },
-    String {
-        value: String,
-        span: Span,
-    },
-    TypeAssertion {
-        expr: Box<CallArg>,
-        ty: AstType,
-        span: Span,
-    },
-    Other {
-        span: Span,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ParamDecl {
-    pub name: String,
-    pub ty: Option<AstType>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct TableField {
-    pub key: String,
-    pub value: LiteralValue,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum LiteralValue {
-    Nil,
-    Bool {
-        value: bool,
-    },
-    Number {
-        value: Option<f64>,
-    },
-    String {
-        value: String,
-    },
-    Table {
-        fields: Vec<TableField>,
-        non_record_spans: Vec<Span>,
-    },
-    TypeAssertion {
-        ty: AstType,
-    },
-    Other,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub struct ModuleDetails {
-    pub require_bindings: Vec<RequireBinding>,
-    pub type_aliases: Vec<TypeAliasDecl>,
-    pub exported_calls: Vec<ExportedCall>,
-    pub member_calls: Vec<MemberCall>,
 }

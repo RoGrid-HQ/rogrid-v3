@@ -227,11 +227,6 @@ impl CompanionState {
     pub fn upsert_session(&self, mut session: StudioSession) -> bool {
         let now = now_unix_ms();
         let mut inner = self.inner.write().expect("companion state lock");
-        inner.sessions.retain(|_, existing| {
-            existing.transport == "websocket"
-                || now.saturating_sub(existing.last_seen_ms)
-                    <= constants::COMPANION_SESSION_STALE_MS
-        });
 
         if let Some(existing) = inner.sessions.get(&session.instance_id) {
             session.connected_at_ms = existing.connected_at_ms;
@@ -249,15 +244,6 @@ impl CompanionState {
     pub fn remove_session(&self, instance_id: &str) {
         let mut inner = self.inner.write().expect("companion state lock");
         inner.sessions.remove(instance_id);
-    }
-
-    pub fn prune_stale_http_sessions(&self) {
-        let now = now_unix_ms();
-        let mut inner = self.inner.write().expect("companion state lock");
-        inner.sessions.retain(|_, session| {
-            session.transport == "websocket"
-                || now.saturating_sub(session.last_seen_ms) <= constants::COMPANION_SESSION_STALE_MS
-        });
     }
 
     pub fn compile_revision(&self) -> u64 {
@@ -281,7 +267,6 @@ impl CompanionState {
     }
 
     pub fn status_response(&self) -> StatusResponse {
-        self.prune_stale_http_sessions();
         let inner = self.inner.read().expect("companion state lock");
         let sessions: Vec<StudioSession> = inner.sessions.values().cloned().collect();
         let is_multi_place = !inner.places.is_empty();

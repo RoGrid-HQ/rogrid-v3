@@ -1051,3 +1051,95 @@ return {
             .contains("Runtime.registerServerEvent(\"@net/server/Tools:unguarded\", false, false,")
     );
 }
+
+#[test]
+fn supports_aliased_net_bindings_parenthesized_returns_and_rejects_bad_check_and_generics() {
+    let dir = TempDir::new("net-aliases-and-checks");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"alias-test\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local N2 = Net
+local remote = Net.remote
+
+local M = {}
+M.buy = remote(function(player: Player, qty: number): boolean
+	local _ = player
+	return qty > 0
+end)
+M.sell = N2.remote(function(player: Player, item: string)
+	local _ = player
+	local _ = item
+end)
+
+return (M)
+"#,
+    );
+
+    let ok_out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!ok_out.diagnostics.has_errors(), "{:?}", ok_out.diagnostics);
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Shop.luau")).unwrap();
+    assert!(
+        stub.contains("function Net.buy(qty: number): boolean"),
+        "{stub}"
+    );
+    assert!(
+        stub.contains("function Net.sell(item: string): ()"),
+        "{stub}"
+    );
+
+    // Non-callable arithmetic expression in `check` and unparameterized generic type alias are rejected.
+    write_file(
+        &dir.path().join("src/server/Bad.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+type Box<T> = { value: T }
+
+return {
+	badCheck = Net.remote({ check = 1 + 2 }, function(player: Player)
+		local _ = player
+	end),
+	badGeneric = Net.remote(function(player: Player, b: Box)
+		local _ = player
+		local _ = b
+	end),
+}
+"#,
+    );
+
+    let bad_out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: None,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(bad_out.diagnostics.has_errors());
+    assert!(
+        bad_out
+            .diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_NET_INVALID_OPTION),
+        "{:?}",
+        bad_out.diagnostics
+    );
+    assert!(
+        bad_out
+            .diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_NET_UNSUPPORTED_TYPE
+                && d.message.contains("generic type alias")),
+        "{:?}",
+        bad_out.diagnostics
+    );
+}

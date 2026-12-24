@@ -212,6 +212,7 @@ impl LuauType {
 #[derive(Debug, Clone)]
 pub struct TypeAliasIr {
     pub exported: bool,
+    pub has_generics: bool,
     pub ty: TypeExpr,
 }
 
@@ -478,7 +479,7 @@ fn resolve_reference(
         return expand_alias(
             &target_mod.relative_path,
             name,
-            &alias.ty,
+            alias,
             target_mod,
             project,
             visiting,
@@ -505,7 +506,7 @@ fn resolve_reference(
         return expand_alias(
             &module.relative_path,
             name,
-            &alias.ty,
+            alias,
             module,
             project,
             visiting,
@@ -523,19 +524,24 @@ fn resolve_reference(
 fn expand_alias(
     owner_path: &Path,
     name: &str,
-    ty: &TypeExpr,
+    alias: &TypeAliasIr,
     owner_module: &ModuleIr,
     project: &ProjectIr,
     visiting: &mut BTreeSet<(PathBuf, String)>,
     depth: usize,
 ) -> Result<LuauType, String> {
+    if alias.has_generics {
+        return Err(format!(
+            "generic type alias `{name}` is not supported on RoGrid boundaries"
+        ));
+    }
     let key = (owner_path.to_path_buf(), name.to_string());
     if !visiting.insert(key.clone()) {
         return Err(format!(
             "cyclic type alias `{name}` is not supported on RoGrid boundaries"
         ));
     }
-    let result = resolve_inner(ty, owner_module, project, visiting, depth + 1);
+    let result = resolve_inner(&alias.ty, owner_module, project, visiting, depth + 1);
     visiting.remove(&key);
     result
 }

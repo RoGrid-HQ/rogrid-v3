@@ -1,6 +1,6 @@
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::companion::crypto;
 use crate::companion::http::HttpRequest;
@@ -70,8 +70,8 @@ impl WebSocketConn {
     }
 
     /// Reads the next text message (handling control frames and fragmentation internally).
-    /// Returns `WsEvent::Timeout` when the socket read timeout expires cleanly so callers can
-    /// check for shutdown or outgoing push events.
+    /// Returns `WsEvent::Timeout` when the socket read timeout expires cleanly before any
+    /// byte of a frame arrives, so callers can check for shutdown or outgoing push events.
     pub fn read_event(&mut self) -> Result<WsEvent, WsError> {
         loop {
             let mut header = [0u8; 2];
@@ -86,11 +86,15 @@ impl WebSocketConn {
                 {
                     return Ok(WsEvent::Timeout);
                 }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(WsError::Io(err)),
             }
-            self.reader
-                .read_exact(&mut header[1..2])
-                .map_err(WsError::Io)?;
+
+            // Once byte 0 of a frame has arrived, tolerate short poll-timeout intervals
+            // up to `COMPANION_HTTP_TIMEOUT_SECS` so slow/large frames are never dropped mid-read.
+            let frame_deadline =
+                Instant::now() + Duration::from_secs(constants::COMPANION_HTTP_TIMEOUT_SECS);
+            self.read_exact_until(&mut header[1..2], frame_deadline)?;
 
             let fin = (header[0] & 0x80) != 0;
             let opcode = header[0] & 0x0f;
@@ -104,12 +108,12 @@ impl WebSocketConn {
                 0..=125 => len_code as usize,
                 126 => {
                     let mut ext = [0u8; 2];
-                    self.reader.read_exact(&mut ext).map_err(WsError::Io)?;
+                    self.read_exact_until(&mut ext, frame_deadline)?;
                     u16::from_be_bytes(ext) as usize
                 }
                 127 => {
                     let mut ext = [0u8; 8];
-                    self.reader.read_exact(&mut ext).map_err(WsError::Io)?;
+                    self.read_exact_until(&mut ext, frame_deadline)?;
                     let raw = u64::from_be_bytes(ext);
                     usize::try_from(raw).map_err(|_| WsError::PayloadTooLarge)?
                 }
@@ -121,11 +125,11 @@ impl WebSocketConn {
             }
 
             let mut mask = [0u8; 4];
-            self.reader.read_exact(&mut mask).map_err(WsError::Io)?;
+            self.read_exact_until(&mut mask, frame_deadline)?;
 
             let mut payload = vec![0u8; payload_len];
             if payload_len > 0 {
-                self.reader.read_exact(&mut payload).map_err(WsError::Io)?;
+                self.read_exact_until(&mut payload, frame_deadline)?;
                 for (i, b) in payload.iter_mut().enumerate() {
                     *b ^= mask[i % 4];
                 }
@@ -177,6 +181,35 @@ impl WebSocketConn {
                 }
             }
         }
+    }
+
+    fn read_exact_until(&mut self, mut buf: &mut [u8], deadline: Instant) -> Result<(), WsError> {
+        while !buf.is_empty() {
+            match self.reader.read(buf) {
+                Ok(0) => {
+                    return Err(WsError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF mid-frame",
+                    )));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(WsError::Io(err));
+                    }
+                }
+                Err(err) => return Err(WsError::Io(err)),
+            }
+        }
+        Ok(())
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
@@ -311,6 +344,52 @@ mod tests {
         let mut resp = [0u8; 256];
         let n = client.read(&mut resp).unwrap();
         assert!(String::from_utf8_lossy(&resp[..n]).contains("101 Switching Protocols"));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tolerates_mid_frame_pause_longer_than_poll_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (req, reader) = read_request(stream).unwrap();
+            let mut ws = WebSocketConn::upgrade(reader, &req).unwrap();
+            match ws.read_event().unwrap() {
+                WsEvent::Text(t) => assert_eq!(t, "slow-frame"),
+                other => panic!("expected slow text frame, got {other:?}"),
+            }
+            ws.send_close();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let handshake = format!(
+            "GET /v1/ws HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            addr.port()
+        );
+        client.write_all(handshake.as_bytes()).unwrap();
+
+        let mut resp = [0u8; 256];
+        let n = client.read(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("101 Switching Protocols"));
+
+        // Send only byte 0 of the frame, pause longer than `COMPANION_WS_READ_TIMEOUT_MS`,
+        // then send the remainder of the frame.
+        let frame = build_masked_text_frame("slow-frame");
+        client.write_all(&frame[..1]).unwrap();
+        client.flush().unwrap();
+        thread::sleep(Duration::from_millis(
+            constants::COMPANION_WS_READ_TIMEOUT_MS + 100,
+        ));
+        client.write_all(&frame[1..]).unwrap();
+        client.flush().unwrap();
 
         server.join().unwrap();
     }

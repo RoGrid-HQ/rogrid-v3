@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 
-use rogrid_luau::ParseOutput;
+use rogrid_luau::{ParseOutput, Span};
 
+use crate::compiler::diagnostics::Diagnostics;
+use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::luau;
 use crate::compiler::resolve::{ModuleIndex, ResolveError, ResolvedTarget};
 use crate::compiler::types::TypeRegistry;
@@ -241,6 +243,14 @@ impl ProjectIr {
     }
 }
 
+/// A targeted source-span replacement contributed by any compiler feature during
+/// Stage 4 (`generate`) and applied composably during Stage 4b (`link`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    pub span: Span,
+    pub replacement: String,
+}
+
 /// Ordered startup phases inside a unified generated `_Boot.{server,client}.luau` script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BootPhase {
@@ -258,11 +268,12 @@ struct BootScript {
     modules: Vec<String>,
 }
 
-/// Virtual output map produced by `generate` stages before touching disk.
+/// Virtual output map produced by `generate` and `link` stages before touching disk.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EmitPlan {
     files: BTreeMap<PathBuf, String>,
     boot_scripts: BTreeMap<PathBuf, BootScript>,
+    source_edits: BTreeMap<PathBuf, Vec<TextEdit>>,
 }
 
 impl EmitPlan {
@@ -272,6 +283,51 @@ impl EmitPlan {
 
     pub fn insert(&mut self, relative_path: impl Into<PathBuf>, contents: impl Into<String>) {
         self.files.insert(relative_path.into(), contents.into());
+    }
+
+    /// Inserts a file into the plan, reporting a `layout/output-collision` diagnostic
+    /// instead of silently overwriting an existing entry at the same output path.
+    pub fn insert_checked(
+        &mut self,
+        relative_path: impl Into<PathBuf>,
+        contents: impl Into<String>,
+        source_file: Option<PathBuf>,
+        diagnostics: &mut Diagnostics,
+    ) {
+        let path = relative_path.into();
+        if self.files.contains_key(&path) {
+            let source_hint = source_file
+                .as_ref()
+                .map(|p| format!(" (rename `{}`)", display_forward_slashes(p)))
+                .unwrap_or_default();
+            diagnostics.error(
+                constants::DIAG_LAYOUT_OUTPUT_COLLISION,
+                format!(
+                    "output file `{}` collides with another RoGrid-generated file{source_hint}",
+                    display_forward_slashes(&path)
+                ),
+                source_file,
+                None,
+            );
+            return;
+        }
+        self.files.insert(path, contents.into());
+    }
+
+    /// Contributes a source-span edit to a discovered user module (keyed by `module.relative_path`).
+    /// Multiple features can independently contribute non-overlapping edits to the same module.
+    pub fn add_source_edit(&mut self, module_relative_path: impl Into<PathBuf>, edit: TextEdit) {
+        self.source_edits
+            .entry(module_relative_path.into())
+            .or_default()
+            .push(edit);
+    }
+
+    pub(crate) fn source_edits_for(&self, module_relative_path: &std::path::Path) -> &[TextEdit] {
+        self.source_edits
+            .get(module_relative_path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Contributes a feature startup block to a shared `_Boot.{server,client}.luau`

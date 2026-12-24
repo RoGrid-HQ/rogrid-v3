@@ -244,12 +244,6 @@ struct StudioHelloPayload {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StudioDisconnectPayload {
-    instance_id: String,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsClientMessage {
     Hello(StudioHelloPayload),
@@ -327,54 +321,6 @@ fn handle_connection(
         }
         ("GET", "/v1/ping") => {
             http::write_json(reader.get_mut(), 200, "OK", &state.ping_response());
-        }
-        ("POST", "/v1/studio/connect") | ("POST", "/v1/studio/heartbeat") => {
-            match serde_json::from_slice::<StudioHelloPayload>(&req.body) {
-                Ok(payload) => {
-                    if !state.upsert_session(StudioSession {
-                        instance_id: payload.instance_id,
-                        mode: payload.mode,
-                        project: payload.project,
-                        place: payload.place,
-                        place_id: payload.place_id,
-                        game_id: payload.game_id,
-                        transport: "http".to_string(),
-                        connected_at_ms: 0,
-                        last_seen_ms: 0,
-                    }) {
-                        http::write_error(
-                            reader.get_mut(),
-                            503,
-                            "Service Unavailable",
-                            "maximum concurrent Studio sessions reached",
-                        );
-                        return;
-                    }
-                    http::write_json(reader.get_mut(), 200, "OK", &state.ping_response());
-                }
-                Err(_) => http::write_error(
-                    reader.get_mut(),
-                    400,
-                    "Bad Request",
-                    "invalid studio payload",
-                ),
-            }
-        }
-        ("POST", "/v1/studio/disconnect") => {
-            match serde_json::from_slice::<StudioDisconnectPayload>(&req.body) {
-                Ok(payload) => {
-                    state.remove_session(&payload.instance_id);
-                    http::write_json(reader.get_mut(), 200, "OK", &json!({ "ok": true }));
-                }
-                Err(_) => {
-                    http::write_error(
-                        reader.get_mut(),
-                        400,
-                        "Bad Request",
-                        "invalid disconnect payload",
-                    );
-                }
-            }
         }
         ("GET", "/v1/status") => {
             if !http::has_valid_bearer_token(&req, token) {

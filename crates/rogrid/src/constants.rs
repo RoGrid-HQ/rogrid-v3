@@ -97,12 +97,14 @@ pub const DIAG_SYNTAX_ERROR: &str = "syntax/parse-error";
 pub const DIAG_LAYOUT_AMBIGUOUS_SRC: &str = "layout/ambiguous-src";
 pub const DIAG_LAYOUT_MISSING_GROUP: &str = "layout/missing-group";
 pub const DIAG_LAYOUT_MISSING_PLACE: &str = "layout/missing-place";
+pub const DIAG_LAYOUT_MODULE_FOLDER_COLLISION: &str = "layout/module-folder-collision";
+pub const DIAG_LAYOUT_OUTPUT_COLLISION: &str = "layout/output-collision";
+pub const DIAG_LAYOUT_INVALID_LUAURC: &str = "layout/invalid-luaurc";
 pub const DIAG_IMPORT_UNKNOWN_ALIAS: &str = "import/unknown-alias";
 pub const DIAG_IMPORT_NOT_FOUND: &str = "import/not-found";
 pub const DIAG_IMPORT_CROSS_REALM: &str = "import/cross-realm";
 pub const DIAG_IMPORT_CROSS_PLACE: &str = "import/cross-place";
 pub const DIAG_IMPORT_DUPLICATE_MODULE: &str = "import/duplicate-module";
-pub const DIAG_IMPORT_INVALID_LUAURC: &str = "import/invalid-luaurc";
 
 /// Shared RoGrid framework constants (virtual namespace, stubs, boot files, and Roblox container).
 pub const ALIAS_ROGRID: &str = "rogrid";
@@ -222,7 +224,6 @@ pub const COMPANION_HTTP_TIMEOUT_SECS: u64 = 5;
 pub const COMPANION_WS_READ_TIMEOUT_MS: u64 = 250;
 pub const COMPANION_ACCEPT_POLL_MS: u64 = 25;
 pub const COMPANION_ACCEPT_ERR_BACKOFF_MS: u64 = 50;
-pub const COMPANION_SESSION_STALE_MS: u64 = 30_000;
 pub const COMPANION_TOKEN_BYTES: usize = 32;
 
 /// Stdio MCP server constants.
