@@ -152,6 +152,23 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 	)
 	suffixLabel.LayoutOrder = 4
 
+	-- Row 2 (alternate): Actionable rejection/connection error banner
+	local errorLabel = Instance.new("TextLabel")
+	errorLabel.Name = "ErrorBanner"
+	errorLabel.LayoutOrder = 2
+	errorLabel.Visible = false
+	errorLabel.Size = UDim2.new(1, 0, 0, 0)
+	errorLabel.AutomaticSize = Enum.AutomaticSize.Y
+	errorLabel.BackgroundTransparency = 1
+	errorLabel.BorderSizePixel = 0
+	errorLabel.FontFace = Theme.Font.Regular
+	errorLabel.TextSize = Theme.TextSize.Instruction
+	errorLabel.TextColor3 = Theme.Colors.StatusDisconnected
+	errorLabel.TextXAlignment = Enum.TextXAlignment.Left
+	errorLabel.TextWrapped = true
+	errorLabel.Text = ""
+	errorLabel.Parent = content
+
 	-- Row 3: Development server fields (horizontal >= 296px, stacked vertically when narrow)
 	local serverRow = Instance.new("Frame")
 	serverRow.Name = "DevelopmentServer"
@@ -358,6 +375,8 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 		portField.setEditable(editable)
 
 		if state.status == "connected" then
+			instructionRow.Visible = true
+			errorLabel.Visible = false
 			statusLabel.Text = "Connected"
 			statusLabel.TextColor3 = Theme.Colors.StatusConnected
 			buttonLabel.Text = "Disconnect"
@@ -382,6 +401,8 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 				suffixLabel.TextColor3 = Theme.Colors.TextSecondary
 			end
 		elseif state.status == "connecting" then
+			instructionRow.Visible = true
+			errorLabel.Visible = false
 			statusLabel.Text = "Connecting..."
 			statusLabel.TextColor3 = Theme.Colors.StatusConnecting
 			buttonLabel.Text = "Cancel"
@@ -391,7 +412,16 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 			commandLabel.Text = "rogrid dev"
 			suffixLabel.Text = "in your terminal"
 			suffixLabel.TextColor3 = Theme.Colors.TextSecondary
+		elseif state.status == "error" and state.lastError and state.lastError ~= "" then
+			instructionRow.Visible = false
+			errorLabel.Visible = true
+			errorLabel.Text = state.lastError
+			statusLabel.Text = "Rejected"
+			statusLabel.TextColor3 = Theme.Colors.StatusDisconnected
+			buttonLabel.Text = "Connect"
 		else
+			instructionRow.Visible = true
+			errorLabel.Visible = false
 			statusLabel.Text = "Disconnected"
 			statusLabel.TextColor3 = Theme.Colors.StatusDisconnected
 			buttonLabel.Text = "Connect"

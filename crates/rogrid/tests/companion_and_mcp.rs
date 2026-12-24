@@ -331,15 +331,15 @@ return Combat
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     received.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if received.contains("\"type\":\"error\"") {
+                    if received.contains("\"type\":\"rejected\"") {
                         break;
                     }
                 }
             }
         }
         assert!(
-            received.contains("\"type\":\"error\""),
-            "expected error frame for {bad_hello}, got: {received}"
+            received.contains("\"type\":\"rejected\"") && received.contains("\"retryable\":false"),
+            "expected permanent rejected frame for {bad_hello}, got: {received}"
         );
     }
 

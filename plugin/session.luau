@@ -37,6 +37,7 @@ function Session.create(options: SessionOptions): SessionHandle
 
 	local alive = true
 	local manuallyDisconnected = false
+	local reconnectBlocked = false
 	local connectingInFlight = false
 	local connectionGen = 0
 	local activeSocket: Transport.SocketHandle? = nil
@@ -66,6 +67,7 @@ function Session.create(options: SessionOptions): SessionHandle
 
 	local function disconnect()
 		manuallyDisconnected = true
+		reconnectBlocked = false
 		connectingInFlight = false
 		connectionGen += 1
 		closeSocket()
@@ -83,6 +85,7 @@ function Session.create(options: SessionOptions): SessionHandle
 
 		if not silent then
 			manuallyDisconnected = false
+			reconnectBlocked = false
 		end
 		if not Transport.isLoopbackHost(state.host) then
 			if not silent then
@@ -97,6 +100,7 @@ function Session.create(options: SessionOptions): SessionHandle
 		connectingInFlight = true
 		connectionGen += 1
 		local gen = connectionGen
+		local closedSynchronously = false
 		state.identity = Studio.readIdentity()
 		if not silent then
 			state.status = "connecting"
@@ -110,28 +114,57 @@ function Session.create(options: SessionOptions): SessionHandle
 					socket.close()
 					return
 				end
+				-- Keep status as connecting until server validates `hello` and replies `accepted`.
 				activeSocket = socket
-				connectingInFlight = false
-				state.status = "connected"
 				state.identity = Studio.readIdentity()
-				state.lastError = nil
-				Settings.setActive(plugin, true)
-				socket.send(Transport.buildIdentityPayload("hello", state.identity))
-				notify()
+				local sent = socket.send(Transport.buildIdentityPayload("hello", state.identity))
+				if not sent then
+					connectingInFlight = false
+					closeSocket()
+					if not silent then
+						state.status = "error"
+						state.lastError = "Failed to send handshake to rogrid dev"
+						notify()
+					end
+				end
 			end,
 			onMessage = function(msg: Transport.ServerMessage)
 				if not alive or connectionGen ~= gen then
 					return
 				end
-				if (msg.type == "welcome" or msg.type == "compile_status") and msg.server then
+				if msg.type == "accepted" then
+					connectingInFlight = false
+					reconnectBlocked = false
+					state.status = "connected"
+					state.lastError = nil
+					if msg.server then
+						state.server = msg.server
+					end
+					if msg.resolvedPlace then
+						state.identity = {
+							instanceId = state.identity.instanceId,
+							mode = state.identity.mode,
+							project = state.identity.project,
+							place = msg.resolvedPlace,
+							placeId = state.identity.placeId,
+							gameId = state.identity.gameId,
+						}
+					end
+					Settings.setActive(plugin, true)
+					notify()
+				elseif msg.type == "compile_status" and msg.server then
 					state.server = msg.server
 					notify()
-				elseif msg.type == "error" then
+				elseif msg.type == "rejected" or msg.type == "error" then
 					connectingInFlight = false
 					closeSocket()
 					state.status = "error"
 					state.server = nil
-					state.lastError = msg.message or "Rejected by rogrid dev"
+					state.lastError = msg.reason or msg.message or "Rejected by rogrid dev"
+					if msg.retryable == false then
+						reconnectBlocked = true
+						Settings.setActive(plugin, false)
+					end
 					notify()
 				end
 			end,
@@ -139,6 +172,7 @@ function Session.create(options: SessionOptions): SessionHandle
 				if not alive or connectionGen ~= gen then
 					return
 				end
+				closedSynchronously = true
 				connectingInFlight = false
 				activeSocket = nil
 				local wasConnected = state.status == "connected"
@@ -170,7 +204,7 @@ function Session.create(options: SessionOptions): SessionHandle
 			return
 		end
 
-		if connectionGen == gen then
+		if connectionGen == gen and not closedSynchronously then
 			activeSocket = created
 		else
 			created.close()
@@ -189,7 +223,7 @@ function Session.create(options: SessionOptions): SessionHandle
 	end
 
 	-- Reconnect loop + live identity sync (e.g. if Rojo syncs ReplicatedStorage.RoGrid after connect).
-	task.spawn(function()
+	local loopThread = task.spawn(function()
 		while alive do
 			if state.status == "connected" and activeSocket then
 				task.wait(Config.HEARTBEAT_INTERVAL_SEC)
@@ -217,6 +251,7 @@ function Session.create(options: SessionOptions): SessionHandle
 			elseif
 				shouldAutoReconnect()
 				and not manuallyDisconnected
+				and not reconnectBlocked
 				and not connectingInFlight
 				and Transport.isLoopbackHost(state.host)
 			then
@@ -235,12 +270,20 @@ function Session.create(options: SessionOptions): SessionHandle
 		connect = connect,
 		disconnect = disconnect,
 		setHost = function(host: string)
+			if not Transport.isLoopbackHost(host) then
+				state.status = "error"
+				state.lastError = "Only loopback hosts (127.0.0.1 / localhost) are allowed"
+				notify()
+				return
+			end
+			reconnectBlocked = false
 			state.host = host
 			Settings.setHost(plugin, host)
 			notify()
 		end,
 		setPort = function(port: number)
 			if Settings.isValidPort(port) then
+				reconnectBlocked = false
 				state.port = port
 				Settings.setPort(plugin, port)
 				notify()
@@ -253,6 +296,7 @@ function Session.create(options: SessionOptions): SessionHandle
 		end,
 		destroy = function()
 			alive = false
+			pcall(task.cancel, loopThread)
 			closeSocket()
 		end,
 	}

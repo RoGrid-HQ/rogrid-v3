@@ -237,10 +237,8 @@ pub const COMPANION_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const COMPANION_MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const COMPANION_MAX_CONNECTIONS: usize = 32;
 pub const COMPANION_MAX_SESSIONS: usize = 64;
-pub const COMPANION_HTTP_TIMEOUT_SECS: u64 = 5;
-pub const COMPANION_WS_READ_TIMEOUT_MS: u64 = 250;
-pub const COMPANION_ACCEPT_POLL_MS: u64 = 25;
-pub const COMPANION_ACCEPT_ERR_BACKOFF_MS: u64 = 50;
+pub const COMPANION_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+pub const COMPANION_BROADCAST_CAPACITY: usize = 64;
 
 /// Stdio MCP server constants.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";

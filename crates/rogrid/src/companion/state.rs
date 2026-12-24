@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::compiler::CompileOutput;
 use crate::compiler::diagnostics::Severity;
@@ -17,6 +18,18 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub enum OutboundCommand {
+    Text(String),
+    Reject { reason: String, retryable: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReject {
+    pub reason: String,
+    pub retryable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +139,12 @@ pub struct SchemaResponse {
     pub states: Vec<StateSchema>,
 }
 
+struct SessionEntry {
+    connection_id: u64,
+    outbound: mpsc::UnboundedSender<OutboundCommand>,
+    session: StudioSession,
+}
+
 struct InnerState {
     project_name: String,
     project_root: String,
@@ -134,12 +153,13 @@ struct InnerState {
     place_id_to_place: BTreeMap<u64, String>,
     compile: CompileSnapshot,
     schema: ProjectSchema,
-    sessions: BTreeMap<String, (u64, StudioSession)>,
+    sessions: BTreeMap<String, SessionEntry>,
 }
 
 pub struct CompanionState {
     inner: RwLock<InnerState>,
     next_conn_id: AtomicU64,
+    compile_tx: broadcast::Sender<PingResponse>,
 }
 
 impl CompanionState {
@@ -152,6 +172,7 @@ impl CompanionState {
             }
             places.insert(name.clone(), (cfg.groups.clone(), cfg.place_ids.clone()));
         }
+        let (compile_tx, _) = broadcast::channel(constants::COMPANION_BROADCAST_CAPACITY);
         Self {
             inner: RwLock::new(InnerState {
                 project_name: config.project.name.clone(),
@@ -164,6 +185,7 @@ impl CompanionState {
                 sessions: BTreeMap::new(),
             }),
             next_conn_id: AtomicU64::new(1),
+            compile_tx,
         }
     }
 
@@ -171,88 +193,122 @@ impl CompanionState {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub fn subscribe_compile_updates(&self) -> broadcast::Receiver<PingResponse> {
+        self.compile_tx.subscribe()
+    }
+
     pub fn update_from_compile(&self, output: &CompileOutput) {
-        let mut inner = self.inner.write().expect("companion state lock");
-        inner.project_name = output.project.config.project.name.clone();
-        inner.project_place_ids = output.project.config.project.place_ids.clone();
-        inner.places.clear();
-        inner.place_id_to_place.clear();
-        for (name, cfg) in &output.project.config.places {
-            for &pid in &cfg.place_ids {
-                inner.place_id_to_place.insert(pid, name.clone());
-            }
-            inner
-                .places
-                .insert(name.clone(), (cfg.groups.clone(), cfg.place_ids.clone()));
-        }
-
-        let mut error_count = 0usize;
-        let mut warning_count = 0usize;
-        let diagnostics: Vec<DiagnosticEntry> = output
-            .diagnostics
-            .items()
-            .iter()
-            .map(|d| {
-                let severity = match d.severity {
-                    Severity::Error => {
-                        error_count += 1;
-                        "error"
-                    }
-                    Severity::Warning => {
-                        warning_count += 1;
-                        "warning"
-                    }
-                };
-                DiagnosticEntry {
-                    severity: severity.to_string(),
-                    code: d.code.clone(),
-                    message: d.message.clone(),
-                    file: d.file.as_deref().map(display_forward_slashes),
-                    line: d.span.map(|s| s.begin.line + 1),
-                    column: d.span.map(|s| s.begin.column + 1),
+        let (ping, invalid_sessions) = {
+            let mut inner = self.inner.write().expect("companion state lock");
+            inner.project_name = output.project.config.project.name.clone();
+            inner.project_place_ids = output.project.config.project.place_ids.clone();
+            inner.places.clear();
+            inner.place_id_to_place.clear();
+            for (name, cfg) in &output.project.config.places {
+                for &pid in &cfg.place_ids {
+                    inner.place_id_to_place.insert(pid, name.clone());
                 }
-            })
-            .collect();
+                inner
+                    .places
+                    .insert(name.clone(), (cfg.groups.clone(), cfg.place_ids.clone()));
+            }
 
-        let next_rev = inner.compile.revision.saturating_add(1);
-        inner.compile = CompileSnapshot {
-            status: if error_count == 0 {
-                "ok".to_string()
-            } else {
-                "error".to_string()
-            },
-            error_count,
-            warning_count,
-            module_count: output.project.modules.len(),
-            diagnostics,
-            compiled_at_ms: now_unix_ms(),
-            revision: next_rev,
+            let mut error_count = 0usize;
+            let mut warning_count = 0usize;
+            let diagnostics: Vec<DiagnosticEntry> = output
+                .diagnostics
+                .items()
+                .iter()
+                .map(|d| {
+                    let severity = match d.severity {
+                        Severity::Error => {
+                            error_count += 1;
+                            "error"
+                        }
+                        Severity::Warning => {
+                            warning_count += 1;
+                            "warning"
+                        }
+                    };
+                    DiagnosticEntry {
+                        severity: severity.to_string(),
+                        code: d.code.clone(),
+                        message: d.message.clone(),
+                        file: d.file.as_deref().map(display_forward_slashes),
+                        line: d.span.map(|s| s.begin.line + 1),
+                        column: d.span.map(|s| s.begin.column + 1),
+                    }
+                })
+                .collect();
+
+            let next_rev = inner.compile.revision.saturating_add(1);
+            inner.compile = CompileSnapshot {
+                status: if error_count == 0 {
+                    "ok".to_string()
+                } else {
+                    "error".to_string()
+                },
+                error_count,
+                warning_count,
+                module_count: output.project.modules.len(),
+                diagnostics,
+                compiled_at_ms: now_unix_ms(),
+                revision: next_rev,
+            };
+
+            if error_count == 0 {
+                inner.schema = output.schema.clone();
+            }
+
+            // Re-validate active Studio sessions against any updated `rogrid.toml` config.
+            let mut invalid = Vec::new();
+            for entry in inner.sessions.values() {
+                if let Err(reject) = validate_session_inner(
+                    &inner,
+                    Some(constants::COMPANION_PROTOCOL_VERSION),
+                    entry.session.project.as_deref(),
+                    entry.session.place.as_deref(),
+                    entry.session.place_id,
+                ) {
+                    invalid.push((entry.outbound.clone(), reject));
+                }
+            }
+
+            (build_ping_response(&inner), invalid)
         };
 
-        if error_count == 0 {
-            inner.schema = output.schema.clone();
+        for (tx, reject) in invalid_sessions {
+            let _ = tx.send(OutboundCommand::Reject {
+                reason: reject.reason,
+                retryable: reject.retryable,
+            });
         }
+        let _ = self.compile_tx.send(ping);
     }
 
     pub fn update_compile_error(&self, message: &str) {
-        let mut inner = self.inner.write().expect("companion state lock");
-        let next_rev = inner.compile.revision.saturating_add(1);
-        inner.compile = CompileSnapshot {
-            status: "error".to_string(),
-            error_count: 1,
-            warning_count: 0,
-            module_count: 0,
-            diagnostics: vec![DiagnosticEntry {
-                severity: "error".to_string(),
-                code: "config/error".to_string(),
-                message: message.to_string(),
-                file: Some(constants::CONFIG_FILE_NAME.to_string()),
-                line: None,
-                column: None,
-            }],
-            compiled_at_ms: now_unix_ms(),
-            revision: next_rev,
+        let ping = {
+            let mut inner = self.inner.write().expect("companion state lock");
+            let next_rev = inner.compile.revision.saturating_add(1);
+            inner.compile = CompileSnapshot {
+                status: "error".to_string(),
+                error_count: 1,
+                warning_count: 0,
+                module_count: 0,
+                diagnostics: vec![DiagnosticEntry {
+                    severity: "error".to_string(),
+                    code: "config/error".to_string(),
+                    message: message.to_string(),
+                    file: Some(constants::CONFIG_FILE_NAME.to_string()),
+                    line: None,
+                    column: None,
+                }],
+                compiled_at_ms: now_unix_ms(),
+                revision: next_rev,
+            };
+            build_ping_response(&inner)
         };
+        let _ = self.compile_tx.send(ping);
     }
 
     /// Validates a Studio plugin `hello` / `identity` payload against this server's protocol
@@ -263,87 +319,22 @@ impl CompanionState {
         project: Option<&str>,
         place: Option<&str>,
         place_id: i64,
-    ) -> Result<(Option<String>, Option<String>), String> {
-        if protocol_version != Some(constants::COMPANION_PROTOCOL_VERSION) {
-            return Err(format!(
-                "protocol version mismatch (server expects v{}, plugin sent {}); run `rogrid plugin install` to update",
-                constants::COMPANION_PROTOCOL_VERSION,
-                protocol_version
-                    .map(|v| format!("v{v}"))
-                    .unwrap_or_else(|| "none".to_string())
-            ));
-        }
-
+    ) -> Result<(Option<String>, Option<String>), SessionReject> {
         let inner = self.inner.read().expect("companion state lock");
-        let is_multi_place = !inner.places.is_empty();
-
-        let synced_project = project.filter(|s| !s.is_empty());
-        let synced_place = place.filter(|s| !s.is_empty());
-
-        if let Some(proj) = synced_project
-            && proj != inner.project_name
-        {
-            return Err(format!(
-                "Studio window belongs to RoGrid project `{proj}`, but this dev server is for `{}`",
-                inner.project_name
-            ));
-        }
-
-        let has_place_ids =
-            !inner.project_place_ids.is_empty() || !inner.place_id_to_place.is_empty();
-        if has_place_ids && place_id > 0 {
-            let pid = place_id as u64;
-            if is_multi_place {
-                let Some(matched_place) = inner.place_id_to_place.get(&pid) else {
-                    return Err(format!(
-                        "PlaceId {pid} is not listed in any `[places.<name>].place_ids` for project `{}`",
-                        inner.project_name
-                    ));
-                };
-                if let Some(synced) = synced_place
-                    && synced != matched_place
-                {
-                    return Err(format!(
-                        "PlaceId {pid} belongs to place `{matched_place}`, but synced scripts are from place `{synced}`"
-                    ));
-                }
-                return Ok((
-                    Some(inner.project_name.clone()),
-                    Some(matched_place.clone()),
-                ));
-            }
-
-            if !inner.project_place_ids.contains(&pid) {
-                return Err(format!(
-                    "PlaceId {pid} is not listed in `project.place_ids` for project `{}`",
-                    inner.project_name
-                ));
-            }
-            return Ok((Some(inner.project_name.clone()), None));
-        }
-
-        if is_multi_place
-            && let Some(p) = synced_place
-            && !inner.places.contains_key(p)
-        {
-            return Err(format!(
-                "unknown place `{p}` for RoGrid project `{}`",
-                inner.project_name
-            ));
-        }
-
-        Ok((
-            synced_project.map(ToString::to_string),
-            synced_place.map(ToString::to_string),
-        ))
+        validate_session_inner(&inner, protocol_version, project, place, place_id)
     }
 
-    pub fn upsert_session(&self, connection_id: u64, mut session: StudioSession) -> bool {
+    pub fn upsert_session(
+        &self,
+        connection_id: u64,
+        outbound: mpsc::UnboundedSender<OutboundCommand>,
+        mut session: StudioSession,
+    ) -> bool {
         let now = now_unix_ms();
         let mut inner = self.inner.write().expect("companion state lock");
 
-        if let Some((_, existing)) = inner.sessions.get(&session.instance_id) {
-            session.connected_at_ms = existing.connected_at_ms;
+        if let Some(existing) = inner.sessions.get(&session.instance_id) {
+            session.connected_at_ms = existing.session.connected_at_ms;
         } else {
             if inner.sessions.len() >= constants::COMPANION_MAX_SESSIONS {
                 return false;
@@ -351,10 +342,34 @@ impl CompanionState {
             session.connected_at_ms = now;
         }
         session.last_seen_ms = now;
+        inner.sessions.insert(
+            session.instance_id.clone(),
+            SessionEntry {
+                connection_id,
+                outbound,
+                session,
+            },
+        );
+        true
+    }
+
+    /// Updates `last_seen_ms` for an active session on heartbeat `ping`.
+    pub fn touch_session(&self, instance_id: &str, connection_id: u64) {
+        let mut inner = self.inner.write().expect("companion state lock");
+        if let Some(entry) = inner.sessions.get_mut(instance_id)
+            && entry.connection_id == connection_id
+        {
+            entry.session.last_seen_ms = now_unix_ms();
+        }
+    }
+
+    /// Sends an outbound text frame directly to a connected Studio session by `instance_id`.
+    pub fn send_to_session(&self, instance_id: &str, payload: String) -> bool {
+        let inner = self.inner.read().expect("companion state lock");
         inner
             .sessions
-            .insert(session.instance_id.clone(), (connection_id, session));
-        true
+            .get(instance_id)
+            .is_some_and(|entry| entry.outbound.send(OutboundCommand::Text(payload)).is_ok())
     }
 
     /// Removes `instance_id` only if it is still owned by `connection_id`, so an old closing
@@ -364,31 +379,15 @@ impl CompanionState {
         if inner
             .sessions
             .get(instance_id)
-            .is_some_and(|(owner_id, _)| *owner_id == connection_id)
+            .is_some_and(|entry| entry.connection_id == connection_id)
         {
             inner.sessions.remove(instance_id);
         }
     }
 
-    pub fn compile_revision(&self) -> u64 {
-        self.inner
-            .read()
-            .expect("companion state lock")
-            .compile
-            .revision
-    }
-
     pub fn ping_response(&self) -> PingResponse {
         let inner = self.inner.read().expect("companion state lock");
-        PingResponse {
-            protocol_version: constants::COMPANION_PROTOCOL_VERSION,
-            project: inner.project_name.clone(),
-            project_root: inner.project_root.clone(),
-            places: inner.places.keys().cloned().collect(),
-            compile_status: inner.compile.status.clone(),
-            error_count: inner.compile.error_count,
-            revision: inner.compile.revision,
-        }
+        build_ping_response(&inner)
     }
 
     pub fn status_response(&self) -> StatusResponse {
@@ -396,7 +395,7 @@ impl CompanionState {
         let sessions: Vec<StudioSession> = inner
             .sessions
             .values()
-            .map(|(_, session)| session.clone())
+            .map(|entry| entry.session.clone())
             .collect();
         let is_multi_place = !inner.places.is_empty();
 
@@ -457,4 +456,112 @@ impl CompanionState {
             states: filtered.states,
         })
     }
+}
+
+fn build_ping_response(inner: &InnerState) -> PingResponse {
+    PingResponse {
+        protocol_version: constants::COMPANION_PROTOCOL_VERSION,
+        project: inner.project_name.clone(),
+        project_root: inner.project_root.clone(),
+        places: inner.places.keys().cloned().collect(),
+        compile_status: inner.compile.status.clone(),
+        error_count: inner.compile.error_count,
+        revision: inner.compile.revision,
+    }
+}
+
+fn validate_session_inner(
+    inner: &InnerState,
+    protocol_version: Option<u32>,
+    project: Option<&str>,
+    place: Option<&str>,
+    place_id: i64,
+) -> Result<(Option<String>, Option<String>), SessionReject> {
+    if protocol_version != Some(constants::COMPANION_PROTOCOL_VERSION) {
+        return Err(SessionReject {
+            reason: format!(
+                "protocol version mismatch (server expects v{}, plugin sent {}); run `rogrid plugin install` to update",
+                constants::COMPANION_PROTOCOL_VERSION,
+                protocol_version
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "none".to_string())
+            ),
+            retryable: false,
+        });
+    }
+
+    let is_multi_place = !inner.places.is_empty();
+    let synced_project = project.filter(|s| !s.is_empty());
+    let synced_place = place.filter(|s| !s.is_empty());
+
+    if let Some(proj) = synced_project
+        && proj != inner.project_name
+    {
+        return Err(SessionReject {
+            reason: format!(
+                "Studio window belongs to RoGrid project `{proj}`, but this dev server is for `{}`",
+                inner.project_name
+            ),
+            retryable: false,
+        });
+    }
+
+    let has_place_ids = !inner.project_place_ids.is_empty() || !inner.place_id_to_place.is_empty();
+    if has_place_ids && place_id > 0 {
+        let pid = place_id as u64;
+        if is_multi_place {
+            let Some(matched_place) = inner.place_id_to_place.get(&pid) else {
+                return Err(SessionReject {
+                    reason: format!(
+                        "PlaceId {pid} is not listed in any `[places.<name>].place_ids` for project `{}`",
+                        inner.project_name
+                    ),
+                    retryable: false,
+                });
+            };
+            if let Some(synced) = synced_place
+                && synced != matched_place
+            {
+                return Err(SessionReject {
+                    reason: format!(
+                        "PlaceId {pid} belongs to place `{matched_place}`, but synced scripts are from place `{synced}`"
+                    ),
+                    retryable: false,
+                });
+            }
+            return Ok((
+                Some(inner.project_name.clone()),
+                Some(matched_place.clone()),
+            ));
+        }
+
+        if !inner.project_place_ids.contains(&pid) {
+            return Err(SessionReject {
+                reason: format!(
+                    "PlaceId {pid} is not listed in `project.place_ids` for project `{}`",
+                    inner.project_name
+                ),
+                retryable: false,
+            });
+        }
+        return Ok((Some(inner.project_name.clone()), None));
+    }
+
+    if is_multi_place
+        && let Some(p) = synced_place
+        && !inner.places.contains_key(p)
+    {
+        return Err(SessionReject {
+            reason: format!(
+                "unknown place `{p}` for RoGrid project `{}`",
+                inner.project_name
+            ),
+            retryable: false,
+        });
+    }
+
+    Ok((
+        synced_project.map(ToString::to_string),
+        synced_place.map(ToString::to_string),
+    ))
 }

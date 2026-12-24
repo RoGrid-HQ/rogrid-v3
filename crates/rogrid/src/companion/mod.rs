@@ -1,26 +1,32 @@
-pub mod crypto;
-pub mod http;
 pub mod lockfile;
 pub mod state;
-pub mod ws;
 
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use axum::Json;
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::config::ProjectConfig;
 use crate::constants;
 use lockfile::CompanionLockfile;
-use state::{CompanionState, StudioSession};
-use ws::{WebSocketConn, WsEvent};
+use state::{CompanionState, OutboundCommand, StudioSession};
 
 #[derive(Debug)]
 pub enum CompanionStartError {
@@ -55,14 +61,22 @@ impl fmt::Display for CompanionStartError {
 
 impl std::error::Error for CompanionStartError {}
 
+#[derive(Clone)]
+struct AppContext {
+    port: u16,
+    state: Arc<CompanionState>,
+    conn_limit: Arc<Semaphore>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
 pub struct CompanionServer {
     port: u16,
     project_root: PathBuf,
     lockfile_path: PathBuf,
     lockfile: CompanionLockfile,
     state: Arc<CompanionState>,
-    shutdown: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
+    shutdown_tx: watch::Sender<bool>,
+    server_thread: Option<JoinHandle<()>>,
 }
 
 impl CompanionServer {
@@ -72,7 +86,7 @@ impl CompanionServer {
         requested_port: u16,
     ) -> Result<Self, CompanionStartError> {
         let addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
-        let listener = TcpListener::bind(addr).map_err(|err| {
+        let std_listener = StdTcpListener::bind(addr).map_err(|err| {
             if err.kind() == io::ErrorKind::AddrInUse {
                 CompanionStartError::AddrInUse {
                     port: requested_port,
@@ -83,16 +97,17 @@ impl CompanionServer {
                 ))
             }
         })?;
-        listener.set_nonblocking(true).map_err(|err| {
+        std_listener.set_nonblocking(true).map_err(|err| {
             CompanionStartError::Other(format!("failed to configure companion listener: {err}"))
         })?;
 
-        let actual_port = listener
+        let actual_port = std_listener
             .local_addr()
             .map_err(|err| {
                 CompanionStartError::Other(format!("failed to read bound companion port: {err}"))
             })?
             .port();
+
         let canonical_root = lockfile::canonical_project_root(project_root);
         let state = Arc::new(CompanionState::new(canonical_root.clone(), config));
 
@@ -114,15 +129,38 @@ impl CompanionServer {
             ))
         })?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let active_conns = Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("rogrid-companion")
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|err| {
+                CompanionStartError::Other(format!("failed to start companion runtime: {err}"))
+            })?;
 
-        let t_state = Arc::clone(&state);
-        let t_shutdown = Arc::clone(&shutdown);
-        let t_conns = Arc::clone(&active_conns);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctx = AppContext {
+            port: actual_port,
+            state: Arc::clone(&state),
+            conn_limit: Arc::new(Semaphore::new(constants::COMPANION_MAX_CONNECTIONS)),
+            shutdown_rx: shutdown_rx.clone(),
+        };
 
-        let accept_thread = thread::spawn(move || {
-            accept_loop(listener, actual_port, t_state, t_shutdown, t_conns);
+        let server_thread = thread::spawn(move || {
+            runtime.block_on(async move {
+                let Ok(listener) = TcpListener::from_std(std_listener) else {
+                    return;
+                };
+                let app = build_router(ctx);
+                let mut wait_shutdown = shutdown_rx;
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = wait_shutdown.wait_for(|&v| v).await;
+                    })
+                    .await;
+            });
+            runtime.shutdown_timeout(Duration::from_secs(1));
         });
 
         Ok(Self {
@@ -131,8 +169,8 @@ impl CompanionServer {
             lockfile_path,
             lockfile,
             state,
-            shutdown,
-            accept_thread: Some(accept_thread),
+            shutdown_tx,
+            server_thread: Some(server_thread),
         })
     }
 
@@ -170,8 +208,8 @@ impl CompanionServer {
     }
 
     pub fn shutdown(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.accept_thread.take() {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.server_thread.take() {
             let _ = handle.join();
         }
         self.lockfile.remove_if_owned(&self.lockfile_path);
@@ -184,66 +222,93 @@ impl Drop for CompanionServer {
     }
 }
 
-struct ConnGuard(Arc<AtomicUsize>);
+fn build_router(ctx: AppContext) -> Router {
+    Router::new()
+        .route(constants::COMPANION_WS_PATH, get(ws_route))
+        .route("/v1/ping", get(ping_route))
+        .route("/v1/status", get(status_route))
+        .route("/v1/schema", get(schema_route))
+        .layer(middleware::from_fn_with_state(ctx.clone(), loopback_guard))
+        .with_state(ctx)
+}
 
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+async fn loopback_guard(State(ctx): State<AppContext>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(host) if is_allowed_loopback_host(host, ctx.port) => {}
+        _ => return json_error(StatusCode::FORBIDDEN, "invalid Host header"),
+    }
+
+    if has_disallowed_browser_origin(headers) {
+        return json_error(StatusCode::FORBIDDEN, "disallowed Origin");
+    }
+
+    let Ok(_permit) = Arc::clone(&ctx.conn_limit).try_acquire_owned() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "companion server is busy");
+    };
+
+    next.run(req).await
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+pub(crate) fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case(&format!("127.0.0.1:{expected_port}"))
+        || trimmed.eq_ignore_ascii_case(&format!("localhost:{expected_port}"))
+    {
+        return true;
+    }
+    expected_port == 80 && (trimmed == "127.0.0.1" || trimmed.eq_ignore_ascii_case("localhost"))
+}
+
+fn has_disallowed_browser_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let lower = origin.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return true;
+    };
+    if rest.contains('/') || rest.contains('@') {
+        return true;
+    }
+    let host_only = rest.split(':').next().unwrap_or("");
+    !(host_only == "127.0.0.1" || host_only == "localhost")
+}
+
+async fn ping_route(State(ctx): State<AppContext>) -> impl IntoResponse {
+    Json(ctx.state.ping_response())
+}
+
+async fn status_route(State(ctx): State<AppContext>) -> impl IntoResponse {
+    Json(ctx.state.status_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct SchemaQuery {
+    place: Option<String>,
+}
+
+async fn schema_route(State(ctx): State<AppContext>, Query(query): Query<SchemaQuery>) -> Response {
+    let place = query.place.as_deref().filter(|s| !s.is_empty());
+    match ctx.state.schema_response(place) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(msg) => json_error(StatusCode::BAD_REQUEST, &msg),
     }
 }
 
-fn try_acquire(counter: &AtomicUsize, limit: usize) -> bool {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= limit {
-            return false;
-        }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
-        }
-    }
-}
-
-fn accept_loop(
-    listener: TcpListener,
-    port: u16,
-    state: Arc<CompanionState>,
-    shutdown: Arc<AtomicBool>,
-    active_conns: Arc<AtomicUsize>,
-) {
-    while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                if !try_acquire(&active_conns, constants::COMPANION_MAX_CONNECTIONS) {
-                    http::write_error(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        "companion server is busy",
-                    );
-                    continue;
-                }
-
-                let guard = ConnGuard(Arc::clone(&active_conns));
-                let state = Arc::clone(&state);
-                let shutdown = Arc::clone(&shutdown);
-                thread::spawn(move || {
-                    let _guard = guard;
-                    handle_connection(stream, port, &state, &shutdown);
-                });
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(constants::COMPANION_ACCEPT_POLL_MS));
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(
-                    constants::COMPANION_ACCEPT_ERR_BACKOFF_MS,
-                ));
-            }
-        }
-    }
+async fn ws_route(ws: WebSocketUpgrade, State(ctx): State<AppContext>) -> Response {
+    let Ok(permit) = Arc::clone(&ctx.conn_limit).try_acquire_owned() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "companion server is busy");
+    };
+    ws.max_message_size(constants::COMPANION_MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle_studio_websocket(socket, ctx.state, ctx.shutdown_rx).await;
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,208 +336,303 @@ enum WsClientMessage {
     Ping,
 }
 
-fn handle_connection(
-    stream: TcpStream,
-    port: u16,
-    state: &Arc<CompanionState>,
-    shutdown: &Arc<AtomicBool>,
-) {
-    let Ok(mut err_stream) = stream.try_clone() else {
-        return;
-    };
-
-    let (req, mut reader) = match http::read_request(stream) {
-        Ok(parsed) => parsed,
-        Err(http::HttpParseError::PayloadTooLarge) => {
-            http::write_error(
-                &mut err_stream,
-                413,
-                "Payload Too Large",
-                "request body too large",
-            );
-            return;
-        }
-        Err(http::HttpParseError::HeadersTooLarge) => {
-            http::write_error(
-                &mut err_stream,
-                431,
-                "Request Header Fields Too Large",
-                "request headers too large",
-            );
-            return;
-        }
-        Err(http::HttpParseError::BadRequest(msg)) => {
-            http::write_error(&mut err_stream, 400, "Bad Request", msg);
-            return;
-        }
-        Err(http::HttpParseError::Io(_)) => return,
-    };
-    drop(err_stream);
-
-    match req.header("host") {
-        Some(host) if http::is_allowed_loopback_host(host, port) => {}
-        _ => {
-            http::write_error(reader.get_mut(), 403, "Forbidden", "invalid Host header");
-            return;
-        }
-    }
-
-    if http::has_disallowed_browser_origin(&req) {
-        http::write_error(reader.get_mut(), 403, "Forbidden", "disallowed Origin");
-        return;
-    }
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", path) if path == constants::COMPANION_WS_PATH => {
-            if !req.is_websocket_upgrade() {
-                http::write_error(
-                    reader.get_mut(),
-                    426,
-                    "Upgrade Required",
-                    "WebSocket upgrade required",
-                );
-                return;
-            }
-            let Ok(ws) = WebSocketConn::upgrade(reader, &req) else {
-                return;
-            };
-            handle_studio_websocket(ws, state, shutdown);
-        }
-        ("GET", "/v1/ping") => {
-            http::write_json(reader.get_mut(), 200, "OK", &state.ping_response());
-        }
-        ("GET", "/v1/status") => {
-            http::write_json(reader.get_mut(), 200, "OK", &state.status_response());
-        }
-        ("GET", "/v1/schema") => {
-            let place = req
-                .query
-                .get("place")
-                .map(String::as_str)
-                .filter(|s| !s.is_empty());
-            match state.schema_response(place) {
-                Ok(resp) => http::write_json(reader.get_mut(), 200, "OK", &resp),
-                Err(msg) => http::write_error(reader.get_mut(), 400, "Bad Request", &msg),
-            }
-        }
-        _ => {
-            http::write_error(reader.get_mut(), 404, "Not Found", "unknown route");
-        }
-    }
+fn rejected_frame(reason: &str, retryable: bool) -> Message {
+    Message::Text(
+        json!({
+            "type": "rejected",
+            "reason": reason,
+            "message": reason,
+            "retryable": retryable,
+        })
+        .to_string()
+        .into(),
+    )
 }
 
-fn handle_studio_websocket(
-    mut ws: WebSocketConn,
-    state: &Arc<CompanionState>,
-    shutdown: &Arc<AtomicBool>,
-) {
-    let conn_id = state.next_connection_id();
-    let mut registered_id: Option<String> = None;
-    let mut last_pushed_rev = state.compile_revision();
-
-    let welcome = json!({
-        "type": "welcome",
+fn accepted_frame(state: &CompanionState, resolved_place: Option<&str>) -> Message {
+    let mut payload = json!({
+        "type": "accepted",
+        "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
         "server": state.ping_response(),
     });
-    if ws.send_text(&welcome.to_string()).is_err() {
+    if let Some(place) = resolved_place {
+        payload["resolvedPlace"] = Value::String(place.to_string());
+    }
+    Message::Text(payload.to_string().into())
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+async fn handle_studio_websocket(
+    socket: WebSocket,
+    state: Arc<CompanionState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let conn_id = state.next_connection_id();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<OutboundCommand>();
+    let mut compile_rx = state.subscribe_compile_updates();
+
+    // Step 1: Strict handshake — wait for a valid `hello` before accepting or broadcasting.
+    let handshake_deadline = Duration::from_secs(constants::COMPANION_HANDSHAKE_TIMEOUT_SECS);
+    let first_text = loop {
+        let next_msg = tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return;
+            }
+            res = tokio::time::timeout(handshake_deadline, ws_rx.next()) => res,
+        };
+        match next_msg {
+            Err(_) => {
+                let _ = ws_tx
+                    .send(rejected_frame(
+                        "handshake timed out waiting for hello",
+                        true,
+                    ))
+                    .await;
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return;
+            }
+            Ok(Some(Ok(Message::Text(text)))) => break text.to_string(),
+            Ok(Some(Ok(Message::Ping(data)))) => {
+                if ws_tx.send(Message::Pong(data)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Some(Ok(Message::Pong(_)))) => continue,
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return,
+            Ok(Some(Ok(Message::Binary(_)))) => {
+                let _ = ws_tx
+                    .send(rejected_frame(
+                        "binary frames are not supported; expected JSON hello",
+                        false,
+                    ))
+                    .await;
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return;
+            }
+        }
+    };
+
+    let hello_payload = match serde_json::from_str::<WsClientMessage>(&first_text) {
+        Ok(WsClientMessage::Hello(payload)) => payload,
+        _ => {
+            let _ = ws_tx
+                .send(rejected_frame(
+                    "invalid handshake: first message must be a valid `hello` payload",
+                    false,
+                ))
+                .await;
+            let _ = ws_tx.send(Message::Close(None)).await;
+            return;
+        }
+    };
+
+    if hello_payload.instance_id.trim().is_empty() {
+        let _ = ws_tx
+            .send(rejected_frame("invalid hello: missing `instanceId`", false))
+            .await;
+        let _ = ws_tx.send(Message::Close(None)).await;
         return;
     }
 
-    while !shutdown.load(Ordering::Acquire) {
-        let current_rev = state.compile_revision();
-        if current_rev != last_pushed_rev {
-            last_pushed_rev = current_rev;
-            let update = json!({
-                "type": "compile_status",
-                "server": state.ping_response(),
-            });
-            if ws.send_text(&update.to_string()).is_err() {
+    let (resolved_project, resolved_place) = match state.validate_and_resolve_session(
+        hello_payload.protocol_version,
+        hello_payload.project.as_deref(),
+        hello_payload.place.as_deref(),
+        hello_payload.place_id,
+    ) {
+        Ok(resolved) => resolved,
+        Err(reject) => {
+            let _ = ws_tx
+                .send(rejected_frame(&reject.reason, reject.retryable))
+                .await;
+            let _ = ws_tx.send(Message::Close(None)).await;
+            return;
+        }
+    };
+
+    let mut registered_id = hello_payload.instance_id.clone();
+    if !state.upsert_session(
+        conn_id,
+        outbound_tx.clone(),
+        StudioSession {
+            instance_id: hello_payload.instance_id,
+            mode: hello_payload.mode,
+            project: resolved_project,
+            place: resolved_place.clone(),
+            place_id: hello_payload.place_id,
+            game_id: hello_payload.game_id,
+            transport: "websocket".to_string(),
+            connected_at_ms: 0,
+            last_seen_ms: 0,
+        },
+    ) {
+        let _ = ws_tx
+            .send(rejected_frame("too many connected Studio sessions", true))
+            .await;
+        let _ = ws_tx.send(Message::Close(None)).await;
+        return;
+    }
+
+    if ws_tx
+        .send(accepted_frame(&state, resolved_place.as_deref()))
+        .await
+        .is_err()
+    {
+        state.remove_session(&registered_id, conn_id);
+        return;
+    }
+
+    // Step 2: Event-driven session loop (zero polling).
+    loop {
+        tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
                 break;
             }
-        }
-
-        match ws.read_event() {
-            Ok(WsEvent::Timeout) => continue,
-            Ok(WsEvent::Closed) => break,
-            Ok(WsEvent::Text(text)) => {
-                if let Ok(msg) = serde_json::from_str::<WsClientMessage>(&text) {
-                    match msg {
-                        WsClientMessage::Hello(payload) | WsClientMessage::Identity(payload) => {
-                            let (resolved_project, resolved_place) = match state
-                                .validate_and_resolve_session(
+            cmd = outbound_rx.recv() => {
+                match cmd {
+                    Some(OutboundCommand::Text(text)) => {
+                        if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(OutboundCommand::Reject { reason, retryable }) => {
+                        let _ = ws_tx.send(rejected_frame(&reason, retryable)).await;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            update = compile_rx.recv() => {
+                match update {
+                    Ok(server_info) => {
+                        let msg = json!({
+                            "type": "compile_status",
+                            "server": server_info,
+                        })
+                        .to_string();
+                        if ws_tx.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let msg = json!({
+                            "type": "compile_status",
+                            "server": state.ping_response(),
+                        })
+                        .to_string();
+                        if ws_tx.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            inbound = ws_rx.next() => {
+                match inbound {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<WsClientMessage>(&text) {
+                            Ok(WsClientMessage::Hello(payload))
+                            | Ok(WsClientMessage::Identity(payload)) => {
+                                let (res_proj, res_place) = match state.validate_and_resolve_session(
                                     payload.protocol_version,
                                     payload.project.as_deref(),
                                     payload.place.as_deref(),
                                     payload.place_id,
                                 ) {
-                                Ok(resolved) => resolved,
-                                Err(err_msg) => {
-                                    let _ = ws.send_text(
-                                        &json!({
-                                            "type": "error",
-                                            "message": err_msg,
-                                        })
-                                        .to_string(),
-                                    );
+                                    Ok(r) => r,
+                                    Err(reject) => {
+                                        let _ = ws_tx
+                                            .send(rejected_frame(&reject.reason, reject.retryable))
+                                            .await;
+                                        break;
+                                    }
+                                };
+                                if registered_id != payload.instance_id {
+                                    state.remove_session(&registered_id, conn_id);
+                                    registered_id = payload.instance_id.clone();
+                                }
+                                if !state.upsert_session(
+                                    conn_id,
+                                    outbound_tx.clone(),
+                                    StudioSession {
+                                        instance_id: payload.instance_id,
+                                        mode: payload.mode,
+                                        project: res_proj,
+                                        place: res_place.clone(),
+                                        place_id: payload.place_id,
+                                        game_id: payload.game_id,
+                                        transport: "websocket".to_string(),
+                                        connected_at_ms: 0,
+                                        last_seen_ms: 0,
+                                    },
+                                ) {
+                                    let _ = ws_tx
+                                        .send(rejected_frame("too many connected Studio sessions", true))
+                                        .await;
                                     break;
                                 }
-                            };
-                            if let Some(prev) = &registered_id
-                                && prev != &payload.instance_id
-                            {
-                                state.remove_session(prev, conn_id);
+                                if ws_tx
+                                    .send(accepted_frame(&state, res_place.as_deref()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                            if state.upsert_session(
-                                conn_id,
-                                StudioSession {
-                                    instance_id: payload.instance_id.clone(),
-                                    mode: payload.mode,
-                                    project: resolved_project,
-                                    place: resolved_place,
-                                    place_id: payload.place_id,
-                                    game_id: payload.game_id,
-                                    transport: "websocket".to_string(),
-                                    connected_at_ms: 0,
-                                    last_seen_ms: 0,
-                                },
-                            ) {
-                                registered_id = Some(payload.instance_id);
-                            } else {
-                                break;
+                            Ok(WsClientMessage::Ping) => {
+                                state.touch_session(&registered_id, conn_id);
+                                if ws_tx
+                                    .send(Message::Text(json!({ "type": "pong" }).to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                            let ack = json!({
-                                "type": "welcome",
-                                "server": state.ping_response(),
-                            });
-                            if ws.send_text(&ack.to_string()).is_err() {
-                                break;
-                            }
-                        }
-                        WsClientMessage::Ping => {
-                            if ws
-                                .send_text(&json!({ "type": "pong" }).to_string())
-                                .is_err()
-                            {
-                                break;
+                            Err(_) => {
+                                let _ = ws_tx
+                                    .send(Message::Text(
+                                        json!({
+                                            "type": "error",
+                                            "message": "malformed or unknown WebSocket message",
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
                             }
                         }
                     }
+                    Some(Ok(Message::Ping(data))) => {
+                        state.touch_session(&registered_id, conn_id);
+                        if ws_tx.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        state.touch_session(&registered_id, conn_id);
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Binary(_))) => {}
                 }
             }
-            Err(_) => break,
         }
     }
 
-    if let Some(id) = registered_id {
-        state.remove_session(&id, conn_id);
-    }
-    ws.send_close();
+    state.remove_session(&registered_id, conn_id);
+    let _ = ws_tx.send(Message::Close(None)).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::net::TcpStream;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -488,8 +648,33 @@ mod tests {
         dir
     }
 
+    fn build_masked_text_frame(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mask = [0x11, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x81];
+        if bytes.len() < 126 {
+            frame.push(0x80 | (bytes.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in bytes.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        frame
+    }
+
     #[test]
-    fn websocket_connect_registers_multiplace_session_and_cleans_up_on_close() {
+    fn validates_loopback_hosts() {
+        assert!(is_allowed_loopback_host("127.0.0.1:34873", 34873));
+        assert!(is_allowed_loopback_host("localhost:34873", 34873));
+        assert!(!is_allowed_loopback_host("evil.example:34873", 34873));
+        assert!(!is_allowed_loopback_host("127.0.0.1:9999", 34873));
+    }
+
+    #[test]
+    fn websocket_handshake_accepts_rejects_and_preserves_reconnect_sessions() {
         let dir = unique_temp_dir("ws-multiplace");
         let cfg = crate::config::parse_str(
             r#"
@@ -508,7 +693,6 @@ groups = ["shared_ui"]
         let mut server = CompanionServer::start(&dir, &cfg, 0).unwrap();
         let port = server.port();
 
-        let mut ws_client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let handshake = format!(
             "GET /v1/ws HTTP/1.1\r\n\
              Host: 127.0.0.1:{port}\r\n\
@@ -517,13 +701,19 @@ groups = ["shared_ui"]
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        ws_client.write_all(handshake.as_bytes()).unwrap();
 
-        let mut buf = [0u8; 1024];
-        let n = ws_client.read(&mut buf).unwrap();
-        let resp = String::from_utf8_lossy(&buf[..n]);
-        assert!(resp.contains("101 Switching Protocols"));
+        let open_ws = || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(handshake.as_bytes()).unwrap();
+            let mut b = [0u8; 1024];
+            let n = s.read(&mut b).unwrap();
+            assert!(String::from_utf8_lossy(&b[..n]).contains("101 Switching Protocols"));
+            s
+        };
 
+        // 1. Valid `hello` receives `accepted` (not premature `welcome`) and registers session.
+        let mut ws_client = open_ws();
         let hello = json!({
             "type": "hello",
             "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
@@ -535,33 +725,37 @@ groups = ["shared_ui"]
             "gameId": 0
         })
         .to_string();
+        ws_client
+            .write_all(&build_masked_text_frame(&hello))
+            .unwrap();
 
-        let mask = [0x11, 0x22, 0x33, 0x44];
-        let bytes = hello.as_bytes();
-        let mut frame = vec![0x81];
-        if bytes.len() < 126 {
-            frame.push(0x80 | (bytes.len() as u8));
-        } else {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (i, b) in bytes.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        ws_client.write_all(&frame).unwrap();
+        let mut resp_buf = [0u8; 2048];
+        let n = ws_client.read(&mut resp_buf).unwrap();
+        let reply = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            reply.contains("\"type\":\"accepted\""),
+            "expected accepted frame, got: {reply}"
+        );
+        assert!(
+            !reply.contains("\"type\":\"welcome\""),
+            "server must not send premature welcome frame: {reply}"
+        );
 
-        // Wait briefly for server to process hello frame.
-        let mut connected = false;
-        for _ in 0..40 {
-            let status = server.state().status_response();
-            if status.sessions.len() == 1 && status.sessions[0].place.as_deref() == Some("lobby") {
-                connected = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(connected, "expected lobby Studio session to register");
+        // Ping updates last_seen_ms and returns pong.
+        ws_client
+            .write_all(&build_masked_text_frame(r#"{"type":"ping"}"#))
+            .unwrap();
+        let n = ws_client.read(&mut resp_buf).unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("\"type\":\"pong\""));
+
+        // Direct per-session outbound push works cleanly.
+        assert!(
+            server
+                .state()
+                .send_to_session("studio-lobby-1", r#"{"type":"custom_push"}"#.to_string())
+        );
+        let n = ws_client.read(&mut resp_buf).unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("custom_push"));
 
         // Closing the WebSocket removes the session immediately.
         drop(ws_client);
@@ -575,14 +769,23 @@ groups = ["shared_ui"]
         }
         assert!(removed, "expected session to be removed on WS close");
 
-        // Reconnect race: an old socket closing after a new socket reuses the same `instanceId`
-        // must NOT delete the live new session.
+        // 2. Malformed hello gets an explicit `rejected` frame with `retryable: false`.
+        let mut bad_ws = open_ws();
+        bad_ws
+            .write_all(&build_masked_text_frame(r#"{"type":"hello"}"#))
+            .unwrap();
+        let n = bad_ws.read(&mut resp_buf).unwrap();
+        let bad_reply = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            bad_reply.contains("\"type\":\"rejected\"")
+                && bad_reply.contains("\"retryable\":false"),
+            "expected permanent rejection for incomplete hello, got: {bad_reply}"
+        );
+
+        // 3. Reconnect race: an old socket closing after a new socket reuses the same `instanceId`
+        //    must NOT delete the live new session.
         let open_and_hello = |place: &str| {
-            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.write_all(handshake.as_bytes()).unwrap();
-            let mut b = [0u8; 1024];
-            let n = s.read(&mut b).unwrap();
-            assert!(String::from_utf8_lossy(&b[..n]).contains("101 Switching Protocols"));
+            let mut s = open_ws();
             let payload = json!({
                 "type": "hello",
                 "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
@@ -594,19 +797,7 @@ groups = ["shared_ui"]
                 "gameId": 0
             })
             .to_string();
-            let pbytes = payload.as_bytes();
-            let mut f = vec![0x81];
-            if pbytes.len() < 126 {
-                f.push(0x80 | (pbytes.len() as u8));
-            } else {
-                f.push(0x80 | 126);
-                f.extend_from_slice(&(pbytes.len() as u16).to_be_bytes());
-            }
-            f.extend_from_slice(&mask);
-            for (i, byte) in pbytes.iter().enumerate() {
-                f.push(byte ^ mask[i % 4]);
-            }
-            s.write_all(&f).unwrap();
+            s.write_all(&build_masked_text_frame(&payload)).unwrap();
             s
         };
 
@@ -631,13 +822,9 @@ groups = ["shared_ui"]
         assert!(switched, "expected new socket to take over session");
 
         drop(old_ws);
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(100));
         let after_old_close = server.state().status_response();
-        assert_eq!(
-            after_old_close.sessions.len(),
-            1,
-            "closing old socket must not remove live reconnected session"
-        );
+        assert_eq!(after_old_close.sessions.len(), 1);
         assert_eq!(after_old_close.sessions[0].place.as_deref(), Some("arena"));
 
         drop(new_ws);
