@@ -238,11 +238,11 @@ end
 
     let server_boot = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/RoGrid/_StateBoot.server.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
     )
     .unwrap();
     assert!(server_boot.contains(
-        "do\n\tlocal _ = require(game:GetService(\"ServerScriptService\").RoGrid.Game)\nend"
+        "task.spawn(function()\n\tlocal _ = require(game:GetService(\"ServerScriptService\").RoGrid.Game)\nend)"
     ));
     assert!(!server_boot.contains("RoGrid.Shop"));
     assert!(server_boot.contains(&format!(
@@ -252,7 +252,7 @@ end
 
     let client_boot = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/_StateBoot.client.luau"),
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/_Boot.client.luau"),
     )
     .unwrap();
     assert!(client_boot.contains(&format!(
@@ -419,7 +419,7 @@ if State.arenaMatch then print(State.arenaMatch.timeLeft) end
     // Arena boot script requires core + arena state modules ONLY.
     let arena_boot = fs::read_to_string(
         dir.path()
-            .join(".rogrid/places/arena/out/ServerScriptService/RoGrid/_StateBoot.server.luau"),
+            .join(".rogrid/places/arena/out/ServerScriptService/RoGrid/_Boot.server.luau"),
     )
     .unwrap();
     assert!(arena_boot.contains("RoGrid.core.CoreState"));
@@ -600,7 +600,7 @@ end
 
     assert!(!output.diagnostics.has_errors(), "{:?}", output.diagnostics);
 
-    // Both runtimes & boot scripts exist cleanly side by side.
+    // Both runtimes emit into a single unified `_Boot.server.luau` and `_Boot.client.luau`.
     assert!(
         dir.path()
             .join(".rogrid/out/ReplicatedStorage/RoGrid/_Runtime.luau")
@@ -611,19 +611,37 @@ end
             .join(".rogrid/out/ReplicatedStorage/RoGrid/_StateRuntime.luau")
             .is_file()
     );
+    let unified_server_boot = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(unified_server_boot.contains("Runtime.ensureFunction("));
+    assert!(unified_server_boot.contains(constants::STATE_INTERNAL_START_SERVER));
+    assert!(unified_server_boot.contains("Runtime.registerServerRequest("));
+    // Phase 1 (`Prepare`) runs before Phase 2 (`Modules`).
+    assert!(
+        unified_server_boot
+            .find(constants::STATE_INTERNAL_START_SERVER)
+            .unwrap()
+            < unified_server_boot
+                .find("Runtime.registerServerRequest(")
+                .unwrap()
+    );
+
     assert!(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau")
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/_Boot.client.luau")
             .is_file()
     );
     assert!(
-        dir.path()
+        !dir.path()
             .join(".rogrid/out/ServerScriptService/RoGrid/_StateBoot.server.luau")
-            .is_file()
+            .exists()
     );
     assert!(
-        dir.path()
+        !dir.path()
             .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/_StateBoot.client.luau")
-            .is_file()
+            .exists()
     );
 }

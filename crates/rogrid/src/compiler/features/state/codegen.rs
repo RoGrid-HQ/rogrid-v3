@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::StateIr;
 use crate::compiler::features::state::stubs;
-use crate::compiler::ir::{EmitPlan, ModuleIr, ProjectIr, Realm};
+use crate::compiler::ir::{BootPhase, EmitPlan, ModuleIr, ProjectIr, Realm};
 use crate::compiler::layout::realm_rogrid_dir;
 use crate::compiler::luau;
 use crate::constants;
@@ -68,51 +68,65 @@ fn emit_place_state_runtime(
         return;
     }
 
-    // 2. Emit `_StateBoot.server.luau` (loads server state modules & starts Heartbeat replication)
+    // 2. Contribute to shared `_Boot.server.luau`:
+    //    - `Prepare` starts server listeners & Heartbeat on frame 1 before any user
+    //      module can yield, so client initial-subscribe handshakes are never dropped.
+    //    - `Modules` loads each declaring server module in its own `task.spawn`.
     let server_boot_path =
-        realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_STATE_SERVER_BOOT_FILE);
-    emit_plan.insert(
+        realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_SERVER_BOOT_FILE);
+    emit_plan.add_boot_block(
+        &server_boot_path,
+        BootPhase::Prepare,
+        build_server_prepare_block(),
+    );
+    emit_plan.add_boot_block(
         server_boot_path,
-        build_server_boot(&active_decl_modules, is_multi_place),
+        BootPhase::Modules,
+        build_server_modules_block(&active_decl_modules, is_multi_place),
     );
 
-    // 3. Emit `_StateBoot.client.luau` (connects client sync listener & requests initial snapshot)
+    // 3. Contribute to shared `_Boot.client.luau` (connects client sync listener first on frame 1)
     let client_boot_path =
-        realm_rogrid_dir(&out_dir, Realm::Client).join(constants::GENERATED_STATE_CLIENT_BOOT_FILE);
-    emit_plan.insert(client_boot_path, build_client_boot());
+        realm_rogrid_dir(&out_dir, Realm::Client).join(constants::GENERATED_CLIENT_BOOT_FILE);
+    emit_plan.add_boot_block(
+        client_boot_path,
+        BootPhase::Prepare,
+        build_client_prepare_block(),
+    );
 }
 
-fn build_server_boot(active_modules: &[&ModuleIr], is_multi_place: bool) -> String {
-    let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str(&luau::runtime_require_line(
-        constants::GENERATED_STATE_RUNTIME_MODULE,
-    ));
-
-    for module in active_modules {
-        let req_expr = luau::server_module_instance_expr(module, is_multi_place);
-
-        // Wrap each module require in `do ... end` to keep root-scope local usage O(1).
-        out.push_str("do\n");
-        out.push_str(&format!("\tlocal _ = require({req_expr})\n"));
-        out.push_str("end\n\n");
-    }
-
+fn build_server_prepare_block() -> String {
+    let mut out = String::from("do\n\t");
+    out.push_str(luau::runtime_require_line(constants::GENERATED_STATE_RUNTIME_MODULE).trim_end());
+    out.push('\n');
     out.push_str(&format!(
-        "Runtime.{}()\n",
+        "\tRuntime.{}()\n",
         constants::STATE_INTERNAL_START_SERVER
     ));
+    out.push_str("end\n");
     out
 }
 
-fn build_client_boot() -> String {
-    let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str(&luau::runtime_require_line(
-        constants::GENERATED_STATE_RUNTIME_MODULE,
-    ));
+fn build_server_modules_block(active_modules: &[&ModuleIr], is_multi_place: bool) -> String {
+    let mut out = String::new();
+    for module in active_modules {
+        let req_expr = luau::server_module_instance_expr(module, is_multi_place);
+        out.push_str("task.spawn(function()\n");
+        out.push_str(&format!("\tlocal _ = require({req_expr})\n"));
+        out.push_str("end)\n");
+    }
+    out
+}
+
+fn build_client_prepare_block() -> String {
+    let mut out = String::from("do\n\t");
+    out.push_str(luau::runtime_require_line(constants::GENERATED_STATE_RUNTIME_MODULE).trim_end());
+    out.push('\n');
     out.push_str(&format!(
-        "Runtime.{}()\n",
+        "\tRuntime.{}()\n",
         constants::STATE_INTERNAL_START_CLIENT
     ));
+    out.push_str("end\n");
     out
 }
 

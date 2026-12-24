@@ -1,0 +1,462 @@
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use common::{TempDir, write_file};
+use rogrid::compiler::{CompileOptions, compile};
+
+fn lune_available() -> bool {
+    Command::new("lune")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+const HARNESS_SOURCE: &str = include_str!("lune/harness.luau");
+
+fn run_lune_script(project_root: &Path, script_body: &str) {
+    write_file(&project_root.join("_harness.luau"), HARNESS_SOURCE);
+
+    let script_path = project_root.join("_lune_test.luau");
+    let full_script = format!(
+        "local Harness = require(\"./_harness\")\n\
+         local outDir = require(\"@lune/process\").args[1]\n\
+         local world = Harness.new(outDir)\n\n\
+         {script_body}\n"
+    );
+    write_file(&script_path, &full_script);
+
+    let out_dir = project_root.join(".rogrid/out");
+    let output = Command::new("lune")
+        .arg("run")
+        .arg(&script_path)
+        .arg(&out_dir)
+        .output()
+        .expect("failed to execute `lune`");
+
+    assert!(
+        output.status.success(),
+        "Lune runtime test failed (exit {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn lune_executes_net_remotes_validators_checks_and_s2c() {
+    if !lune_available() {
+        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+        return;
+    }
+
+    let dir = TempDir::new("lune-net-e2e");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"lune-net\"\n",
+    );
+    write_file(
+        &dir.path().join("src/shared/Types.luau"),
+        r#"--!strict
+export type Order = {
+	item: string,
+	qty: number,
+	note: string?,
+}
+return {}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local Types = require("@shared/Types")
+local Hud = require("@net/client/Hud")
+
+local log: { string } = {}
+
+local function maxTen(_player: Player, order: Types.Order): boolean
+	return order.qty > 0 and order.qty <= 10
+end
+
+local buy = Net.remote({ check = maxTen }, function(player: Player, order: Types.Order): string
+	local entry = player.Name .. ":" .. order.item .. "x" .. tostring(order.qty)
+	table.insert(log, entry)
+	return entry
+end)
+
+local tag = Net.remote(function(player: Player, tags: { string })
+	table.insert(log, player.Name .. ":tags=" .. table.concat(tags, ","))
+end)
+
+local move = Net.remote({ unreliable = true }, function(player: Player, speed: number)
+	table.insert(log, player.Name .. ":speed=" .. tostring(speed))
+end)
+
+local function announce(target: Player, msg: string)
+	Hud.toast.fire(target, msg)
+end
+
+local function announceAll(msg: string)
+	Hud.toast.fireAll(msg)
+end
+
+local function announceExcept(excluded: Player, msg: string)
+	Hud.toast.fireExcept(excluded, msg)
+end
+
+return {
+	buy = buy,
+	tag = tag,
+	move = move,
+	announce = announce,
+	announceAll = announceAll,
+	announceExcept = announceExcept,
+	log = log,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/client/Hud.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+local received: { string } = {}
+
+local toast = Net.remote(function(msg: string)
+	table.insert(received, msg)
+end)
+
+return {
+	toast = toast,
+	received = received,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+local serverBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot")
+world.server.require(serverBoot)
+
+local alice, aliceClient = world.addPlayer("Alice", nil)
+local bob, bobClient = world.addPlayer("Bob", nil)
+
+local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
+aliceClient.require(clientBoot)
+bobClient.require(clientBoot)
+
+local aliceShop = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
+local serverShop = world.server.require(world.services.ServerScriptService.RoGrid.Shop)
+
+-- 1. Valid request succeeds and returns exact result.
+local receipt = aliceShop.buy({ item = "sword", qty = 3 })
+assert(receipt == "Alice:swordx3", "unexpected receipt: " .. tostring(receipt))
+
+-- Optional field works when provided.
+local receipt2 = aliceShop.buy({ item = "shield", qty = 1, note = "gift" })
+assert(receipt2 == "Alice:shieldx1")
+
+-- 2. Runtime validators reject bad inputs (NaN, inf, unknown field, wrong type, extra arg).
+local okNan = pcall(function()
+	aliceShop.buy({ item = "sword", qty = 0 / 0 })
+end)
+assert(not okNan, "NaN qty should be rejected")
+
+local okInf = pcall(function()
+	aliceShop.buy({ item = "sword", qty = math.huge })
+end)
+assert(not okInf, "Inf qty should be rejected")
+
+local okExtraField = pcall(function()
+	aliceShop.buy({ item = "sword", qty = 1, hacked = true })
+end)
+assert(not okExtraField, "unknown record field should be rejected")
+
+local okExtraArg = pcall(function()
+	aliceShop.buy({ item = "sword", qty = 1 }, "unexpected")
+end)
+assert(not okExtraArg, "extra trailing argument should be rejected")
+
+-- 3. Server `check` guard rejects qty > 10.
+local okCheck = pcall(function()
+	aliceShop.buy({ item = "sword", qty = 99 })
+end)
+assert(not okCheck, "check guard should reject qty > 10")
+
+-- 4. Dense array event passes valid list and drops sparse/bad tables silently.
+local beforeCount = #serverShop.log
+aliceShop.tag({ "vip", "beta" })
+assert(#serverShop.log == beforeCount + 1)
+assert(serverShop.log[#serverShop.log] == "Alice:tags=vip,beta")
+
+aliceShop.tag({ [1] = "a", [3] = "sparse" })
+aliceShop.tag({ [1] = 123 })
+assert(#serverShop.log == beforeCount + 1, "invalid array payloads must be dropped")
+
+-- 5. Unreliable event passes finite number and drops NaN.
+aliceShop.move(16)
+assert(serverShop.log[#serverShop.log] == "Alice:speed=16")
+aliceShop.move(0 / 0)
+assert(serverShop.log[#serverShop.log] == "Alice:speed=16", "NaN speed must be dropped")
+
+-- 6. Server -> Client `fire`, `fireAll`, `fireExcept`.
+local aliceHud = aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid.Hud)
+local bobHud = bobClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid.Hud)
+
+serverShop.announce(alice, "only-alice")
+serverShop.announceAll("everyone")
+serverShop.announceExcept(alice, "except-alice")
+
+assert(#aliceHud.received == 2 and aliceHud.received[1] == "only-alice" and aliceHud.received[2] == "everyone")
+assert(#bobHud.received == 2 and bobHud.received[1] == "everyone" and bobHud.received[2] == "except-alice")
+"#,
+    );
+}
+
+#[test]
+fn lune_executes_state_replication_visibility_neutral_and_cleanup() {
+    if !lune_available() {
+        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+        return;
+    }
+
+    let dir = TempDir::new("lune-state-e2e");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"lune-state\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/GameState.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+
+local match = State.global("match", {
+	phase = "lobby",
+	round = 1,
+})
+
+local intel = State.global("intel", { private = true }, {
+	code = "red-secret",
+})
+
+local wallet = State.player("wallet", {
+	coins = 100,
+})
+
+local badges = State.player("badges", { public = true }, {
+	stars = 0,
+})
+
+local plots = State.dict("plots", { public = true }, {
+	owner = "",
+})
+
+return {
+	match = match,
+	intel = intel,
+	wallet = wallet,
+	badges = badges,
+	plots = plots,
+	show = State.show,
+	hide = State.hide,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+local stateServerBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot")
+world.server.require(stateServerBoot)
+
+local redTeam = world.makeTeam("Red")
+local blueTeam = world.makeTeam("Blue")
+
+local alice, aliceClient = world.addPlayer("Alice", redTeam)
+local bob, bobClient = world.addPlayer("Bob", blueTeam)
+
+local stateClientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
+aliceClient.require(stateClientBoot)
+bobClient.require(stateClientBoot)
+
+local serverGame = world.server.require(world.services.ServerScriptService.RoGrid.GameState)
+local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local bobState = bobClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+
+-- Initial Heartbeat delivers full snapshot to both clients.
+world.stepHeartbeat()
+
+assert(aliceState.match.phase == "lobby" and aliceState.match.round == 1)
+assert(table.isfrozen(aliceState.match), "client state tables must be frozen")
+assert(aliceState.wallet.coins == 100 and bobState.wallet.coins == 100)
+assert(aliceState.intel == nil and bobState.intel == nil, "private global hidden initially")
+
+-- 1. Private player state mutation only updates that player.
+serverGame.wallet[alice].coins -= 25
+serverGame.match.round = 2
+world.stepHeartbeat()
+
+assert(aliceState.wallet.coins == 75)
+assert(bobState.wallet.coins == 100)
+assert(aliceState.match.round == 2 and bobState.match.round == 2)
+
+-- 2. Team visibility + `player.Neutral` guard.
+serverGame.show(serverGame.intel, redTeam)
+world.stepHeartbeat()
+
+assert(aliceState.intel ~= nil and aliceState.intel.code == "red-secret")
+assert(bobState.intel == nil)
+
+-- Flip Alice to Neutral while keeping `alice.Team == redTeam` (Roblox quirk):
+-- Alice must immediately lose access to Red's private state.
+alice.Neutral = true
+world.stepHeartbeat()
+assert(aliceState.intel == nil, "neutral player must not see team-private state")
+
+-- 3. Dict create, per-key hide, and delete.
+serverGame.plots["p1"] = { owner = "Alice" }
+serverGame.hide(serverGame.plots, "p1", bob)
+world.stepHeartbeat()
+
+assert(aliceState.plots["p1"] ~= nil and aliceState.plots["p1"].owner == "Alice")
+assert(bobState.plots["p1"] == nil, "hidden dict key must not replicate to Bob")
+
+serverGame.plots["p1"] = nil
+world.stepHeartbeat()
+assert(aliceState.plots["p1"] == nil)
+
+-- 4. PlayerRemoving keeps server row alive synchronously for DataStore save hooks,
+--    clears it on deferred flush, and removes leaving player from other clients' public state.
+serverGame.badges[bob].stars = 7
+world.stepHeartbeat()
+assert(aliceState.badges[bob] ~= nil and aliceState.badges[bob].stars == 7)
+
+world.removePlayer(bob)
+assert(serverGame.wallet[bob] ~= nil and serverGame.wallet[bob].coins == 100, "wallet must remain readable during synchronous PlayerRemoving")
+assert(aliceState.badges[bob] == nil, "client removes leaving player from public player state")
+
+world.flushDeferred()
+assert(serverGame.wallet[bob] == nil, "wallet cleared after deferred cleanup")
+"#,
+    );
+}
+
+#[test]
+fn lune_executes_unified_net_and_state_boot_end_to_end() {
+    if !lune_available() {
+        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+        return;
+    }
+
+    let dir = TempDir::new("lune-unified-boot");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"unified-boot\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local State = require("@rogrid/state")
+local Hud = require("@net/client/Hud")
+
+local wallet = State.player("wallet", { coins = 100 })
+
+local buy = Net.remote(function(player: Player, cost: number): boolean
+	if wallet[player].coins < cost then
+		return false
+	end
+	wallet[player].coins -= cost
+	Hud.onBought.fire(player, cost)
+	return true
+end)
+
+return {
+	buy = buy,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/client/Hud.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+local receipts: { number } = {}
+
+local onBought = Net.remote(function(cost: number)
+	table.insert(receipts, cost)
+end)
+
+return {
+	onBought = onBought,
+	receipts = receipts,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    // Only unified `_Boot` scripts exist (no `_StateBoot` files).
+    assert!(
+        !dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_StateBoot.server.luau")
+            .exists()
+    );
+    assert!(
+        !dir.path()
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/_StateBoot.client.luau")
+            .exists()
+    );
+
+    run_lune_script(
+        dir.path(),
+        r#"
+-- Single unified server boot wires both Net remotes and State replication.
+world.server.require(world.services.ServerScriptService.RoGrid:WaitForChild("_Boot"))
+
+local alice, aliceClient = world.addPlayer("Alice", nil)
+
+-- Single unified client boot starts State sync and connects S->C remotes.
+aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
+
+local aliceShop = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
+local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local aliceHud = aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid.Hud)
+
+world.stepHeartbeat()
+assert(aliceState.wallet.coins == 100)
+
+local ok = aliceShop.buy(40)
+assert(ok == true)
+assert(#aliceHud.receipts == 1 and aliceHud.receipts[1] == 40)
+
+world.stepHeartbeat()
+assert(aliceState.wallet.coins == 60)
+"#,
+    );
+}

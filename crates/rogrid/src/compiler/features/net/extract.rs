@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use rogrid_luau::{CallArg, ExportedCall, LiteralValue, Span, TableField};
@@ -76,10 +76,12 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
 
     let mut endpoints = Vec::new();
     let mut seen_names = BTreeSet::new();
+    let mut exported_spans = HashSet::new();
     for call in &file.ast.exported_calls {
         if call.require_target != net_spec || call.method != constants::NET_METHOD_REMOTE {
             continue;
         }
+        exported_spans.insert(call.span);
 
         let direction = match file.source.realm {
             Realm::Server => EndpointDirection::ClientToServer,
@@ -117,6 +119,40 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         {
             endpoints.push(ep);
         }
+    }
+
+    for call in &file.ast.member_calls {
+        if call.require_target != net_spec || call.method != constants::NET_METHOD_REMOTE {
+            continue;
+        }
+        if exported_spans.contains(&call.span) {
+            continue;
+        }
+
+        if !matches!(file.source.realm, Realm::Server | Realm::Client) {
+            diagnostics.error(
+                constants::DIAG_NET_INVALID_REALM,
+                format!(
+                    "`{}` cannot declare `remote` endpoints (only `server` and `client` modules can)",
+                    file.source.realm
+                ),
+                Some(file.source.relative_path.clone()),
+                Some(call.span),
+            );
+            continue;
+        }
+
+        let message = if !call.top_level {
+            "`Net.remote(...)` must be declared at module top level and exported on the module's return table"
+        } else {
+            "`Net.remote(...)` must be exported on the module's return table (e.g. `return { name = Net.remote(...) }` or `return { name = myRemote }`)"
+        };
+        diagnostics.error(
+            constants::DIAG_NET_UNEXPORTED_REMOTE,
+            message,
+            Some(file.source.relative_path.clone()),
+            Some(call.span),
+        );
     }
 
     if endpoints.is_empty() {

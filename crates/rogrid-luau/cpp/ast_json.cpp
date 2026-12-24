@@ -699,10 +699,58 @@ struct ExportedCallCandidate
     const Luau::AstExprCall* call;
 };
 
+struct LocalCallBinding
+{
+    std::string objectName;
+    std::string methodName;
+    std::string requireTarget;
+    const Luau::AstExprCall* call;
+};
+
+void recordLocalCallBinding(
+    const Luau::AstLocal* var,
+    const Luau::AstExpr* expr,
+    const std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals,
+    std::unordered_map<const Luau::AstLocal*, LocalCallBinding>& localCallBindings
+)
+{
+    if (!var)
+        return;
+
+    std::string objName;
+    std::string methodName;
+    std::string reqTarget;
+    const Luau::AstExprCall* call = nullptr;
+    const Luau::AstType* unusedAssertion = nullptr;
+    if (parseMemberCallOnBindings(expr, trackedLocals, objName, methodName, reqTarget, call, unusedAssertion))
+    {
+        localCallBindings[var] = {std::move(objName), std::move(methodName), std::move(reqTarget), call};
+        return;
+    }
+
+    const Luau::AstExpr* unwrapped = unwrapGroup(expr);
+    if (const auto* localExpr = unwrapped ? unwrapped->as<Luau::AstExprLocal>() : nullptr)
+    {
+        if (localExpr->local)
+        {
+            auto it = localCallBindings.find(localExpr->local);
+            if (it != localCallBindings.end())
+            {
+                LocalCallBinding copied = it->second;
+                localCallBindings[var] = std::move(copied);
+                return;
+            }
+        }
+    }
+
+    localCallBindings.erase(var);
+}
+
 void tryCollectMemberCall(
     const std::string& exportName,
     const Luau::AstExpr* expr,
     const std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals,
+    const std::unordered_map<const Luau::AstLocal*, LocalCallBinding>& localCallBindings,
     std::vector<ExportedCallCandidate>& out
 )
 {
@@ -711,15 +759,37 @@ void tryCollectMemberCall(
     std::string reqTarget;
     const Luau::AstExprCall* call = nullptr;
     const Luau::AstType* unusedAssertion = nullptr;
-    if (!parseMemberCallOnBindings(expr, trackedLocals, objName, methodName, reqTarget, call, unusedAssertion))
+    if (parseMemberCallOnBindings(expr, trackedLocals, objName, methodName, reqTarget, call, unusedAssertion))
+    {
+        out.push_back({exportName, std::move(objName), std::move(methodName), std::move(reqTarget), call});
         return;
+    }
 
-    out.push_back({exportName, std::move(objName), std::move(methodName), std::move(reqTarget), call});
+    const Luau::AstExpr* unwrapped = unwrapGroup(expr);
+    if (const auto* localExpr = unwrapped ? unwrapped->as<Luau::AstExprLocal>() : nullptr)
+    {
+        if (localExpr->local)
+        {
+            auto it = localCallBindings.find(localExpr->local);
+            if (it != localCallBindings.end())
+            {
+                const LocalCallBinding& binding = it->second;
+                out.push_back({
+                    exportName,
+                    binding.objectName,
+                    binding.methodName,
+                    binding.requireTarget,
+                    binding.call,
+                });
+            }
+        }
+    }
 }
 
 void collectTableExports(
     const Luau::AstExprTable* tbl,
     const std::unordered_map<const Luau::AstLocal*, std::string>& trackedLocals,
+    const std::unordered_map<const Luau::AstLocal*, LocalCallBinding>& localCallBindings,
     std::vector<ExportedCallCandidate>& out
 )
 {
@@ -734,7 +804,7 @@ void collectTableExports(
         if (!keyStr)
             continue;
         std::string exportName(keyStr->value.data, keyStr->value.size);
-        tryCollectMemberCall(exportName, item.value, trackedLocals, out);
+        tryCollectMemberCall(exportName, item.value, trackedLocals, localCallBindings, out);
     }
 }
 
@@ -776,6 +846,7 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
 
     // Key by AstLocal pointer so shadowed `local M = {}` declarations never bleed into each other.
     std::unordered_map<const Luau::AstLocal*, std::vector<ExportedCallCandidate>> localTableCandidates;
+    std::unordered_map<const Luau::AstLocal*, LocalCallBinding> localCallBindings;
 
     for (const Luau::AstStat* stat : root->body)
     {
@@ -810,14 +881,28 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                     var->annotation
                 );
 
+                // Track `local x = obj.method(...)` so `return { foo = x }` or `M.foo = x` resolves cleanly.
+                recordLocalCallBinding(var, val, requireBindingLocals, localCallBindings);
+
                 // Record `export const foo = obj.method(...)` / `export local foo = obj.method(...)`
                 if (local->isExported)
                 {
-                    tryCollectMemberCall(var->name.value, val, requireBindingLocals, exportedCalls);
+                    tryCollectMemberCall(
+                        var->name.value,
+                        val,
+                        requireBindingLocals,
+                        localCallBindings,
+                        exportedCalls
+                    );
                 }
                 else if (const auto* tbl = val->as<Luau::AstExprTable>())
                 {
-                    collectTableExports(tbl, requireBindingLocals, localTableCandidates[var]);
+                    collectTableExports(
+                        tbl,
+                        requireBindingLocals,
+                        localCallBindings,
+                        localTableCandidates[var]
+                    );
                     for (const Luau::AstExprTable::Item& item : tbl->items)
                     {
                         recordTopLevelMemberCall(
@@ -855,6 +940,12 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                     {
                         assignBindingName = localLhs->local->name.value;
                         assignBindingAnnotation = localLhs->local->annotation;
+                        recordLocalCallBinding(
+                            localLhs->local,
+                            assign->values.data[i],
+                            requireBindingLocals,
+                            localCallBindings
+                        );
                     }
                 }
                 recordTopLevelMemberCall(
@@ -877,6 +968,7 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                             idx->index.value,
                             assign->values.data[i],
                             requireBindingLocals,
+                            localCallBindings,
                             localTableCandidates[localVar->local]
                         );
                     }
@@ -889,7 +981,7 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
             {
                 if (const auto* tbl = ret->list.data[0]->as<Luau::AstExprTable>())
                 {
-                    collectTableExports(tbl, requireBindingLocals, exportedCalls);
+                    collectTableExports(tbl, requireBindingLocals, localCallBindings, exportedCalls);
                     for (const Luau::AstExprTable::Item& item : tbl->items)
                     {
                         recordTopLevelMemberCall(
@@ -913,6 +1005,17 @@ std::string serializeModuleDetailsJson(const Luau::AstStatBlock* root)
                                 exportedCalls.push_back(candidate);
                         }
                     }
+                }
+                else
+                {
+                    recordTopLevelMemberCall(
+                        ret->list.data[0],
+                        requireBindingLocals,
+                        seenMemberCalls,
+                        memberCalls,
+                        nullptr,
+                        nullptr
+                    );
                 }
             }
         }

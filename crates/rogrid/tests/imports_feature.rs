@@ -316,3 +316,129 @@ fn reports_duplicate_logical_module_key_collision() {
             .any(|d| d.code == constants::DIAG_IMPORT_DUPLICATE_MODULE)
     );
 }
+
+#[test]
+fn luaurc_preserves_user_settings_and_replaces_managed_aliases() {
+    let dir = TempDir::new("luaurc-preserve-settings");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"luaurc-merge\"\n",
+    );
+    write_file(
+        &dir.path().join(".luaurc"),
+        r#"{
+  "languageMode": "nonstrict",
+  "lint": { "*": true, "LocalUnused": false },
+  "globals": ["CUSTOM_GLOBAL"],
+  "aliases": {
+    "stale": "./old"
+  }
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/.luaurc"),
+        r#"{
+  "lint": { "GlobalUsedAsLocal": false }
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/Shop.luau"),
+        "--!strict\nreturn {}\n",
+    );
+
+    let first = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!first.diagnostics.has_errors(), "{:?}", first.diagnostics);
+
+    // Root `.luaurc` preserves user settings & explicit `languageMode`, replaces `aliases`.
+    let root_luaurc: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(".luaurc")).unwrap()).unwrap();
+    assert_eq!(root_luaurc["languageMode"], "nonstrict");
+    assert_eq!(root_luaurc["lint"]["*"], true);
+    assert_eq!(root_luaurc["lint"]["LocalUnused"], false);
+    assert_eq!(root_luaurc["globals"][0], "CUSTOM_GLOBAL");
+    assert_eq!(root_luaurc["aliases"]["server"], "./src/server");
+    assert!(root_luaurc["aliases"].get("stale").is_none());
+
+    // Realm `.luaurc` preserves user lint settings alongside managed `@rogrid` alias.
+    let server_luaurc_path = dir.path().join("src/server/.luaurc");
+    let server_luaurc: Value =
+        serde_json::from_str(&fs::read_to_string(&server_luaurc_path).unwrap()).unwrap();
+    assert_eq!(server_luaurc["lint"]["GlobalUsedAsLocal"], false);
+    assert!(server_luaurc["aliases"]["rogrid"].is_string());
+
+    // Removing the last server module strips `aliases` from `src/server/.luaurc`
+    // without deleting the user's lint settings.
+    fs::remove_file(dir.path().join("src/server/Shop.luau")).unwrap();
+    let second = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!second.diagnostics.has_errors(), "{:?}", second.diagnostics);
+    assert!(server_luaurc_path.is_file());
+    let cleaned_server_luaurc: Value =
+        serde_json::from_str(&fs::read_to_string(&server_luaurc_path).unwrap()).unwrap();
+    assert_eq!(cleaned_server_luaurc["lint"]["GlobalUsedAsLocal"], false);
+    assert!(cleaned_server_luaurc.get("aliases").is_none());
+}
+
+#[test]
+fn invalid_luaurc_reports_diagnostic_and_does_not_overwrite_file() {
+    let dir = TempDir::new("luaurc-invalid");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"bad-luaurc\"\n",
+    );
+    let broken_root = "{ \"lint\": ";
+    write_file(&dir.path().join(".luaurc"), broken_root);
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert!(out.diagnostics.has_errors());
+    assert!(
+        out.diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_IMPORT_INVALID_LUAURC)
+    );
+    assert!(out.emit_summary.is_none());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".luaurc")).unwrap(),
+        broken_root
+    );
+
+    // Non-object JSON (e.g. an array) is also rejected cleanly.
+    let array_root = "[]\n";
+    write_file(&dir.path().join(".luaurc"), array_root);
+    let out_array = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(out_array.diagnostics.has_errors());
+    assert!(
+        out_array
+            .diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_IMPORT_INVALID_LUAURC)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".luaurc")).unwrap(),
+        array_root
+    );
+}

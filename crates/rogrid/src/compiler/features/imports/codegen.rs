@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -7,12 +9,14 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::imports::ir::ImportsIr;
 use crate::compiler::features::imports::rewrite::{TextEdit, apply_edits, format_roblox_require};
 use crate::compiler::ir::{EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm, Scope};
-use crate::compiler::layout::{path_segments, realm_rogrid_dir, service_subpath};
+use crate::compiler::layout::{
+    display_forward_slashes, path_segments, realm_rogrid_dir, service_subpath,
+};
 use crate::compiler::resolve::ResolvedTarget;
 use crate::constants;
 
-pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mut Diagnostics) {
-    emit_luaurc(project, emit_plan);
+pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {
+    emit_luaurc(project, emit_plan, diagnostics);
 
     let imports_ir = project.features.get::<ImportsIr>();
 
@@ -28,7 +32,7 @@ pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mu
     }
 }
 
-fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan) {
+fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
 
     let root_code = project
@@ -55,18 +59,25 @@ fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan) {
         aliases.insert(alias.clone(), format_luaurc_path(target_path));
     }
 
-    let luaurc = json!({
-        "languageMode": constants::LUAU_LANGUAGE_MODE,
-        "aliases": aliases,
-    });
+    let root_luaurc = Path::new(constants::LUAURC_FILE_NAME);
+    if let Some(serialized) = build_luaurc_contents(
+        project,
+        root_luaurc,
+        aliases,
+        Some(constants::LUAU_LANGUAGE_MODE),
+        diagnostics,
+    ) {
+        emit_plan.insert(root_luaurc, serialized);
+    }
 
-    let serialized = serde_json::to_string_pretty(&luaurc).expect("serialize .luaurc") + "\n";
-    emit_plan.insert(constants::LUAURC_FILE_NAME, serialized);
-
-    emit_realm_luaurcs(project, emit_plan);
+    emit_realm_luaurcs(project, emit_plan, diagnostics);
 }
 
-fn emit_realm_luaurcs(project: &ProjectIr, emit_plan: &mut EmitPlan) {
+fn emit_realm_luaurcs(
+    project: &ProjectIr,
+    emit_plan: &mut EmitPlan,
+    diagnostics: &mut Diagnostics,
+) {
     if project.realm_luaurc_aliases.is_empty() {
         return;
     }
@@ -99,13 +110,83 @@ fn emit_realm_luaurcs(project: &ProjectIr, emit_plan: &mut EmitPlan) {
             aliases.insert(alias, format_relative_luaurc_path(&realm_dir, &target));
         }
 
-        let luaurc = json!({
-            "aliases": aliases,
-        });
-        let serialized =
-            serde_json::to_string_pretty(&luaurc).expect("serialize realm .luaurc") + "\n";
-        emit_plan.insert(realm_dir.join(constants::LUAURC_FILE_NAME), serialized);
+        let realm_luaurc = realm_dir.join(constants::LUAURC_FILE_NAME);
+        if let Some(serialized) =
+            build_luaurc_contents(project, &realm_luaurc, aliases, None, diagnostics)
+        {
+            emit_plan.insert(realm_luaurc, serialized);
+        }
     }
+}
+
+/// Merges RoGrid's managed `"aliases"` (and optional default `"languageMode"`) into
+/// an existing `.luaurc` while preserving all other user-configured Luau settings
+/// (`lint`, `lintErrors`, `globals`, explicit `languageMode`, etc.).
+fn build_luaurc_contents(
+    project: &ProjectIr,
+    rel_path: &Path,
+    aliases: BTreeMap<String, String>,
+    default_language_mode: Option<&str>,
+    diagnostics: &mut Diagnostics,
+) -> Option<String> {
+    let full_path = project.root_dir.join(rel_path);
+    let mut obj = match fs::read_to_string(&full_path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                diagnostics.error(
+                    constants::DIAG_IMPORT_INVALID_LUAURC,
+                    format!(
+                        "`{}` must contain a JSON object",
+                        display_forward_slashes(rel_path)
+                    ),
+                    Some(rel_path.to_path_buf()),
+                    None,
+                );
+                return None;
+            }
+            Err(err) => {
+                diagnostics.error(
+                    constants::DIAG_IMPORT_INVALID_LUAURC,
+                    format!(
+                        "failed to parse `{}` as JSON: {err}",
+                        display_forward_slashes(rel_path)
+                    ),
+                    Some(rel_path.to_path_buf()),
+                    None,
+                );
+                return None;
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Map::new(),
+        Err(err) => {
+            diagnostics.error(
+                constants::DIAG_IMPORT_INVALID_LUAURC,
+                format!(
+                    "failed to read `{}`: {err}",
+                    display_forward_slashes(rel_path)
+                ),
+                Some(rel_path.to_path_buf()),
+                None,
+            );
+            return None;
+        }
+    };
+
+    if let Some(language_mode) = default_language_mode {
+        obj.entry("languageMode".to_string())
+            .or_insert_with(|| Value::String(language_mode.to_string()));
+    }
+
+    let aliases_map: Map<String, Value> = aliases
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    obj.insert("aliases".to_string(), Value::Object(aliases_map));
+
+    let serialized =
+        serde_json::to_string_pretty(&Value::Object(obj)).expect("serialize .luaurc") + "\n";
+    Some(serialized)
 }
 
 fn format_relative_luaurc_path(from_dir: &Path, to_path: &Path) -> String {

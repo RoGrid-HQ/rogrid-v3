@@ -98,11 +98,14 @@ pub const DIAG_IMPORT_NOT_FOUND: &str = "import/not-found";
 pub const DIAG_IMPORT_CROSS_REALM: &str = "import/cross-realm";
 pub const DIAG_IMPORT_CROSS_PLACE: &str = "import/cross-place";
 pub const DIAG_IMPORT_DUPLICATE_MODULE: &str = "import/duplicate-module";
+pub const DIAG_IMPORT_INVALID_LUAURC: &str = "import/invalid-luaurc";
 
-/// Shared RoGrid framework constants (virtual namespace, stubs, and Roblox container).
+/// Shared RoGrid framework constants (virtual namespace, stubs, boot files, and Roblox container).
 pub const ALIAS_ROGRID: &str = "rogrid";
 pub const STUBS_DIR_NAME: &str = "stubs";
 pub const ROBLOX_REMOTES_FOLDER: &str = "RoGridRemotes";
+pub const GENERATED_SERVER_BOOT_FILE: &str = "_Boot.server.luau";
+pub const GENERATED_CLIENT_BOOT_FILE: &str = "_Boot.client.luau";
 
 /// Networking feature constants (aliases, method names, generated paths, diagnostics).
 pub const ALIAS_NET: &str = "net";
@@ -113,8 +116,6 @@ pub const NET_OPT_AWAIT: &str = "await";
 pub const NET_OPT_CHECK: &str = "check";
 pub const GENERATED_RUNTIME_MODULE: &str = "_Runtime";
 pub const GENERATED_NET_DIR: &str = "_Net";
-pub const GENERATED_SERVER_BOOT_FILE: &str = "_Boot.server.luau";
-pub const GENERATED_CLIENT_BOOT_FILE: &str = "_Boot.client.luau";
 
 pub const DIAG_NET_INVALID_REMOTE: &str = "net/invalid-remote";
 pub const DIAG_NET_INVALID_OPTION: &str = "net/invalid-option";
@@ -126,6 +127,7 @@ pub const DIAG_NET_MISSING_TYPE: &str = "net/missing-type";
 pub const DIAG_NET_UNSUPPORTED_TYPE: &str = "net/unsupported-type";
 pub const DIAG_NET_INVALID_REALM: &str = "net/invalid-realm";
 pub const DIAG_NET_DUPLICATE_ENDPOINT: &str = "net/duplicate-endpoint";
+pub const DIAG_NET_UNEXPORTED_REMOTE: &str = "net/unexported-remote";
 
 /// State feature constants (specifier, method names, options, generated paths, diagnostics).
 pub const ALIAS_STATE_MODULE: &str = "state";
@@ -149,8 +151,6 @@ pub const STATE_RESERVED_NAMES: &[&str] = &[
 pub const STATE_INTERNAL_START_SERVER: &str = "_rogridStartServer";
 pub const STATE_INTERNAL_START_CLIENT: &str = "_rogridStartClient";
 pub const GENERATED_STATE_RUNTIME_MODULE: &str = "_StateRuntime";
-pub const GENERATED_STATE_SERVER_BOOT_FILE: &str = "_StateBoot.server.luau";
-pub const GENERATED_STATE_CLIENT_BOOT_FILE: &str = "_StateBoot.client.luau";
 pub const ROBLOX_STATE_REMOTE: &str = "RoGridState";
 
 pub const DIAG_STATE_INVALID_REALM: &str = "state/invalid-realm";

@@ -1,0 +1,543 @@
+-- Test-only Lune harness that executes RoGrid's unmodified compiled Luau output
+-- across a simulated Server and multiple Clients with deterministic Heartbeat/defer control.
+
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+
+local Harness = {}
+
+local function createSignal()
+	local listeners = {}
+	return {
+		Connect = function(_self, fn)
+			local conn = { _fn = fn, Connected = true }
+			table.insert(listeners, conn)
+			function conn:Disconnect()
+				self.Connected = false
+			end
+			return conn
+		end,
+		_fire = function(self, ...)
+			local snapshot = table.clone(listeners)
+			for _, conn in snapshot do
+				if conn.Connected then
+					conn._fn(...)
+				end
+			end
+		end,
+	}
+end
+
+local CLASS_PARENTS = {
+	Folder = "Instance",
+	ModuleScript = "Instance",
+	Script = "Instance",
+	LocalScript = "Instance",
+	BaseRemoteEvent = "Instance",
+	RemoteEvent = "BaseRemoteEvent",
+	UnreliableRemoteEvent = "BaseRemoteEvent",
+	RemoteFunction = "Instance",
+	Player = "Instance",
+	Team = "Instance",
+	BasePart = "Instance",
+	Part = "BasePart",
+}
+
+local function isA(className, query)
+	local current = className
+	while current ~= nil do
+		if current == query then
+			return true
+		end
+		current = CLASS_PARENTS[current]
+	end
+	return false
+end
+
+local INSTANCE_TAG = newproxy(false)
+
+local function makeInstance(className, name)
+	local children = {}
+	local props = {
+		ClassName = className,
+		Name = name or className,
+		Parent = nil,
+		[INSTANCE_TAG] = true,
+	}
+
+	local obj
+	local mt = {
+		__index = function(_self, key)
+			if key == "IsA" then
+				return function(_s, query)
+					return isA(props.ClassName, query)
+				end
+			elseif key == "FindFirstChild" then
+				return function(_s, childName)
+					return children[childName]
+				end
+			elseif key == "WaitForChild" then
+				return function(_s, childName)
+					local child = children[childName]
+					if child == nil then
+						error("Mock WaitForChild missing: " .. tostring(props.Name) .. "." .. tostring(childName))
+					end
+					return child
+				end
+			elseif key == "GetChildren" then
+				return function(_s)
+					local list = {}
+					for _, child in children do
+						table.insert(list, child)
+					end
+					return list
+				end
+			elseif props[key] ~= nil then
+				return props[key]
+			else
+				return children[key]
+			end
+		end,
+		__newindex = function(_self, key, value)
+			if key == "Parent" then
+				local oldParent = props.Parent
+				if oldParent ~= nil then
+					local oldChildren = rawget(oldParent, "_children")
+					if oldChildren and oldChildren[props.Name] == obj then
+						oldChildren[props.Name] = nil
+					end
+				end
+				props.Parent = value
+				if value ~= nil then
+					local newChildren = rawget(value, "_children")
+					if newChildren then
+						newChildren[props.Name] = obj
+					end
+				end
+			elseif key == "Name" then
+				local oldName = props.Name
+				local parent = props.Parent
+				if parent ~= nil then
+					local parentChildren = rawget(parent, "_children")
+					if parentChildren and parentChildren[oldName] == obj then
+						parentChildren[oldName] = nil
+					end
+				end
+				props.Name = value
+				if parent ~= nil then
+					local parentChildren = rawget(parent, "_children")
+					if parentChildren then
+						parentChildren[value] = obj
+					end
+				end
+			else
+				props[key] = value
+			end
+		end,
+	}
+
+	obj = setmetatable({ _children = children, _props = props }, mt)
+	return obj
+end
+
+local function maketypeof(origTypeof)
+	return function(value)
+		if type(value) == "table" and value[INSTANCE_TAG] == true then
+			return "Instance"
+		end
+		return origTypeof(value)
+	end
+end
+
+local function stripExtension(fileName)
+	if string.sub(fileName, -12) == ".server.luau" then
+		return string.sub(fileName, 1, -13), "Script"
+	elseif string.sub(fileName, -12) == ".client.luau" then
+		return string.sub(fileName, 1, -13), "LocalScript"
+	elseif string.sub(fileName, -5) == ".luau" then
+		return string.sub(fileName, 1, -6), "ModuleScript"
+	end
+	return nil, nil
+end
+
+local function mountDirectory(dirPath, parentInst)
+	if not fs.isDir(dirPath) then
+		return
+	end
+	local entries = fs.readDir(dirPath)
+	table.sort(entries)
+
+	for _, entry in entries do
+		local full = dirPath .. "/" .. entry
+		if fs.isDir(full) then
+			local initFile = full .. "/init.luau"
+			local node
+			if fs.isFile(initFile) then
+				node = makeInstance("ModuleScript", entry)
+				node._sourcePath = initFile
+			else
+				node = makeInstance("Folder", entry)
+			end
+			node.Parent = parentInst
+			mountDirectory(full, node)
+		elseif fs.isFile(full) and entry ~= "init.luau" then
+			local instName, className = stripExtension(entry)
+			if instName ~= nil then
+				local node = makeInstance(className, instName)
+				node._sourcePath = full
+				node.Parent = parentInst
+			end
+		end
+	end
+end
+
+function Harness.new(outDir)
+	local origTypeof = typeof
+	local mockTypeof = maketypeof(origTypeof)
+
+	local services = {
+		ServerScriptService = makeInstance("Folder", "ServerScriptService"),
+		ReplicatedStorage = makeInstance("Folder", "ReplicatedStorage"),
+		StarterPlayer = makeInstance("Folder", "StarterPlayer"),
+		ReplicatedFirst = makeInstance("Folder", "ReplicatedFirst"),
+	}
+	local starterPlayerScripts = makeInstance("Folder", "StarterPlayerScripts")
+	starterPlayerScripts.Parent = services.StarterPlayer
+
+	mountDirectory(outDir .. "/ServerScriptService", services.ServerScriptService)
+	mountDirectory(outDir .. "/ReplicatedStorage", services.ReplicatedStorage)
+	mountDirectory(outDir .. "/StarterPlayer/StarterPlayerScripts", starterPlayerScripts)
+	mountDirectory(outDir .. "/ReplicatedFirst", services.ReplicatedFirst)
+
+	local playersList = {}
+	local serverPlayerAdded = createSignal()
+	local serverPlayerRemoving = createSignal()
+	local serverHeartbeat = createSignal()
+	local clientEnvs = {}
+	local deferredQueue = {}
+
+	local function createRemoteInstance(className)
+		local inst = makeInstance(className, className)
+		if className == "RemoteEvent" or className == "UnreliableRemoteEvent" then
+			inst.OnServerEvent = createSignal()
+			inst._clientSignals = {}
+
+			function inst:_clientSignalFor(player)
+				local sig = inst._clientSignals[player]
+				if sig == nil then
+					sig = createSignal()
+					inst._clientSignals[player] = sig
+				end
+				return sig
+			end
+
+			function inst:FireClient(target, ...)
+				local sig = inst._clientSignals[target]
+				if sig ~= nil then
+					sig:_fire(...)
+				end
+			end
+
+			function inst:FireAllClients(...)
+				for _, player in playersList do
+					local sig = inst._clientSignals[player]
+					if sig ~= nil then
+						sig:_fire(...)
+					end
+				end
+			end
+		elseif className == "RemoteFunction" then
+			inst.OnServerInvoke = nil
+		end
+		return inst
+	end
+
+	local function wrapRemoteForClient(rawRemote, player)
+		if rawRemote:IsA("BaseRemoteEvent") then
+			local proxy = {}
+			return setmetatable(proxy, {
+				__index = function(_self, key)
+					if key == "OnClientEvent" then
+						return rawRemote:_clientSignalFor(player)
+					elseif key == "FireServer" then
+						return function(_s, ...)
+							rawRemote.OnServerEvent:_fire(player, ...)
+						end
+					elseif key == "IsA" then
+						return function(_s, query)
+							return rawRemote:IsA(query)
+						end
+					elseif key == INSTANCE_TAG then
+						return true
+					else
+						return rawRemote[key]
+					end
+				end,
+			})
+		elseif rawRemote:IsA("RemoteFunction") then
+			local proxy = {}
+			return setmetatable(proxy, {
+				__index = function(_self, key)
+					if key == "InvokeServer" then
+						return function(_s, ...)
+							if rawRemote.OnServerInvoke == nil then
+								error("No OnServerInvoke bound for " .. tostring(rawRemote.Name))
+							end
+							return rawRemote.OnServerInvoke(player, ...)
+						end
+					elseif key == "IsA" then
+						return function(_s, query)
+							return rawRemote:IsA(query)
+						end
+					elseif key == INSTANCE_TAG then
+						return true
+					else
+						return rawRemote[key]
+					end
+				end,
+			})
+		end
+		return rawRemote
+	end
+
+	local function wrapFolderForClient(rawFolder, player)
+		return setmetatable({}, {
+			__index = function(_self, key)
+				if key == "FindFirstChild" then
+					return function(_s, name)
+						local child = rawFolder:FindFirstChild(name)
+						return if child ~= nil then wrapRemoteForClient(child, player) else nil
+					end
+				elseif key == "WaitForChild" then
+					return function(_s, name)
+						return wrapRemoteForClient(rawFolder:WaitForChild(name), player)
+					end
+				elseif key == "IsA" then
+					return function(_s, query)
+						return rawFolder:IsA(query)
+					end
+				elseif key == INSTANCE_TAG then
+					return true
+				else
+					local val = rawFolder[key]
+					if val ~= nil then
+						return wrapRemoteForClient(val, player)
+					end
+					return nil
+				end
+			end,
+		})
+	end
+
+	local function makeRealm(isServer, localPlayer)
+		local moduleCache = {}
+		local clientPlayerRemoving = if isServer then nil else createSignal()
+
+		local playersService = {
+			LocalPlayer = localPlayer,
+			PlayerAdded = if isServer then serverPlayerAdded else createSignal(),
+			PlayerRemoving = if isServer then serverPlayerRemoving else clientPlayerRemoving,
+			GetPlayers = function(_self)
+				return table.clone(playersList)
+			end,
+		}
+
+		local runService = {
+			IsServer = function(_self)
+				return isServer
+			end,
+			IsClient = function(_self)
+				return not isServer
+			end,
+			Heartbeat = if isServer then serverHeartbeat else createSignal(),
+		}
+
+		local replicatedStorageView = if isServer
+			then services.ReplicatedStorage
+			else setmetatable({}, {
+				__index = function(_self, key)
+					if key == "FindFirstChild" then
+						return function(_s, name)
+							local child = services.ReplicatedStorage:FindFirstChild(name)
+							if child ~= nil and name == "RoGridRemotes" then
+								return wrapFolderForClient(child, localPlayer)
+							end
+							return child
+						end
+					elseif key == "WaitForChild" then
+						return function(_s, name)
+							local child = services.ReplicatedStorage:WaitForChild(name)
+							if name == "RoGridRemotes" then
+								return wrapFolderForClient(child, localPlayer)
+							end
+							return child
+						end
+					elseif key == INSTANCE_TAG then
+						return true
+					else
+						return services.ReplicatedStorage[key]
+					end
+				end,
+			})
+
+		local mockGame = {
+			GetService = function(_self, name)
+				if name == "Players" then
+					return playersService
+				elseif name == "RunService" then
+					return runService
+				elseif name == "ReplicatedStorage" then
+					return replicatedStorageView
+				elseif services[name] ~= nil then
+					return services[name]
+				end
+				error("Unsupported mock service: " .. tostring(name))
+			end,
+		}
+
+		local mockInstance = {
+			new = function(className)
+				if className == "RemoteEvent" or className == "UnreliableRemoteEvent" or className == "RemoteFunction" then
+					return createRemoteInstance(className)
+				end
+				return makeInstance(className, className)
+			end,
+		}
+
+		local mockTask = {
+			defer = function(fn, ...)
+				local args = table.pack(...)
+				table.insert(deferredQueue, function()
+					fn(table.unpack(args, 1, args.n))
+				end)
+			end,
+			spawn = function(fn, ...)
+				fn(...)
+			end,
+		}
+
+		local loadScript
+
+		local function resolveRelative(callerInst, relPath)
+			local base = callerInst.Parent
+			if callerInst._sourcePath and string.sub(callerInst._sourcePath, -10) == "/init.luau" then
+				base = callerInst
+			end
+
+			local rest = relPath
+			if string.sub(rest, 1, 2) == "./" then
+				rest = string.sub(rest, 3)
+			elseif string.sub(rest, 1, 6) == "@self/" then
+				base = callerInst
+				rest = string.sub(rest, 7)
+			end
+
+			local current = base
+			for seg in string.gmatch(rest, "[^/]+") do
+				if seg == ".." then
+					current = current.Parent
+				elseif seg ~= "." then
+					current = current:FindFirstChild(seg)
+				end
+				assert(current ~= nil, "Could not resolve relative require `" .. relPath .. "` from " .. tostring(callerInst.Name))
+			end
+			return current
+		end
+
+		loadScript = function(inst)
+			if moduleCache[inst] ~= nil then
+				return moduleCache[inst].value
+			end
+			assert(inst._sourcePath ~= nil, "Instance has no Luau source: " .. tostring(inst.Name))
+			local source = fs.readFile(inst._sourcePath)
+
+			local env = setmetatable({
+				game = mockGame,
+				script = inst,
+				Instance = mockInstance,
+				typeof = mockTypeof,
+				task = mockTask,
+				require = function(target)
+					if type(target) == "string" then
+						return loadScript(resolveRelative(inst, target))
+					end
+					return loadScript(target)
+				end,
+			}, { __index = _G })
+
+			local chunk = luau.load(source, {
+				debugName = inst._sourcePath,
+				environment = env,
+			})
+			local result = chunk()
+			moduleCache[inst] = { value = result }
+			return result
+		end
+
+		return {
+			require = loadScript,
+			game = mockGame,
+			playerRemoving = clientPlayerRemoving,
+		}
+	end
+
+	local server = makeRealm(true, nil)
+
+	local world = {
+		server = server,
+		services = services,
+	}
+
+	function world.makeTeam(name)
+		local team = makeInstance("Team", name)
+		return team
+	end
+
+	function world.addPlayer(name, team)
+		local player = makeInstance("Player", name)
+		player.Parent = services.ReplicatedStorage -- live parent so `player.Parent ~= nil`
+		player.Team = team
+		player.Neutral = (team == nil)
+		table.insert(playersList, player)
+
+		local client = makeRealm(false, player)
+		clientEnvs[player] = client
+		serverPlayerAdded:_fire(player)
+		return player, client
+	end
+
+	function world.removePlayer(player)
+		for i, p in playersList do
+			if p == player then
+				table.remove(playersList, i)
+				break
+			end
+		end
+		serverPlayerRemoving:_fire(player)
+		for otherPlayer, client in clientEnvs do
+			if otherPlayer ~= player and client.playerRemoving ~= nil then
+				client.playerRemoving:_fire(player)
+			end
+		end
+		player.Parent = nil
+		clientEnvs[player] = nil
+	end
+
+	function world.stepHeartbeat()
+		serverHeartbeat:_fire(1 / 60)
+	end
+
+	function world.flushDeferred()
+		while #deferredQueue > 0 do
+			local batch = deferredQueue
+			deferredQueue = {}
+			for _, fn in batch do
+				fn()
+			end
+		end
+	end
+
+	return world
+end
+
+return Harness
