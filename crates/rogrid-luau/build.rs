@@ -47,19 +47,19 @@ fn main() {
 
     let bridge_cpp = manifest_dir.join("cpp/bridge.cpp");
     let bridge_h = manifest_dir.join("cpp/bridge.h");
-    let ast_json_cpp = manifest_dir.join("cpp/ast_json.cpp");
-    let ast_json_h = manifest_dir.join("cpp/ast_json.h");
+    let ast_bin_cpp = manifest_dir.join("cpp/ast_bin.cpp");
+    let ast_bin_h = manifest_dir.join("cpp/ast_bin.h");
     println!("cargo:rerun-if-changed={}", bridge_cpp.display());
     println!("cargo:rerun-if-changed={}", bridge_h.display());
-    println!("cargo:rerun-if-changed={}", ast_json_cpp.display());
-    println!("cargo:rerun-if-changed={}", ast_json_h.display());
+    println!("cargo:rerun-if-changed={}", ast_bin_cpp.display());
+    println!("cargo:rerun-if-changed={}", ast_bin_h.display());
 
     let mut bridge_build = cc::Build::new();
     bridge_build
         .cpp(true)
         .include(manifest_dir.join("cpp"))
         .file(bridge_cpp)
-        .file(ast_json_cpp);
+        .file(ast_bin_cpp);
 
     if cfg!(target_env = "msvc") {
         bridge_build

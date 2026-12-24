@@ -1,5 +1,5 @@
 #include "bridge.h"
-#include "ast_json.h"
+#include "ast_bin.h"
 
 #include "Luau/Allocator.h"
 #include "Luau/Ast.h"
@@ -7,8 +7,9 @@
 #include "Luau/ParseOptions.h"
 #include "Luau/Parser.h"
 
+#include <cstdint>
 #include <cstring>
-#include <string>
+#include <vector>
 
 namespace
 {
@@ -16,7 +17,7 @@ namespace
 struct OwnedParseResult
 {
     RoGridLuauParseResult ffi{};
-    std::string json;
+    std::vector<uint8_t> data;
 };
 
 } // namespace
@@ -53,9 +54,9 @@ extern "C" RoGridLuauParseResult* rogrid_luau_parse(const char* source_ptr, size
 
     Luau::ParseResult result = Luau::Parser::parse(safePtr, source_len, names, allocator, options);
 
-    owned->json = rogrid_luau::serializeParseResultJson(result);
-    owned->ffi.json_ptr = owned->json.data();
-    owned->ffi.json_len = owned->json.size();
+    owned->data = rogrid_luau::serializeParseResultBin(result);
+    owned->ffi.data_ptr = owned->data.empty() ? nullptr : owned->data.data();
+    owned->ffi.data_len = owned->data.size();
 
     return &owned->ffi;
 }

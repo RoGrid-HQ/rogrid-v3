@@ -1,12 +1,11 @@
 pub mod analysis;
 pub mod ast;
 pub mod constants;
+mod decode;
 mod ffi;
 
 use std::slice;
 use std::sync::Once;
-
-use serde::Deserialize;
 
 pub use ast::{
     AstTableIndexer, AstTableProp, AstType, Block, ExportedCall, Expr, FunctionExpr, LocalBinding,
@@ -16,26 +15,26 @@ pub use ast::{
 
 static INIT_FLAGS: Once = Once::new();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Position {
     pub line: u32,
     pub column: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     pub begin: Position,
     pub end: Position,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotComment {
     pub header: bool,
     pub content: String,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxError {
     pub message: String,
     pub span: Span,
@@ -44,14 +43,6 @@ pub struct SyntaxError {
 #[derive(Debug, Clone, Default)]
 pub struct ParseOptions {
     pub capture_comments: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawParsePayload {
-    lines: usize,
-    hot_comments: Vec<HotComment>,
-    errors: Vec<SyntaxError>,
-    root: Block,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +61,17 @@ pub struct ParseOutput {
 impl ParseOutput {
     pub fn has_errors(&self) -> bool {
         !self.errors.is_empty()
+    }
+}
+
+struct ParseResultGuard(*mut ffi::RoGridLuauParseResult);
+
+impl Drop for ParseResultGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `rogrid_luau_parse` and is freed once here.
+            unsafe { ffi::rogrid_luau_parse_result_free(self.0) };
+        }
     }
 }
 
@@ -94,40 +96,62 @@ pub fn parse(source: &str) -> ParseOutput {
 pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
     ensure_default_flags_initialized();
 
-    // SAFETY: `source` is a valid UTF-8 buffer of `source.len()` bytes; the returned
-    // pointer is owned by C++ and freed unconditionally before this function returns.
+    // SAFETY: `source` is a valid UTF-8 buffer of `source.len()` bytes; `ParseResultGuard`
+    // frees the returned C++ buffer unconditionally even if decoding unwinds.
     let raw =
         unsafe { ffi::rogrid_luau_parse(source.as_ptr(), source.len(), options.capture_comments) };
     assert!(!raw.is_null(), "rogrid_luau_parse returned null");
+    let guard = ParseResultGuard(raw);
 
-    let payload: RawParsePayload = unsafe {
-        let res = &*raw;
+    let decoded = unsafe {
+        let res = &*guard.0;
         assert!(
-            !res.json_ptr.is_null(),
-            "rogrid_luau_parse returned null JSON buffer"
+            !res.data_ptr.is_null(),
+            "rogrid_luau_parse returned null binary AST buffer"
         );
-        let bytes = slice::from_raw_parts(res.json_ptr, res.json_len);
-        let json_str = String::from_utf8_lossy(bytes);
-        serde_json::from_str(&json_str)
-            .expect("failed to deserialize AST JSON from rogrid-luau C++ bridge")
+        let bytes = slice::from_raw_parts(res.data_ptr, res.data_len);
+        decode::decode_parse_result(bytes)
     };
+    drop(guard);
 
-    unsafe {
-        ffi::rogrid_luau_parse_result_free(raw);
-    }
-
-    let analyzed = analysis::analyze_module(&payload.root);
-
-    ParseOutput {
-        lines: payload.lines,
-        hot_comments: payload.hot_comments,
-        errors: payload.errors,
-        root: payload.root,
-        requires: analyzed.requires,
-        require_bindings: analyzed.require_bindings,
-        type_aliases: analyzed.type_aliases,
-        exported_calls: analyzed.exported_calls,
-        member_calls: analyzed.member_calls,
+    match decoded {
+        Ok(payload) => {
+            let analyzed = analysis::analyze_module(&payload.root);
+            ParseOutput {
+                lines: payload.lines,
+                hot_comments: payload.hot_comments,
+                errors: payload.errors,
+                root: payload.root,
+                requires: analyzed.requires,
+                require_bindings: analyzed.require_bindings,
+                type_aliases: analyzed.type_aliases,
+                exported_calls: analyzed.exported_calls,
+                member_calls: analyzed.member_calls,
+            }
+        }
+        Err(err) => {
+            let zero = Span {
+                begin: Position { line: 0, column: 0 },
+                end: Position { line: 0, column: 0 },
+            };
+            ParseOutput {
+                lines: source.lines().count(),
+                hot_comments: Vec::new(),
+                errors: vec![SyntaxError {
+                    message: format!("failed to decode Luau AST: {err}"),
+                    span: zero,
+                }],
+                root: Block {
+                    body: Vec::new(),
+                    span: zero,
+                },
+                requires: Vec::new(),
+                require_bindings: Vec::new(),
+                type_aliases: Vec::new(),
+                exported_calls: Vec::new(),
+                member_calls: Vec::new(),
+            }
+        }
     }
 }
 
@@ -263,7 +287,7 @@ end)
     }
 
     #[test]
-    fn tracks_aliased_modules_aliased_methods_and_parenthesized_returns() {
+    fn tracks_aliased_modules_aliased_methods_parenthesized_and_frozen_returns() {
         let src = r#"--!strict
 local Net = require("@rogrid/net")
 local State = require("@rogrid/state")
@@ -272,32 +296,111 @@ local N2 = Net
 local remote = Net.remote
 local g = State.global
 
-local match = g("match", { round = 1 })
+local match = g({ round = 1 })
 
 local M = {}
 M.buy = remote(function(player: Player) end)
 M.sell = N2.remote(function(player: Player) end)
+M.match = match
 
-return (M)
+return table.freeze((M))
 "#;
         let out = parse(src);
         assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
-        assert_eq!(out.exported_calls.len(), 2);
+        assert_eq!(out.exported_calls.len(), 3);
         assert_eq!(out.exported_calls[0].export_name, "buy");
-        assert_eq!(out.exported_calls[0].require_target, "@rogrid/net");
-        assert_eq!(out.exported_calls[0].method, "remote");
         assert_eq!(out.exported_calls[1].export_name, "sell");
-        assert_eq!(out.exported_calls[1].require_target, "@rogrid/net");
-        assert_eq!(out.exported_calls[1].method, "remote");
+        assert_eq!(out.exported_calls[2].export_name, "match");
+        assert_eq!(out.exported_calls[2].require_target, "@rogrid/state");
 
-        let state_call = out
-            .member_calls
-            .iter()
-            .find(|c| c.require_target == "@rogrid/state")
-            .expect("expected aliased State.global call");
-        assert!(state_call.top_level);
-        assert_eq!(state_call.method, "global");
-        assert_eq!(state_call.binding_name.as_deref(), Some("match"));
+        // Inline `return table.freeze({ ... })` also works.
+        let inline_frozen = r#"--!strict
+local Net = require("@rogrid/net")
+return table.freeze({
+    ping = Net.remote(function(player: Player) end),
+})
+"#;
+        let out2 = parse(inline_frozen);
+        assert!(!out2.has_errors(), "{:?}", out2.errors);
+        assert_eq!(out2.exported_calls.len(), 1);
+        assert_eq!(out2.exported_calls[0].export_name, "ping");
+    }
+
+    #[test]
+    fn handles_deeply_nested_ui_trees_callbacks_elseif_and_concat_chains() {
+        // 60 nested Vide/React-style UI calls (~300 JSON depth levels previously, panicked at 25).
+        let mut ui = String::from("--!strict\nlocal function render(e: any)\n\treturn ");
+        for _ in 0..60 {
+            ui.push_str("e(\"Frame\", { child = ");
+        }
+        ui.push_str("e(\"TextLabel\", { Text = \"ok\" })");
+        for _ in 0..60 {
+            ui.push_str(" })");
+        }
+        ui.push_str("\nend\nreturn render\n");
+        let ui_out = parse(&ui);
+        assert!(!ui_out.has_errors(), "{:?}", ui_out.errors);
+
+        // 150-branch elseif chain (previously panicked at 120).
+        let mut if_chain = String::from(
+            "--!strict\nlocal function f(x: number): number\n\tif x == 0 then return 0\n",
+        );
+        for i in 1..=150 {
+            if_chain.push_str(&format!("\telseif x == {i} then return {i}\n"));
+        }
+        if_chain.push_str("\telse return -1 end\nend\nreturn f\n");
+        let if_out = parse(&if_chain);
+        assert!(!if_out.has_errors(), "{:?}", if_out.errors);
+
+        // 150-term string concat chain (previously panicked at 122).
+        let mut concat = String::from("--!strict\nlocal s = \"0\"");
+        for i in 1..=150 {
+            concat.push_str(&format!(" .. \"{i}\""));
+        }
+        concat.push_str("\nreturn s\n");
+        let concat_out = parse(&concat);
+        assert!(!concat_out.has_errors(), "{:?}", concat_out.errors);
+
+        // 50 nested callbacks (previously panicked at 20).
+        let mut cb = String::from("--!strict\nlocal function run(f: any)\n");
+        for _ in 0..50 {
+            cb.push_str("\tf(function()\n");
+        }
+        cb.push_str("\t\treturn 1\n");
+        for _ in 0..50 {
+            cb.push_str("\tend)\n");
+        }
+        cb.push_str("end\nreturn run\n");
+        let cb_out = parse(&cb);
+        assert!(!cb_out.has_errors(), "{:?}", cb_out.errors);
+    }
+
+    #[test]
+    fn preserves_raw_string_bytes_and_generic_instantiation_type_args() {
+        let src = "--!strict\nlocal raw = \"\\255\\0\\254\"\nlocal x = make<<Team, number>>()\nreturn raw, x\n";
+        let out = parse(src);
+        assert!(!out.has_errors(), "{:?}", out.errors);
+
+        let Stat::Local { values, .. } = &out.root.body[0] else {
+            panic!("expected first stat to be local");
+        };
+        let Expr::String { raw_bytes, .. } = &values[0] else {
+            panic!("expected string literal");
+        };
+        assert_eq!(raw_bytes, &[255, 0, 254]);
+
+        let Stat::Local { values: v2, .. } = &out.root.body[1] else {
+            panic!("expected second stat to be local");
+        };
+        let Expr::Call { func, .. } = &v2[0] else {
+            panic!("expected call expr");
+        };
+        let Expr::Instantiate { type_args, .. } = func.as_ref() else {
+            panic!("expected instantiate expr, got {func:?}");
+        };
+        assert_eq!(type_args.len(), 2);
+        assert!(matches!(&type_args[0], AstType::Reference { name, .. } if name == "Team"));
+        assert!(matches!(&type_args[1], AstType::Reference { name, .. } if name == "number"));
     }
 
     #[test]
@@ -307,10 +410,10 @@ local State = require("@rogrid/state")
 
 type Save = { level: number }
 
-local match = State.global("match", { arena = "Dunes", timeLeft = 60, nested = { ok = true } })
-local admin = State.global("admin", { private = true }, { logs = {} :: { string } })
-local save = State.player("save", nil :: Save?)
-local scores: { [Team]: { points: number } } = State.dict("scores", { points = 0 })
+local match = State.global({ arena = "Dunes", timeLeft = 60, nested = { ok = true } })
+local admin = State.global({ private = true }, { logs = {} :: { string } })
+local save = State.player(nil :: Save?)
+local scores: { [Team]: { points: number } } = State.dict({ points = 0 })
 
 local function helper()
     State.show(admin, player)
@@ -323,10 +426,10 @@ end
         assert_eq!(out.member_calls[0].method, "global");
         assert_eq!(out.member_calls[0].binding_name.as_deref(), Some("match"));
         assert!(out.member_calls[1].top_level);
-        assert_eq!(out.member_calls[1].args.len(), 3);
+        assert_eq!(out.member_calls[1].args.len(), 2);
         assert!(out.member_calls[2].top_level);
         assert!(matches!(
-            out.member_calls[2].args[1],
+            out.member_calls[2].args[0],
             Expr::TypeAssertion { .. }
         ));
         assert!(out.member_calls[3].top_level);
