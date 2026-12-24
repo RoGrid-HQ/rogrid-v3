@@ -49,7 +49,46 @@ pub fn emit_stubs(project: &ProjectIr, state_ir: &StateIr, emit_plan: &mut EmitP
 
 fn rogrid_state_types_decl() -> String {
     format!(
-        r#"export type GlobalOptions = {{
+        r#"export type function ReadOnly(ty: type): type
+	local function ro(t: type): type
+		if t:is("union") then
+			local comps = {{}}
+			for _, c in t:components() do
+				table.insert(comps, ro(c))
+			end
+			return types.unionof(table.unpack(comps))
+		end
+		if not t:is("table") or t:indexer() ~= nil then
+			return t
+		end
+		local out = types.newtable()
+		for key, prop in t:properties() do
+			if prop.read then
+				out:setreadproperty(key, ro(prop.read))
+			end
+		end
+		return out
+	end
+	return ro(ty)
+end
+
+export type function Present(ty: type): type
+	if not ty:is("union") then
+		return ty
+	end
+	local comps = {{}}
+	for _, c in ty:components() do
+		if not c:is("nil") then
+			table.insert(comps, c)
+		end
+	end
+	if #comps == 1 then
+		return comps[1]
+	end
+	return types.unionof(table.unpack(comps))
+end
+
+export type GlobalOptions = {{
 	read {private}: boolean?,
 }}
 
@@ -59,6 +98,32 @@ export type PublicOptions = {{
 
 export type ViewerTarget = Player | {{ Player }} | Team
 export type DictKey = string | number | Team
+
+export type Global<T> = {{
+	read get: () -> ReadOnly<T>,
+	read edit: () -> T,
+	read set: (value: T) -> (),
+	read show: (target: ViewerTarget) -> (),
+	read hide: (target: ViewerTarget) -> (),
+}}
+
+export type PlayerState<T> = {{
+	read get: (player: Player) -> ReadOnly<T>,
+	read edit: (player: Player) -> Present<T>,
+	read set: (player: Player, value: T) -> (),
+	read all: () -> {{ [Player]: ReadOnly<T> }},
+}}
+
+export type Dict<K, V> = {{
+	read get: (key: K) -> ReadOnly<V>?,
+	read edit: (key: K) -> V,
+	read set: (key: K, value: V) -> (),
+	read remove: (key: K) -> (),
+	read clear: () -> (),
+	read all: () -> {{ [K]: ReadOnly<V> }},
+	read show: (key: K, target: ViewerTarget) -> (),
+	read hide: (key: K, target: ViewerTarget) -> (),
+}}
 
 export type WatchConnection = {{
 	read Connected: boolean,
@@ -70,22 +135,6 @@ export type WatchConnection = {{
     )
 }
 
-fn global_signature() -> &'static str {
-    "(<T>(initial: T) -> T)\n\t\t& (<T>(options: GlobalOptions, initial: T) -> T)"
-}
-
-fn player_signature() -> &'static str {
-    "(<T>(initial: T) -> { [Player]: T })\n\t\t& (<T>(options: PublicOptions, initial: T) -> { [Player]: T })"
-}
-
-fn dict_signature() -> &'static str {
-    "(<V>(initial: V) -> { [string]: V })\n\t\t& (<V>(options: PublicOptions, initial: V) -> { [string]: V })\n\t\t& (<V>(initial: V) -> { [number]: V })\n\t\t& (<V>(options: PublicOptions, initial: V) -> { [number]: V })\n\t\t& (<V>(initial: V) -> { [Team]: V })\n\t\t& (<V>(options: PublicOptions, initial: V) -> { [Team]: V })"
-}
-
-fn show_hide_signature() -> &'static str {
-    "((store: unknown, target: ViewerTarget) -> ())\n\t\t& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())"
-}
-
 fn watch_signature() -> &'static str {
     "((effect: () -> (() -> ())?) -> WatchConnection)\n\t\t& ((effect: () -> ()) -> WatchConnection)"
 }
@@ -94,23 +143,15 @@ fn build_rogrid_state_stub() -> String {
     let types_decl = rogrid_state_types_decl();
     format!(
         r#"{header}{types_decl}
-local function {global}<T>(first: T | GlobalOptions, second: T?): T
+local function {global}<T>(initial: T, options: GlobalOptions?): Global<T>
 	error("RoGrid editor stub: cannot execute directly")
 end
 
-local function {player}<T>(first: T | PublicOptions, second: T?): {{ [Player]: T }}
+local function {player}<T>(initial: T, options: PublicOptions?): PlayerState<T>
 	error("RoGrid editor stub: cannot execute directly")
 end
 
-local function {dict}<V>(first: V | PublicOptions, second: V?): {{ [string]: V }}
-	error("RoGrid editor stub: cannot execute directly")
-end
-
-local function {show}(store: unknown, second: ViewerTarget | DictKey, third: ViewerTarget?): ()
-	error("RoGrid editor stub: cannot execute directly")
-end
-
-local function {hide}(store: unknown, second: ViewerTarget | DictKey, third: ViewerTarget?): ()
+local function {dict}<K, V>(initial: {{ [K]: V }}, options: PublicOptions?): Dict<K, V>
 	error("RoGrid editor stub: cannot execute directly")
 end
 
@@ -119,11 +160,9 @@ local function {watch}(effect: () -> (() -> ())?): WatchConnection
 end
 
 return {{
-	{global} = ({global} :: unknown) :: {global_sig},
-	{player} = ({player} :: unknown) :: {player_sig},
-	{dict} = ({dict} :: unknown) :: {dict_sig},
-	{show} = ({show} :: unknown) :: {show_sig},
-	{hide} = ({hide} :: unknown) :: {show_sig},
+	{global} = {global},
+	{player} = {player},
+	{dict} = {dict},
 	{watch} = ({watch} :: unknown) :: {watch_sig},
 }}
 "#,
@@ -131,13 +170,7 @@ return {{
         global = constants::STATE_METHOD_GLOBAL,
         player = constants::STATE_METHOD_PLAYER,
         dict = constants::STATE_METHOD_DICT,
-        show = constants::STATE_METHOD_SHOW,
-        hide = constants::STATE_METHOD_HIDE,
         watch = constants::STATE_METHOD_WATCH,
-        global_sig = global_signature(),
-        player_sig = player_signature(),
-        dict_sig = dict_signature(),
-        show_sig = show_hide_signature(),
         watch_sig = watch_signature(),
     )
 }
@@ -183,13 +216,13 @@ fn render_client_state_type(decl: &StateDeclIr) -> Option<String> {
                 } else {
                     value_type
                 };
-                format!("{{ read [Player]: {} }}?", row_ty.to_readonly_luau_type())
+                format!("{{ [Player]: {} }}?", row_ty.to_readonly_luau_type())
             }
         },
         StateKind::Dict => {
             let key_ty = schema.dict_key.as_ref().unwrap_or(&LuauType::String);
             format!(
-                "{{ read [{}]: {} }}?",
+                "{{ [{}]: {} }}?",
                 key_ty.to_luau_type(),
                 value_type.to_readonly_luau_type()
             )

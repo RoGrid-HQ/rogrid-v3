@@ -33,11 +33,8 @@ pub struct StateDeclIr {
     pub visibility: StateVisibility,
     /// `true` when `State.player(nil :: Save?)` starts empty for DataStores.
     pub nullable: bool,
-    /// Optional explicit type annotation on the binding (e.g. `local scores: ScoreMap = State.dict(...)`
-    /// or `State.dict(...) :: { [Team]: Score }`), resolved in Stage 3 so type aliases work.
-    pub binding_annotation: Option<TypeExpr>,
-    /// Value / row type lowered from the initial literal or type assertion (None for bare `nil` with binding annotation).
-    pub initial_type: Option<TypeExpr>,
+    /// Initial value / dictionary type lowered from the initial literal or type assertion.
+    pub initial_type: TypeExpr,
     /// Populated during Stage 3 (`validate`) when the state schema is valid.
     pub resolved: Option<ResolvedStateSchema>,
     pub source_module: PathBuf,

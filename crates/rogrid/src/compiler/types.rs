@@ -188,6 +188,18 @@ impl LuauType {
         }
     }
 
+    /// Returns `true` if `buffer` appears anywhere inside this type.
+    pub fn contains_buffer(&self) -> bool {
+        match self {
+            Self::Roblox(RobloxType::DataType("buffer")) => true,
+            Self::Optional(inner) | Self::Array(inner) => inner.contains_buffer(),
+            Self::Union(items) => items.iter().any(Self::contains_buffer),
+            Self::Map { key, value } => key.contains_buffer() || value.contains_buffer(),
+            Self::Record(fields) => fields.iter().any(|(_, ty)| ty.contains_buffer()),
+            _ => false,
+        }
+    }
+
     /// Renders a valid `--!strict` Luau type expression.
     pub fn to_luau_type(&self) -> String {
         self.render_luau_type(false)
@@ -217,22 +229,14 @@ impl LuauType {
                 .collect::<Vec<_>>()
                 .join(" | "),
             Self::Array(elem) => {
-                if readonly {
-                    format!("{{ read [number]: {} }}", elem.render_luau_type(true))
-                } else {
-                    format!("{{ {} }}", elem.render_luau_type(false))
-                }
+                format!("{{ {} }}", elem.render_luau_type(readonly))
             }
             Self::Map { key, value } => {
-                if readonly {
-                    format!(
-                        "{{ read [{}]: {} }}",
-                        key.to_luau_type(),
-                        value.render_luau_type(true)
-                    )
-                } else {
-                    format!("{{ [{}]: {} }}", key.to_luau_type(), value.to_luau_type())
-                }
+                format!(
+                    "{{ [{}]: {} }}",
+                    key.to_luau_type(),
+                    value.render_luau_type(readonly)
+                )
             }
             Self::Record(fields) => {
                 if fields.is_empty() {

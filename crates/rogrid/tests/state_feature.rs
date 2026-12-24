@@ -32,14 +32,14 @@ local State = require("@rogrid/state")
 local SaveTypes = require("@shared/SaveTypes")
 
 local match = State.global({ arena = "Dunes", timeLeft = 60 })
-local admin = State.global({ private = true }, { logs = {} :: { string } })
+local admin = State.global({ logs = {} :: { string } }, { private = true })
 local wallet = State.player({ coins = 100 })
-local stats = State.player({ public = true }, { kills = 0 })
+local stats = State.player({ kills = 0 }, { public = true })
 local save = State.player(nil :: SaveTypes.Save?)
-local plots = State.dict({ level = 1, locked = false })
+local plots = State.dict({} :: { [string]: { level: number, locked: boolean } })
 type ScoreMap = { [Team]: { points: number } }
-local scores: ScoreMap = State.dict({ points = 0 })
-local slots = State.dict({ public = true }, { item = "" }) :: { [number]: { item: string } }
+local scores = State.dict({} :: ScoreMap)
+local slots = State.dict({} :: { [number]: { item: string } }, { public = true })
 local inlineGlobal = require("@rogrid/state").global({ ok = true })
 
 -- Shadowing `State` with another local must not be mistaken for `@rogrid/state`.
@@ -49,20 +49,20 @@ local function shadowed()
 end
 
 local function tick(player: Player, team: Team)
-	match.timeLeft -= 1
-	wallet[player].coins -= 50
-	stats[player].kills += 1
-	save[player] = { level = 2, coins = 500 }
-	plots.A = { level = 1, locked = false }
-	scores[team] = { points = 10 }
-	slots[1] = { item = "Sword" }
-	inlineGlobal.ok = false
+	match.edit().timeLeft -= 1
+	wallet.edit(player).coins -= 50
+	stats.edit(player).kills += 1
+	save.set(player, { level = 2, coins = 500 })
+	plots.set("A", { level = 1, locked = false })
+	scores.set(team, { points = 10 })
+	slots.set(1, { item = "Sword" })
+	inlineGlobal.edit().ok = false
 
-	State.show(plots, "A", player)
-	State.show(plots, "A", team)
-	State.hide(plots, "A", player)
-	State.show(admin, player)
-	State.hide(admin, player)
+	plots.show("A", player)
+	plots.show("A", team)
+	plots.hide("A", player)
+	admin.show(player)
+	admin.hide(player)
 	local _ = shadowed()
 end
 
@@ -88,7 +88,7 @@ return {
 local Game = require("@server/Game")
 
 export function charge(player: Player, amount: number)
-	Game.wallet[player].coins -= amount
+	Game.wallet.edit(player).coins -= amount
 end
 "#,
     );
@@ -167,11 +167,24 @@ end
     assert!(!dir.path().join("src/server/.luaurc").exists());
     assert!(!dir.path().join("src/client/.luaurc").exists());
 
-    // Single `@rogrid/state` stub exposes the API methods (without `name: string`).
+    // Single `@rogrid/state` stub exposes typed store handles (`Global`, `PlayerState`, `Dict`).
     let api_stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/state.luau")).unwrap();
     assert!(api_stub.contains("export type WatchConnection = {"));
-    assert!(api_stub.contains("(<T>(initial: T) -> T)"));
-    assert!(api_stub.contains("(<T>(initial: T) -> { [Player]: T })"));
+    assert!(api_stub.contains("export type Global<T> = {"));
+    assert!(api_stub.contains("export type PlayerState<T> = {"));
+    assert!(api_stub.contains("export type Dict<K, V> = {"));
+    assert!(
+        api_stub
+            .contains("local function global<T>(initial: T, options: GlobalOptions?): Global<T>")
+    );
+    assert!(
+        api_stub.contains(
+            "local function player<T>(initial: T, options: PublicOptions?): PlayerState<T>"
+        )
+    );
+    assert!(api_stub.contains(
+        "local function dict<K, V>(initial: { [K]: V }, options: PublicOptions?): Dict<K, V>"
+    ));
     assert!(api_stub.contains("watch = (watch :: unknown) ::"));
     assert!(!api_stub.contains("showAll"));
     assert!(!api_stub.contains("hideAll"));
@@ -180,17 +193,16 @@ end
     let module_stub =
         fs::read_to_string(dir.path().join(".rogrid/stubs/state/server/Game.luau")).unwrap();
     assert!(module_stub.contains("read match: { read arena: string, read timeLeft: number }?"));
-    assert!(module_stub.contains("read admin: { read logs: { read [number]: string } }?"));
+    assert!(module_stub.contains("read admin: { read logs: { string } }?"));
     assert!(module_stub.contains("read wallet: { read coins: number }?"));
-    assert!(module_stub.contains("read stats: { read [Player]: { read kills: number } }?"));
+    assert!(module_stub.contains("read stats: { [Player]: { read kills: number } }?"));
     assert!(module_stub.contains("read save: { read level: number, read coins: number }?"));
     assert!(
-        module_stub.contains(
-            "read plots: { read [string]: { read level: number, read locked: boolean } }?"
-        )
+        module_stub
+            .contains("read plots: { [string]: { read level: number, read locked: boolean } }?")
     );
-    assert!(module_stub.contains("read scores: { read [Team]: { read points: number } }?"));
-    assert!(module_stub.contains("read slots: { read [number]: { read item: string } }?"));
+    assert!(module_stub.contains("read scores: { [Team]: { read points: number } }?"));
+    assert!(module_stub.contains("read slots: { [number]: { read item: string } }?"));
     assert!(module_stub.contains("read inlineGlobal: { read ok: boolean }?"));
     assert!(!module_stub.contains("notARealState"));
     assert!(!module_stub.contains("tick"));
@@ -208,7 +220,7 @@ end
     assert!(client_proxy.contains("match = \"@state/server/Game:match\""));
     assert!(client_proxy.contains("wallet = \"@state/server/Game:wallet\""));
 
-    // Check generated runtime and boot scripts.
+    // Check generated runtime and boot scripts (event-driven frozen-row engine, zero full scans).
     let runtime_src = fs::read_to_string(
         dir.path()
             .join(".rogrid/out/ReplicatedStorage/RoGrid/_StateRuntime.luau"),
@@ -217,15 +229,14 @@ end
     assert!(runtime_src.contains(constants::ROBLOX_STATE_REMOTE));
     assert!(runtime_src.contains("local OP_REMOVE = 0"));
     assert!(runtime_src.contains("local OP_EDIT = 3"));
-    assert!(runtime_src.contains("scanAllStores()"));
+    assert!(!runtime_src.contains("scanAllStores"));
+    assert!(runtime_src.contains("diffSeal"));
+    assert!(runtime_src.contains("GetPropertyChangedSignal(\"Team\")"));
+    assert!(runtime_src.contains("GetPropertyChangedSignal(\"Neutral\")"));
     assert!(runtime_src.contains("if childKey ~= nil then"));
     assert!(runtime_src.contains("Players.PlayerRemoving:Connect(function(leavingPlayer: Player)"));
-    assert!(runtime_src.contains("if player.Parent == nil or subscribedPlayers[player] then"));
     assert!(runtime_src.contains("isViewerSetEmpty"));
-    assert!(runtime_src.contains("buffer.create"));
     assert!(runtime_src.contains("task.defer"));
-    assert!(runtime_src.contains("__len = function"));
-    assert!(runtime_src.contains("select(\"#\", ...)"));
     assert!(runtime_src.contains("keyViewers[key] = nil"));
 
     let server_boot = fs::read_to_string(
@@ -430,22 +441,21 @@ local State = require("@rogrid/state")
 
 local dup = State.global({ a = 1 })
 local unexported = State.global({ a = 1 })
-local badOpt1 = State.global({ public = true }, { a = 1 })
-local badOpt2 = State.player({ private = true }, { a = 1 })
+local badOpt1 = State.global({ a = 1 }, { public = true })
+local badOpt2 = State.player({ a = 1 }, { private = true })
 local badNilGlobal = State.global(nil)
 local badNilTypedGlobal = State.global(nil :: number?)
 local badPrimGlobal = State.global(42)
 local badEmptyGlobal = State.global({})
 local badDupFieldGlobal = State.global({ a = 1, a = 2 })
 local badNilPlayer = State.player(nil)
-local badPlayerKey: { [number]: { coins: number } } = State.player({ coins = 0 })
 local badEmptyField = State.global({ logs = {} })
-local badDictKey: { [boolean]: { x: number } } = State.dict({ x = 1 })
+local badDictKey = State.dict({} :: { [boolean]: { x: number } })
+local badBuffer = State.global({ raw = nil :: buffer? })
 local badArity = State.global()
 
 local function nested()
 	local inner = State.global({ a = 1 })
-	State.show(dup)
 	return inner
 end
 
@@ -463,9 +473,9 @@ return {
 	badEmptyGlobal = badEmptyGlobal,
 	badDupFieldGlobal = badDupFieldGlobal,
 	badNilPlayer = badNilPlayer,
-	badPlayerKey = badPlayerKey,
 	badEmptyField = badEmptyField,
 	badDictKey = badDictKey,
+	badBuffer = badBuffer,
 	badArity = badArity,
 }
 "#,
@@ -493,7 +503,6 @@ return {}
         r#"--!strict
 local State = require("@rogrid/state")
 local nope = State.global({ x = 1 })
-State.show(nope, game.Players.LocalPlayer)
 return { nope = nope }
 "#,
     );
@@ -538,6 +547,16 @@ export const x = State
         "{codes:?}"
     );
     assert!(
+        output
+            .diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_STATE_UNSUPPORTED_TYPE
+                && d.message.contains("cannot contain `buffer`")),
+        "{:?}",
+        output.diagnostics
+    );
+    assert!(
         codes.contains(&constants::DIAG_STATE_INVALID_KEY_TYPE),
         "{codes:?}"
     );
@@ -576,10 +595,10 @@ local State = require("@rogrid/state")
 export const wallet = State.player({ coins = 100 })
 
 export const buy = Net.remote(function(player: Player, cost: number): boolean
-	if wallet[player].coins < cost then
+	if wallet.get(player).coins < cost then
 		return false
 	end
-	wallet[player].coins -= cost
+	wallet.edit(player).coins -= cost
 	return true
 end)
 "#,
