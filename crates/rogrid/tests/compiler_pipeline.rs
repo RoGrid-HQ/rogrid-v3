@@ -34,11 +34,31 @@ impl Feature for ExportCollectorFeature {
 
     fn extract(&self, file: &ParsedFile, project: &mut ProjectIr, _diagnostics: &mut Diagnostics) {
         let ir = project.features.get_or_default::<ExportCollectorIr>();
-        for stat in &file.ast.statements {
-            if stat.exported
-                && let Some(name) = &stat.name
-            {
-                ir.exported_names.push(name.clone());
+        for stat in &file.ast.root.body {
+            match stat {
+                rogrid_luau::Stat::TypeAlias {
+                    exported: true,
+                    name,
+                    ..
+                }
+                | rogrid_luau::Stat::TypeFunction {
+                    exported: true,
+                    name,
+                    ..
+                } => ir.exported_names.push(name.clone()),
+                rogrid_luau::Stat::Local {
+                    is_exported: true,
+                    vars,
+                    ..
+                } => {
+                    if let Some(first) = vars.first() {
+                        ir.exported_names.push(first.name.clone());
+                    }
+                }
+                rogrid_luau::Stat::LocalFunction { name, .. } if name.is_exported => {
+                    ir.exported_names.push(name.name.clone());
+                }
+                _ => {}
             }
         }
     }

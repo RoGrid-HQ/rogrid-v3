@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use rogrid_luau::{CallArg, ExportedCall, LiteralValue, Span, TableField};
+use rogrid_luau::{ExportedCall, Expr, TableItem};
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
@@ -209,52 +209,40 @@ fn extract_remote_call(
     file_path: &Path,
     diagnostics: &mut Diagnostics,
 ) -> Option<EndpointIr> {
-    let (opts_fields, non_record_spans, fn_arg) = match call.args.as_slice() {
-        [fn_arg @ CallArg::Function { .. }] => (None, &[][..], fn_arg),
-        [
-            CallArg::Table {
-                fields,
-                non_record_spans,
-                ..
-            },
-            fn_arg @ CallArg::Function { .. },
-        ] => (Some(fields.as_slice()), non_record_spans.as_slice(), fn_arg),
+    let (opts_items, func) = match call.args.as_slice() {
+        [fn_arg] => match fn_arg.unwrap_group() {
+            Expr::Function { func } => (None, func),
+            _ => {
+                emit_invalid_remote(call, file_path, diagnostics);
+                return None;
+            }
+        },
+        [opts_arg, fn_arg] => match (opts_arg.unwrap_group(), fn_arg.unwrap_group()) {
+            (Expr::Table { items, .. }, Expr::Function { func }) => (Some(items.as_slice()), func),
+            _ => {
+                emit_invalid_remote(call, file_path, diagnostics);
+                return None;
+            }
+        },
         _ => {
-            diagnostics.error(
-                constants::DIAG_NET_INVALID_REMOTE,
-                format!(
-                    "`{}` must pass an inline function (or an options table followed by an inline function) to `remote(...)`",
-                    call.export_name
-                ),
-                Some(file_path.to_path_buf()),
-                Some(call.span),
-            );
+            emit_invalid_remote(call, file_path, diagnostics);
             return None;
         }
     };
 
-    let options = parse_options(opts_fields, non_record_spans, file_path, diagnostics);
+    let options = parse_options(opts_items, file_path, diagnostics);
 
-    let CallArg::Function {
-        params,
-        return_types,
-        is_vararg,
-        ..
-    } = fn_arg
-    else {
-        unreachable!()
-    };
-
-    let params = params
+    let params = func
+        .params
         .iter()
         .map(|p| ParamIr {
             name: p.name.clone(),
-            ty: p.ty.as_ref().map(lower_ast_type),
+            ty: p.annotation.as_ref().map(lower_ast_type),
             span: p.span,
         })
         .collect();
 
-    let return_types = return_types.iter().map(lower_ast_type).collect();
+    let return_types = func.return_types.iter().map(lower_ast_type).collect();
 
     Some(EndpointIr {
         name: call.export_name.clone(),
@@ -262,37 +250,49 @@ fn extract_remote_call(
         options,
         params,
         return_types,
-        is_vararg: *is_vararg,
+        is_vararg: func.is_vararg,
         span: call.span,
         resolved: None,
     })
 }
 
+fn emit_invalid_remote(call: &ExportedCall, file_path: &Path, diagnostics: &mut Diagnostics) {
+    diagnostics.error(
+        constants::DIAG_NET_INVALID_REMOTE,
+        format!(
+            "`{}` must pass an inline function (or an options table followed by an inline function) to `remote(...)`",
+            call.export_name
+        ),
+        Some(file_path.to_path_buf()),
+        Some(call.span),
+    );
+}
+
 fn parse_options(
-    fields: Option<&[TableField]>,
-    non_record_spans: &[Span],
+    items: Option<&[TableItem]>,
     file_path: &Path,
     diagnostics: &mut Diagnostics,
 ) -> EndpointOptions {
     let mut opts = EndpointOptions::default();
 
-    for &span in non_record_spans {
-        diagnostics.error(
-            constants::DIAG_NET_INVALID_OPTION,
-            "`remote` options table must only contain named fields",
-            Some(file_path.to_path_buf()),
-            Some(span),
-        );
-    }
-
-    let Some(fields) = fields else {
+    let Some(items) = items else {
         return opts;
     };
 
-    for field in fields {
-        match field.key.as_str() {
-            constants::NET_OPT_UNRELIABLE => match field.value {
-                LiteralValue::Bool { value } => opts.unreliable = value,
+    for item in items {
+        let Some(key) = item.record_key() else {
+            diagnostics.error(
+                constants::DIAG_NET_INVALID_OPTION,
+                "`remote` options table must only contain named fields",
+                Some(file_path.to_path_buf()),
+                Some(item.span),
+            );
+            continue;
+        };
+
+        match key {
+            constants::NET_OPT_UNRELIABLE => match item.value.unwrap_group() {
+                Expr::Bool { value, .. } => opts.unreliable = *value,
                 _ => diagnostics.error(
                     constants::DIAG_NET_INVALID_OPTION,
                     format!(
@@ -300,11 +300,11 @@ fn parse_options(
                         constants::NET_OPT_UNRELIABLE
                     ),
                     Some(file_path.to_path_buf()),
-                    Some(field.span),
+                    Some(item.span),
                 ),
             },
-            constants::NET_OPT_AWAIT => match field.value {
-                LiteralValue::Bool { value } => opts.await_void = value,
+            constants::NET_OPT_AWAIT => match item.value.unwrap_group() {
+                Expr::Bool { value, .. } => opts.await_void = *value,
                 _ => diagnostics.error(
                     constants::DIAG_NET_INVALID_OPTION,
                     format!(
@@ -312,36 +312,63 @@ fn parse_options(
                         constants::NET_OPT_AWAIT
                     ),
                     Some(file_path.to_path_buf()),
-                    Some(field.span),
+                    Some(item.span),
                 ),
             },
-            constants::NET_OPT_CHECK => match field.value {
-                LiteralValue::Other
-                | LiteralValue::Table { .. }
-                | LiteralValue::TypeAssertion { .. } => opts.has_check = true,
-                LiteralValue::Nil => {}
-                _ => diagnostics.error(
-                    constants::DIAG_NET_INVALID_OPTION,
-                    format!(
-                        "option `{}` must be a check function or table of check functions",
-                        constants::NET_OPT_CHECK
-                    ),
-                    Some(file_path.to_path_buf()),
-                    Some(field.span),
-                ),
-            },
+            constants::NET_OPT_CHECK => {
+                if let Some(has_check) = validate_check_expr(&item.value) {
+                    opts.has_check = has_check;
+                } else {
+                    diagnostics.error(
+                        constants::DIAG_NET_INVALID_OPTION,
+                        format!(
+                            "option `{}` must be a check function or table of check functions",
+                            constants::NET_OPT_CHECK
+                        ),
+                        Some(file_path.to_path_buf()),
+                        Some(item.span),
+                    );
+                }
+            }
             unknown => {
                 diagnostics.error(
                     constants::DIAG_NET_INVALID_OPTION,
                     format!("unknown `remote` option `{unknown}`"),
                     Some(file_path.to_path_buf()),
-                    Some(field.span),
+                    Some(item.span),
                 );
             }
         }
     }
 
     opts
+}
+
+/// Validates the expression supplied to `check = <expr>`.
+/// Returns `Some(false)` for explicit `nil`, `Some(true)` for a plausible callable/table
+/// expression, and `None` for clearly non-callable literals or arithmetic/string operations.
+fn validate_check_expr(expr: &Expr) -> Option<bool> {
+    match expr.unwrap_group() {
+        Expr::Nil { .. } => Some(false),
+        Expr::TypeAssertion { expr, .. } => validate_check_expr(expr),
+        Expr::Bool { .. }
+        | Expr::Number { .. }
+        | Expr::String { .. }
+        | Expr::Unary { .. }
+        | Expr::Binary { .. }
+        | Expr::InterpString { .. } => None,
+        Expr::Function { .. }
+        | Expr::Local { .. }
+        | Expr::Global { .. }
+        | Expr::IndexName { .. }
+        | Expr::IndexExpr { .. }
+        | Expr::Call { .. }
+        | Expr::Table { .. }
+        | Expr::IfElse { .. }
+        | Expr::Instantiate { .. }
+        | Expr::Other { .. } => Some(true),
+        Expr::Group { .. } => unreachable!("unwrap_group stripped Group"),
+    }
 }
 
 fn build_net_paths(scope: &Scope, realm: Realm, module_path: &Path) -> (String, PathBuf, String) {

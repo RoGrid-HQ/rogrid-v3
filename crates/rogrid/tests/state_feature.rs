@@ -704,3 +704,47 @@ return {}
         "{codes:?}"
     );
 }
+
+#[test]
+fn supports_aliased_state_bindings_and_negative_numeric_literals() {
+    let dir = TempDir::new("state-aliases-and-negatives");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"state-aliases\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Match.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+local S2 = State
+local g = State.global
+
+local match = g("match", { round = 1, offset = -10 })
+local scores = S2.player("scores", { points = (-5) })
+
+local _ = match
+local _ = scores
+return {}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    let client_stub =
+        fs::read_to_string(dir.path().join(".rogrid/stubs/client/rogrid/state.luau")).unwrap();
+    assert!(
+        client_stub.contains("match: { read round: number, read offset: number }")
+            || client_stub.contains("match: { read offset: number, read round: number }"),
+        "{client_stub}"
+    );
+    assert!(
+        client_stub.contains("scores: { read points: number }"),
+        "{client_stub}"
+    );
+}

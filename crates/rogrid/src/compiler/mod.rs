@@ -136,6 +136,7 @@ fn compile_internal(
                     alias.name.clone(),
                     types::TypeAliasIr {
                         exported: alias.exported,
+                        has_generics: alias.has_generics,
                         ty: types::lower_ast_type(&alias.ty),
                     },
                 );
