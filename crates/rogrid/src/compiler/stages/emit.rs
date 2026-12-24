@@ -34,6 +34,16 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
 
     let prev_manifest = verify_and_load_manifest(&managed_root, &manifest_path, managed_out_dir)?;
 
+    // Claim ownership of `managed_root` before writing any files so an interrupted
+    // first build can never leave an unmanaged non-empty output directory behind.
+    if !manifest_path.is_file() {
+        fs::create_dir_all(&managed_root)?;
+        let initial_json = serde_json::to_string_pretty(&OutManifest::default())
+            .map_err(|err| io::Error::other(format!("serialize manifest: {err}")))?
+            + "\n";
+        fs::write(&manifest_path, initial_json)?;
+    }
+
     let mut summary = EmitSummary::default();
 
     for (relative_path, contents) in plan.files() {

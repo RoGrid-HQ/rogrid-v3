@@ -67,16 +67,25 @@ impl From<io::Error> for CompileError {
     }
 }
 
-/// Runs the full compiler pipeline using all registered features.
+/// Runs the full compiler pipeline using all registered features and the core link stage.
 pub fn compile(options: &CompileOptions) -> Result<CompileOutput, CompileError> {
     let features = features::registered_features();
-    compile_with_features(options, &features)
+    compile_internal(options, &features, true)
 }
 
-/// Runs the compiler pipeline with an explicit list of features.
+/// Runs the compiler pipeline with an explicit list of features (without the built-in
+/// packaging link stage, for isolated feature tests).
 pub fn compile_with_features(
     options: &CompileOptions,
     features: &[Box<dyn Feature>],
+) -> Result<CompileOutput, CompileError> {
+    compile_internal(options, features, false)
+}
+
+fn compile_internal(
+    options: &CompileOptions,
+    features: &[Box<dyn Feature>],
+    run_link_stage: bool,
 ) -> Result<CompileOutput, CompileError> {
     let config = config::load(&options.root_dir)?;
     let mut diagnostics = Diagnostics::new();
@@ -158,7 +167,13 @@ pub fn compile_with_features(
         for feature in features {
             feature.generate(&project, &mut emit_plan, &mut diagnostics);
         }
-        emit_plan.finalize_boot_scripts();
+        if run_link_stage {
+            if !diagnostics.has_errors() {
+                stages::link::link(&project, &mut emit_plan, &mut diagnostics);
+            }
+        } else {
+            emit_plan.finalize_boot_scripts();
+        }
     }
 
     // Stage 5: Emit (only if no errors and an output directory was requested)

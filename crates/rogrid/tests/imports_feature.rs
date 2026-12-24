@@ -412,7 +412,7 @@ fn invalid_luaurc_reports_diagnostic_and_does_not_overwrite_file() {
         out.diagnostics
             .items()
             .iter()
-            .any(|d| d.code == constants::DIAG_IMPORT_INVALID_LUAURC)
+            .any(|d| d.code == constants::DIAG_LAYOUT_INVALID_LUAURC)
     );
     assert!(out.emit_summary.is_none());
     assert_eq!(
@@ -435,10 +435,88 @@ fn invalid_luaurc_reports_diagnostic_and_does_not_overwrite_file() {
             .diagnostics
             .items()
             .iter()
-            .any(|d| d.code == constants::DIAG_IMPORT_INVALID_LUAURC)
+            .any(|d| d.code == constants::DIAG_LAYOUT_INVALID_LUAURC)
     );
     assert_eq!(
         fs::read_to_string(dir.path().join(".luaurc")).unwrap(),
         array_root
     );
+}
+
+#[test]
+fn link_stage_reports_generated_output_and_module_folder_collisions() {
+    // 1. User module colliding with RoGrid-generated `_Boot.server.luau` / `_Runtime.luau`.
+    let out_col = TempDir::new("link-output-collision");
+    write_file(
+        &out_col.path().join("rogrid.toml"),
+        "[project]\nname = \"out-collision\"\n",
+    );
+    write_file(
+        &out_col.path().join("src/server/_Boot.server.luau"),
+        "--!strict\nprint(\"user boot\")\n",
+    );
+    write_file(
+        &out_col.path().join("src/shared/_Runtime.luau"),
+        "--!strict\nreturn {}\n",
+    );
+    write_file(
+        &out_col.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+return {
+	buy = Net.remote(function(_player: Player) end),
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: out_col.path().to_path_buf(),
+        out_dir: Some(out_col.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(out.diagnostics.has_errors());
+    let collision_count = out
+        .diagnostics
+        .items()
+        .iter()
+        .filter(|d| d.code == constants::DIAG_LAYOUT_OUTPUT_COLLISION)
+        .count();
+    assert_eq!(collision_count, 2, "{:?}", out.diagnostics);
+    assert!(out.emit_summary.is_none());
+
+    // 2. Module file alongside a folder of the same name (`Shop.luau` + `Shop/Stock.luau`).
+    let folder_col = TempDir::new("link-folder-collision");
+    write_file(
+        &folder_col.path().join("rogrid.toml"),
+        "[project]\nname = \"folder-collision\"\n",
+    );
+    write_file(
+        &folder_col.path().join("src/server/Shop.luau"),
+        "--!strict\nreturn {}\n",
+    );
+    write_file(
+        &folder_col.path().join("src/server/Shop/Stock.luau"),
+        "--!strict\nreturn {}\n",
+    );
+
+    let folder_out = compile(&CompileOptions {
+        root_dir: folder_col.path().to_path_buf(),
+        out_dir: Some(folder_col.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(folder_out.diagnostics.has_errors());
+    let diag = folder_out
+        .diagnostics
+        .items()
+        .iter()
+        .find(|d| d.code == constants::DIAG_LAYOUT_MODULE_FOLDER_COLLISION)
+        .expect("expected module-folder-collision diagnostic");
+    assert!(
+        diag.message.contains("src/server/Shop/init.luau"),
+        "expected init.luau suggestion in: {}",
+        diag.message
+    );
+    assert!(folder_out.emit_summary.is_none());
 }

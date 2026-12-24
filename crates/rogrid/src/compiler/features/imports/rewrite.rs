@@ -1,16 +1,9 @@
 use std::path::Path;
 
-use rogrid_luau::{Position, Span};
-
 use crate::compiler::ir::{ModuleIr, Realm};
 use crate::compiler::layout::{is_init_file, logical_key, path_segments, service_subpath};
 use crate::compiler::luau;
 use crate::constants;
-
-pub struct TextEdit {
-    pub span: Span,
-    pub replacement: String,
-}
 
 /// Builds a valid Roblox Luau `require(...)` call expression from `importer` to `target`.
 pub fn format_roblox_require(
@@ -77,48 +70,6 @@ pub fn compute_relative_luau_require(from_file: &Path, to_file: &Path) -> String
     segments.extend(remainder.iter().cloned());
 
     segments.join("/")
-}
-
-/// Applies non-overlapping `TextEdit`s to `source` while preserving formatting and line numbers.
-pub fn apply_edits(source: &str, mut edits: Vec<TextEdit>) -> String {
-    if edits.is_empty() {
-        return source.to_string();
-    }
-
-    let line_starts = compute_line_starts(source);
-    let mut byte_edits: Vec<(usize, usize, String)> = edits
-        .drain(..)
-        .filter_map(|edit| {
-            let start = position_to_byte(&line_starts, source.len(), edit.span.begin)?;
-            let end = position_to_byte(&line_starts, source.len(), edit.span.end)?;
-            (start <= end).then_some((start, end, edit.replacement))
-        })
-        .collect();
-
-    // Sort descending by start offset so earlier offsets stay valid during replacement.
-    byte_edits.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-    let mut output = source.to_string();
-    for (start, end, replacement) in byte_edits {
-        output.replace_range(start..end, &replacement);
-    }
-    output
-}
-
-fn compute_line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (idx, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            starts.push(idx + 1);
-        }
-    }
-    starts
-}
-
-fn position_to_byte(line_starts: &[usize], source_len: usize, pos: Position) -> Option<usize> {
-    let line_start = *line_starts.get(pos.line as usize)?;
-    let offset = line_start.checked_add(pos.column as usize)?;
-    (offset <= source_len).then_some(offset)
 }
 
 #[cfg(test)]
