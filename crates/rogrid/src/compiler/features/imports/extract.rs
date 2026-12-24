@@ -4,7 +4,7 @@ use crate::compiler::ir::{ParsedFile, ProjectIr};
 
 pub fn extract(file: &ParsedFile, project: &mut ProjectIr, _diagnostics: &mut Diagnostics) {
     let requires = file
-        .ast
+        .analysis
         .requires
         .iter()
         .map(|req| ExtractedRequire {

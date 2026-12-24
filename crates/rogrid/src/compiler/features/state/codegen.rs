@@ -8,7 +8,8 @@ use crate::compiler::layout::{generated_module_file_path, realm_rogrid_dir};
 use crate::compiler::luau;
 use crate::constants;
 
-const STATE_RUNTIME_TEMPLATE: &str = include_str!("runtime.luau");
+const STATE_SERVER_RUNTIME_TEMPLATE: &str = include_str!("runtime_server.luau");
+const STATE_CLIENT_RUNTIME_TEMPLATE: &str = include_str!("runtime_client.luau");
 
 pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {
     let Some(state_ir) = project.features.get::<StateIr>() else {
@@ -60,13 +61,21 @@ fn emit_place_state_runtime(
         return;
     }
 
-    // 1. Emit shared `_StateRuntime.luau` into ReplicatedStorage/RoGrid/_StateRuntime.luau
-    let runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
+    // 1. Emit split server & client runtimes so server replication/diffing/viewer code
+    //    stays in ServerScriptService and is never replicated to clients.
+    let server_runtime_path = realm_rogrid_dir(&out_dir, Realm::Server).join(format!(
         "{}.{}",
-        constants::GENERATED_STATE_RUNTIME_MODULE,
+        constants::GENERATED_STATE_SERVER_RUNTIME_MODULE,
         constants::LUAU_EXTENSION
     ));
-    emit_plan.insert(runtime_path, state_runtime_source());
+    emit_plan.insert(server_runtime_path, state_server_runtime_source());
+
+    let client_runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
+        "{}.{}",
+        constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE,
+        constants::LUAU_EXTENSION
+    ));
+    emit_plan.insert(client_runtime_path, state_client_runtime_source());
 
     if active_state_modules.is_empty() {
         return;
@@ -128,7 +137,7 @@ fn state_wire_id(state_mod: &StateModuleIr, export_name: &str) -> String {
 fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
     out.push_str(&luau::runtime_require_line(
-        constants::GENERATED_STATE_RUNTIME_MODULE,
+        constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE,
     ));
     out.push_str(&stubs::render_state_module_type(state_mod));
     out.push_str(&format!(
@@ -148,7 +157,10 @@ fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
 
 fn build_server_prepare_block() -> String {
     let mut out = String::from("do\n\t");
-    out.push_str(luau::runtime_require_line(constants::GENERATED_STATE_RUNTIME_MODULE).trim_end());
+    out.push_str(
+        luau::server_runtime_require_line(constants::GENERATED_STATE_SERVER_RUNTIME_MODULE)
+            .trim_end(),
+    );
     out.push('\n');
     out.push_str(&format!(
         "\tRuntime.{}()\n",
@@ -163,7 +175,10 @@ fn build_server_modules_block(
     is_multi_place: bool,
 ) -> String {
     let mut out = String::from("do\n\t");
-    out.push_str(luau::runtime_require_line(constants::GENERATED_STATE_RUNTIME_MODULE).trim_end());
+    out.push_str(
+        luau::server_runtime_require_line(constants::GENERATED_STATE_SERVER_RUNTIME_MODULE)
+            .trim_end(),
+    );
     out.push('\n');
 
     for (module, state_mod) in active_modules {
@@ -188,7 +203,9 @@ fn build_server_modules_block(
 
 fn build_client_prepare_block() -> String {
     let mut out = String::from("do\n\t");
-    out.push_str(luau::runtime_require_line(constants::GENERATED_STATE_RUNTIME_MODULE).trim_end());
+    out.push_str(
+        luau::runtime_require_line(constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE).trim_end(),
+    );
     out.push('\n');
     out.push_str(&format!(
         "\tRuntime.{}()\n",
@@ -198,9 +215,22 @@ fn build_client_prepare_block() -> String {
     out
 }
 
-fn state_runtime_source() -> String {
+fn state_server_runtime_source() -> String {
     luau::render_template(
-        STATE_RUNTIME_TEMPLATE,
+        STATE_SERVER_RUNTIME_TEMPLATE,
+        &[
+            (
+                "__ROGRID_REMOTES_FOLDER__",
+                constants::ROBLOX_REMOTES_FOLDER,
+            ),
+            ("__ROGRID_STATE_REMOTE__", constants::ROBLOX_STATE_REMOTE),
+        ],
+    )
+}
+
+fn state_client_runtime_source() -> String {
+    luau::render_template(
+        STATE_CLIENT_RUNTIME_TEMPLATE,
         &[
             (
                 "__ROGRID_REMOTES_FOLDER__",
@@ -216,20 +246,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_state_runtime_parses_strictly_with_no_any_or_placeholders() {
-        let rendered = state_runtime_source();
-        assert!(rendered.starts_with("--!strict\n"));
-        for source in [STATE_RUNTIME_TEMPLATE, rendered.as_str()] {
-            assert_eq!(source.lines().next(), Some("--!strict"));
-            assert!(!source.contains(":: any"));
-            assert!(!source.contains(": any"));
-            let parsed = rogrid_luau::parse(source);
-            assert!(
-                !parsed.has_errors(),
-                "state runtime failed to parse: {:?}",
-                parsed.errors
-            );
+    fn embedded_state_runtimes_parse_strictly_with_no_any_or_placeholders() {
+        for (label, template, rendered) in [
+            (
+                "server",
+                STATE_SERVER_RUNTIME_TEMPLATE,
+                state_server_runtime_source(),
+            ),
+            (
+                "client",
+                STATE_CLIENT_RUNTIME_TEMPLATE,
+                state_client_runtime_source(),
+            ),
+        ] {
+            assert!(rendered.starts_with("--!strict\n"));
+            for source in [template, rendered.as_str()] {
+                assert_eq!(source.lines().next(), Some("--!strict"));
+                assert!(!source.contains(":: any"));
+                assert!(!source.contains(": any"));
+                let parsed = rogrid_luau::parse(source);
+                assert!(
+                    !parsed.has_errors(),
+                    "{label} state runtime failed to parse: {:?}",
+                    parsed.errors
+                );
+            }
+            assert!(!rendered.contains("__ROGRID_"));
         }
-        assert!(!rendered.contains("__ROGRID_"));
+        // Client runtime must never contain server replication or viewer code.
+        let client_src = state_client_runtime_source();
+        assert!(!client_src.contains("flushReplication"));
+        assert!(!client_src.contains("globalViewers"));
+        assert!(!client_src.contains("_rogridStartServer"));
     }
 }

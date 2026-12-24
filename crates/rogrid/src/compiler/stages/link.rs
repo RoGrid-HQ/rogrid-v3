@@ -75,15 +75,21 @@ fn validate_module_folder_collisions(project: &ProjectIr, diagnostics: &mut Diag
             })
             .collect();
 
+        // Index all ancestor prefixes per realm so collision detection is O(N * depth).
+        let mut ancestor_prefixes: std::collections::HashSet<(Realm, Vec<String>)> =
+            std::collections::HashSet::new();
+        for (module, segments) in &place_modules {
+            for len in 1..segments.len() {
+                ancestor_prefixes.insert((module.realm, segments[..len].to_vec()));
+            }
+        }
+
         for (module, segments) in &place_modules {
             if is_init_file(&module.module_path) || segments.is_empty() {
                 continue;
             }
-            let has_child_in_same_realm = place_modules.iter().any(|(other, other_segs)| {
-                other.realm == module.realm
-                    && other_segs.len() > segments.len()
-                    && other_segs[..segments.len()] == segments[..]
-            });
+            let has_child_in_same_realm =
+                ancestor_prefixes.contains(&(module.realm, segments.clone()));
             if has_child_in_same_realm && reported.insert(module.relative_path.clone()) {
                 let rel_display = display_forward_slashes(&module.relative_path);
                 let folder_rel = logical_key(&module.relative_path);
@@ -527,21 +533,53 @@ pub(crate) fn apply_edits(source: &str, edits: &[TextEdit]) -> String {
     }
 
     let line_starts = compute_line_starts(source);
-    let mut byte_edits: Vec<(usize, usize, &str)> = edits
-        .iter()
-        .filter_map(|edit| {
-            let start = position_to_byte(&line_starts, source.len(), edit.span.begin)?;
-            let end = position_to_byte(&line_starts, source.len(), edit.span.end)?;
-            (start <= end).then_some((start, end, edit.replacement.as_str()))
-        })
-        .collect();
+    let mut byte_edits: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let Some(start) = position_to_byte(&line_starts, source.len(), edit.span.begin) else {
+            debug_assert!(
+                false,
+                "TextEdit begin position out of bounds: {:?}",
+                edit.span
+            );
+            continue;
+        };
+        let Some(end) = position_to_byte(&line_starts, source.len(), edit.span.end) else {
+            debug_assert!(
+                false,
+                "TextEdit end position out of bounds: {:?}",
+                edit.span
+            );
+            continue;
+        };
+        if start > end || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+            debug_assert!(false, "invalid TextEdit byte range {start}..{end}");
+            continue;
+        }
+        byte_edits.push((start, end, edit.replacement.as_str()));
+    }
+
+    // Sort ascending first to detect and drop overlapping edits safely before applying in reverse.
+    byte_edits.sort_by_key(|&(start, end, _)| (start, end));
+    let mut non_overlapping: Vec<(usize, usize, &str)> = Vec::with_capacity(byte_edits.len());
+    let mut last_end = 0usize;
+    for (start, end, replacement) in byte_edits {
+        if start < last_end {
+            debug_assert!(
+                false,
+                "overlapping TextEdit {start}..{end} overlaps previous end {last_end}"
+            );
+            continue;
+        }
+        last_end = end;
+        non_overlapping.push((start, end, replacement));
+    }
 
     // Sort descending by `(start, end)` so earlier offsets stay valid and any non-empty
     // replacement starting at `pos` runs BEFORE a zero-length prefix insert at `(pos, pos)`.
-    byte_edits.sort_by_key(|a| (std::cmp::Reverse(a.0), std::cmp::Reverse(a.1)));
+    non_overlapping.sort_by_key(|a| (std::cmp::Reverse(a.0), std::cmp::Reverse(a.1)));
 
     let mut output = source.to_string();
-    for (start, end, replacement) in byte_edits {
+    for (start, end, replacement) in non_overlapping {
         output.replace_range(start..end, replacement);
     }
     output

@@ -252,7 +252,9 @@ fn reports_ambiguous_src_and_missing_scope_dirs() {
 
 #[test]
 fn rejects_reserved_alias_and_internal_scope_names() {
-    for reserved in ["rogrid", "net", "self", "core", "_Net", "_Runtime", "_priv"] {
+    for reserved in [
+        "rogrid", "net", "self", "core", "Shared", "SHARED", "Core", "_Net", "_Runtime", "_priv",
+    ] {
         let toml = format!("[project]\nname = \"x\"\n[places.{reserved}]\n");
         assert!(
             config::parse_str(&toml).is_err(),
@@ -264,6 +266,19 @@ fn rejects_reserved_alias_and_internal_scope_names() {
         assert!(
             config::parse_str(&group_toml).is_err(),
             "expected group `{reserved}` to be rejected"
+        );
+    }
+
+    // Case-insensitive collisions between places and groups must be rejected.
+    for colliding in [
+        "[project]\nname = \"x\"\n[places.Lobby]\n[places.lobby]\n",
+        "[project]\nname = \"x\"\n[places.Lobby]\ngroups = [\"hud\", \"Hud\"]\n",
+        "[project]\nname = \"x\"\n[places.Lobby]\ngroups = [\"arena\"]\n[places.Arena]\n",
+        "[project]\nname = \"x\"\n[places.lobby]\ngroups = [\"Hud\"]\n[places.arena]\ngroups = [\"hud\"]\n",
+    ] {
+        assert!(
+            config::parse_str(colliding).is_err(),
+            "expected case-insensitive collision to be rejected:\n{colliding}"
         );
     }
 

@@ -4,19 +4,22 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
-use crate::companion::lockfile::CompanionLockfile;
+use crate::companion::lockfile::{CompanionLockfile, canonical_project_root};
 use crate::companion::state::{SchemaResponse, StatusResponse};
 use crate::constants;
 
 #[derive(Debug)]
 pub enum CompanionClientError {
     NotRunning,
+    BadRequest(String),
     Http(String),
 }
 
 pub struct CompanionClient {
     port: u16,
+    expected_project_root: String,
 }
 
 impl CompanionClient {
@@ -24,11 +27,28 @@ impl CompanionClient {
         let lock_path = CompanionLockfile::path_for_project(project_root);
         let lock =
             CompanionLockfile::read_from(&lock_path).ok_or(CompanionClientError::NotRunning)?;
-        Ok(Self { port: lock.port })
+        if lock.protocol_version != constants::COMPANION_PROTOCOL_VERSION {
+            return Err(CompanionClientError::NotRunning);
+        }
+        let expected_project_root = canonical_project_root(project_root);
+        if !lock.project_root.is_empty() && lock.project_root != expected_project_root {
+            return Err(CompanionClientError::NotRunning);
+        }
+        Ok(Self {
+            port: lock.port,
+            expected_project_root,
+        })
     }
 
     pub fn fetch_status(&self) -> Result<StatusResponse, CompanionClientError> {
-        self.get_json("/v1/status")
+        let status: StatusResponse = self.get_json("/v1/status")?;
+        if status.protocol_version != constants::COMPANION_PROTOCOL_VERSION {
+            return Err(CompanionClientError::NotRunning);
+        }
+        if !status.project_root.is_empty() && status.project_root != self.expected_project_root {
+            return Err(CompanionClientError::NotRunning);
+        }
+        Ok(status)
     }
 
     pub fn fetch_schema(
@@ -39,7 +59,11 @@ impl CompanionClient {
             Some(p) if !p.is_empty() => format!("/v1/schema?place={}", percent_encode(p)),
             _ => "/v1/schema".to_string(),
         };
-        self.get_json(&path)
+        let schema: SchemaResponse = self.get_json(&path)?;
+        if !schema.project_root.is_empty() && schema.project_root != self.expected_project_root {
+            return Err(CompanionClientError::NotRunning);
+        }
+        Ok(schema)
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, CompanionClientError> {
@@ -86,13 +110,25 @@ impl CompanionClient {
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
             .unwrap_or(0);
+        let body = &raw[split_pos + 4..];
+
+        if status_code == 400 {
+            let msg = serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "bad request".to_string());
+            return Err(CompanionClientError::BadRequest(msg));
+        }
         if status_code != 200 {
             return Err(CompanionClientError::Http(format!(
                 "companion returned HTTP {status_code}"
             )));
         }
 
-        let body = &raw[split_pos + 4..];
         serde_json::from_slice(body).map_err(|err| {
             CompanionClientError::Http(format!("invalid JSON from companion: {err}"))
         })

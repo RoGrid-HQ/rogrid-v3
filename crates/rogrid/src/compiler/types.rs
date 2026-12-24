@@ -18,6 +18,8 @@ pub enum TypeExpr {
     },
     Reference {
         prefix: Option<String>,
+        /// Lexically resolved require target for `prefix` at the exact AST site (if any).
+        resolved_module: Option<String>,
         name: String,
         span: Span,
     },
@@ -268,17 +270,16 @@ pub struct TypeAliasIr {
     pub ty: TypeExpr,
 }
 
-/// Project-wide index of Luau type aliases and top-level `require` bindings,
-/// populated once during Stage 2 (`extract`) so every feature can resolve
-/// local and cross-file types without cross-feature imports.
+/// Project-wide index of Luau type aliases populated once during Stage 2 (`extract`)
+/// so every feature can resolve local and cross-file types without cross-feature imports.
 #[derive(Debug, Default)]
 pub struct TypeRegistry {
     pub type_aliases: BTreeMap<PathBuf, BTreeMap<String, TypeAliasIr>>,
-    pub require_bindings: BTreeMap<PathBuf, BTreeMap<String, String>>,
 }
 
-/// Converts a raw `rogrid_luau::AstType` into a feature-agnostic `TypeExpr`.
-pub fn lower_ast_type(ty: &AstType) -> TypeExpr {
+/// Converts a raw `rogrid_luau::AstType` into a feature-agnostic `TypeExpr`, capturing
+/// exact lexical `require("...")` targets for any module-prefixed type references (`T.Item`).
+pub fn lower_ast_type(ty: &AstType, scope_requires: &BTreeMap<String, String>) -> TypeExpr {
     match ty {
         AstType::Nil { span } => TypeExpr::Nil { span: *span },
         AstType::Reference {
@@ -290,8 +291,12 @@ pub fn lower_ast_type(ty: &AstType) -> TypeExpr {
             if !params.is_empty() {
                 return TypeExpr::Unsupported { span: *span };
             }
+            let resolved_module = prefix
+                .as_deref()
+                .and_then(|p| scope_requires.get(p).cloned());
             TypeExpr::Reference {
                 prefix: prefix.clone(),
+                resolved_module,
                 name: name.clone(),
                 span: *span,
             }
@@ -305,11 +310,17 @@ pub fn lower_ast_type(ty: &AstType) -> TypeExpr {
             span: *span,
         },
         AstType::Union { types, span } => TypeExpr::Union {
-            types: types.iter().map(lower_ast_type).collect(),
+            types: types
+                .iter()
+                .map(|t| lower_ast_type(t, scope_requires))
+                .collect(),
             span: *span,
         },
         AstType::Intersection { types, span } => TypeExpr::Intersection {
-            types: types.iter().map(lower_ast_type).collect(),
+            types: types
+                .iter()
+                .map(|t| lower_ast_type(t, scope_requires))
+                .collect(),
             span: *span,
         },
         AstType::Table {
@@ -319,11 +330,14 @@ pub fn lower_ast_type(ty: &AstType) -> TypeExpr {
         } => TypeExpr::Table {
             props: props
                 .iter()
-                .map(|p| (p.name.clone(), lower_ast_type(&p.ty)))
+                .map(|p| (p.name.clone(), lower_ast_type(&p.ty, scope_requires)))
                 .collect(),
-            indexer: indexer
-                .as_ref()
-                .map(|idx| Box::new((lower_ast_type(&idx.key), lower_ast_type(&idx.value)))),
+            indexer: indexer.as_ref().map(|idx| {
+                Box::new((
+                    lower_ast_type(&idx.key, scope_requires),
+                    lower_ast_type(&idx.value, scope_requires),
+                ))
+            }),
             span: *span,
         },
         AstType::Unsupported { span } => TypeExpr::Unsupported { span: *span },
@@ -363,9 +377,20 @@ fn resolve_inner(
         TypeExpr::Unsupported { .. } => {
             Err("unsupported type annotation on RoGrid boundary".to_string())
         }
-        TypeExpr::Reference { prefix, name, .. } => {
-            resolve_reference(prefix.as_deref(), name, module, project, visiting, depth)
-        }
+        TypeExpr::Reference {
+            prefix,
+            resolved_module,
+            name,
+            ..
+        } => resolve_reference(
+            prefix.as_deref(),
+            resolved_module.as_deref(),
+            name,
+            module,
+            project,
+            visiting,
+            depth,
+        ),
         TypeExpr::Union { types, .. } => {
             let mut resolved = Vec::with_capacity(types.len());
             let mut has_nil = false;
@@ -474,6 +499,7 @@ fn push_union_item(item: LuauType, out: &mut Vec<LuauType>, has_nil: &mut bool) 
 
 fn resolve_reference(
     prefix: Option<&str>,
+    resolved_module: Option<&str>,
     name: &str,
     module: &ModuleIr,
     project: &ProjectIr,
@@ -481,19 +507,13 @@ fn resolve_reference(
     depth: usize,
 ) -> Result<LuauType, String> {
     if let Some(module_binding) = prefix {
-        let local_require = project
-            .type_registry
-            .require_bindings
-            .get(&module.relative_path)
-            .and_then(|map| map.get(module_binding));
-
-        if module_binding == "Enum" && local_require.is_none() {
+        if module_binding == "Enum" && resolved_module.is_none() {
             return RobloxType::from_enum_name(name)
                 .map(LuauType::Roblox)
                 .ok_or_else(|| format!("unknown Roblox enum `Enum.{name}`"));
         }
 
-        let Some(target_req) = local_require else {
+        let Some(target_req) = resolved_module else {
             return Err(format!(
                 "cannot resolve type `{module_binding}.{name}`: `{module_binding}` is not a known required module"
             ));

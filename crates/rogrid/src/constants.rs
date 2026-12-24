@@ -169,12 +169,12 @@ pub const STATE_METHOD_PLAYER: &str = "player";
 pub const STATE_METHOD_DICT: &str = "dict";
 pub const STATE_METHOD_WATCH: &str = "watch";
 pub const STATE_OPT_PUBLIC: &str = "public";
-pub const STATE_OPT_PRIVATE: &str = "private";
 pub const STATE_INTERNAL_START_SERVER: &str = "_rogridStartServer";
 pub const STATE_INTERNAL_START_CLIENT: &str = "_rogridStartClient";
 pub const STATE_INTERNAL_REGISTER: &str = "_rogridRegister";
 pub const STATE_INTERNAL_MAKE_CLIENT_MODULE: &str = "_rogridMakeClientModule";
-pub const GENERATED_STATE_RUNTIME_MODULE: &str = "_StateRuntime";
+pub const GENERATED_STATE_SERVER_RUNTIME_MODULE: &str = "_StateServer";
+pub const GENERATED_STATE_CLIENT_RUNTIME_MODULE: &str = "_StateClient";
 pub const GENERATED_STATE_DIR: &str = "_State";
 pub const ROBLOX_STATE_REMOTE: &str = "RoGridState";
 
@@ -237,10 +237,8 @@ pub const COMPANION_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const COMPANION_MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const COMPANION_MAX_CONNECTIONS: usize = 32;
 pub const COMPANION_MAX_SESSIONS: usize = 64;
-pub const COMPANION_HTTP_TIMEOUT_SECS: u64 = 5;
-pub const COMPANION_WS_READ_TIMEOUT_MS: u64 = 250;
-pub const COMPANION_ACCEPT_POLL_MS: u64 = 25;
-pub const COMPANION_ACCEPT_ERR_BACKOFF_MS: u64 = 50;
+pub const COMPANION_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+pub const COMPANION_BROADCAST_CAPACITY: usize = 64;
 
 /// Stdio MCP server constants.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";

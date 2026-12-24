@@ -59,7 +59,7 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 - Keep Rust CLI constants (`crates/rogrid/src/constants.rs`) and Studio plugin config (`plugin/config.luau`) separate; verify shared wire values (port, protocol version, WS path, attribute names) stay in sync via tests rather than merging or codegenning them.
 - Companion/dev metadata and future inspector hooks must only emit in `EmitMode::Dev` and never leak into `rogrid build` (`EmitMode::Release`).
 - `crates/rogrid/src/plugin/`, `companion/`, and `mcp/` must not import from `compiler/features/*` internals; read compiler metadata through `CompileOutput` / `ProjectSchema` (`Feature::collect_schema`).
-- The local Companion server binds strictly to `127.0.0.1`, validates `Host`/browser `Origin`, and requires bearer auth on client/MCP routes.
+- The local Companion server binds strictly to `127.0.0.1` and validates `Host` and browser `Origin`.
 
 ## Pre-1.0 Policy (Temporary — remove at v1.0)
 

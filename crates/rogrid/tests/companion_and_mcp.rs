@@ -331,15 +331,15 @@ return Combat
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     received.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if received.contains("\"type\":\"error\"") {
+                    if received.contains("\"type\":\"rejected\"") {
                         break;
                     }
                 }
             }
         }
         assert!(
-            received.contains("\"type\":\"error\""),
-            "expected error frame for {bad_hello}, got: {received}"
+            received.contains("\"type\":\"rejected\"") && received.contains("\"retryable\":false"),
+            "expected permanent rejected frame for {bad_hello}, got: {received}"
         );
     }
 
@@ -395,6 +395,49 @@ return Combat
     assert_eq!(lobby_schema["endpoints"][0]["name"], "join");
     assert_eq!(lobby_schema["states"].as_array().unwrap().len(), 1);
     assert_eq!(lobby_schema["states"][0]["name"], "banner");
+
+    // Unknown place returns an MCP error live just like offline.
+    let bad_place_resp = mcp::handle_request_json(
+        dir.path(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{"place":"nonexistent"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(bad_place_resp["result"]["isError"], true);
+
+    // A stale lockfile in another project pointing at this server's port must NOT return
+    // `battle-royale`'s schema to that other project.
+    let other_dir = TempDir::new("other-project-stale-lock");
+    write_file(
+        other_dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"other-game\"\n",
+    );
+    write_file(
+        other_dir.path(),
+        ".rogrid/companion.json",
+        &json!({
+            "protocol_version": constants::COMPANION_PROTOCOL_VERSION,
+            "port": server.port(),
+            "pid": 999999,
+            "project": "other-game",
+            "places": []
+        })
+        .to_string(),
+    );
+    let other_schema = mcp::handle_request_json(
+        other_dir.path(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{}}}"#,
+    )
+    .unwrap();
+    assert_eq!(other_schema["result"]["isError"], false);
+    assert_eq!(
+        other_schema["result"]["structuredContent"]["source"],
+        "static"
+    );
+    assert_eq!(
+        other_schema["result"]["structuredContent"]["project"],
+        "other-game"
+    );
 
     drop(lobby_ws);
     drop(arena_ws);

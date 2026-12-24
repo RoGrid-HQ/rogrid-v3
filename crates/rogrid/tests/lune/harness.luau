@@ -18,8 +18,10 @@ local function createSignal()
 			return conn
 		end,
 		_fire = function(self, ...)
+			-- Match Roblox RBXScriptSignal LIFO firing order (newest listener first).
 			local snapshot = table.clone(listeners)
-			for _, conn in snapshot do
+			for i = #snapshot, 1, -1 do
+				local conn = snapshot[i]
 				if conn.Connected then
 					conn._fn(...)
 				end
@@ -235,6 +237,7 @@ function Harness.new(outDir)
 	local clientEnvs = {}
 	local deferredQueue = {}
 	local spawnedErrors = {}
+	local failNextFireClientFor = nil
 
 	local function createRemoteInstance(className)
 		local inst = makeInstance(className, className)
@@ -252,6 +255,10 @@ function Harness.new(outDir)
 			end
 
 			function inst:FireClient(target, ...)
+				if failNextFireClientFor == target then
+					failNextFireClientFor = nil
+					error("Simulated FireClient delivery failure")
+				end
 				local sig = inst._clientSignals[target]
 				if sig ~= nil then
 					sig:_fire(...)
@@ -511,6 +518,9 @@ function Harness.new(outDir)
 		server = server,
 		services = services,
 		spawnedErrors = spawnedErrors,
+		failNextFireClient = function(targetPlayer)
+			failNextFireClientFor = targetPlayer
+		end,
 	}
 
 	function world.makeTeam(name)

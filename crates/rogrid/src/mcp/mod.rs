@@ -202,7 +202,9 @@ fn handle_status(project_root: &Path) -> Value {
             "sessions": status.sessions,
         }),
         Err(CompanionClientError::NotRunning) => offline_status(project_root, None),
-        Err(CompanionClientError::Http(err)) => offline_status(project_root, Some(err)),
+        Err(CompanionClientError::BadRequest(err)) | Err(CompanionClientError::Http(err)) => {
+            offline_status(project_root, Some(err))
+        }
     }
 }
 
@@ -210,11 +212,14 @@ fn places_from_config(cfg: &config::ProjectConfig) -> Vec<Value> {
     cfg.places
         .iter()
         .map(|(name, place)| {
-            json!({
-                "name": name,
-                "groups": place.groups,
-                "connectedSessions": []
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), json!(name));
+            obj.insert("groups".into(), json!(place.groups));
+            if !place.place_ids.is_empty() {
+                obj.insert("placeIds".into(), json!(place.place_ids));
+            }
+            obj.insert("connectedSessions".into(), json!([]));
+            Value::Object(obj)
         })
         .collect()
 }
@@ -270,19 +275,21 @@ fn handle_places(project_root: &Path) -> Value {
 }
 
 fn handle_schema(project_root: &Path, place: Option<&str>) -> Result<Value, String> {
-    if let Ok(schema) =
-        CompanionClient::from_project(project_root).and_then(|c| c.fetch_schema(place))
-    {
-        return Ok(json!({
-            "source": "live",
-            "project": schema.project,
-            "place": schema.place,
-            "compileStatus": schema.compile_status,
-            "stale": schema.stale,
-            "errorCount": schema.error_count,
-            "endpoints": schema.endpoints,
-            "states": schema.states,
-        }));
+    match CompanionClient::from_project(project_root).and_then(|c| c.fetch_schema(place)) {
+        Ok(schema) => {
+            return Ok(json!({
+                "source": "live",
+                "project": schema.project,
+                "place": schema.place,
+                "compileStatus": schema.compile_status,
+                "stale": schema.stale,
+                "errorCount": schema.error_count,
+                "endpoints": schema.endpoints,
+                "states": schema.states,
+            }));
+        }
+        Err(CompanionClientError::BadRequest(msg)) => return Err(msg),
+        Err(CompanionClientError::NotRunning | CompanionClientError::Http(_)) => {}
     }
 
     // Fallback: run an in-memory check compile with zero disk writes so agents still get
@@ -321,21 +328,26 @@ fn handle_schema(project_root: &Path, place: Option<&str>) -> Result<Value, Stri
         ));
     }
 
-    if let Some(target_place) = place
-        && output.project.config.is_multi_place()
-        && !output.project.config.places.contains_key(target_place)
-    {
-        return Err(format!(
-            "unknown place `{target_place}` (declared places: {})",
-            output
-                .project
-                .config
-                .places
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    if let Some(target_place) = place {
+        if !output.project.config.is_multi_place() {
+            return Err(format!(
+                "project `{}` is single-place and does not declare place `{target_place}`",
+                output.project.config.project.name
+            ));
+        }
+        if !output.project.config.places.contains_key(target_place) {
+            return Err(format!(
+                "unknown place `{target_place}` (declared places: {})",
+                output
+                    .project
+                    .config
+                    .places
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
 
     let snapshot = output.schema.filtered_for_place(place);

@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod diagnostics;
 pub mod feature;
 pub mod features;
@@ -115,30 +116,19 @@ fn compile_internal(
             source: parsed.source.contents.clone(),
         });
 
-        if !parsed.ast.require_bindings.is_empty() {
-            let bindings = project
-                .type_registry
-                .require_bindings
-                .entry(parsed.source.relative_path.clone())
-                .or_default();
-            for rb in &parsed.ast.require_bindings {
-                bindings.insert(rb.binding.clone(), rb.target.clone());
-            }
-        }
-
-        if !parsed.ast.type_aliases.is_empty() {
+        if !parsed.analysis.type_aliases.is_empty() {
             let aliases = project
                 .type_registry
                 .type_aliases
                 .entry(parsed.source.relative_path.clone())
                 .or_default();
-            for alias in &parsed.ast.type_aliases {
+            for alias in &parsed.analysis.type_aliases {
                 aliases.insert(
                     alias.name.clone(),
                     types::TypeAliasIr {
                         exported: alias.exported,
                         has_generics: alias.has_generics,
-                        ty: types::lower_ast_type(&alias.ty),
+                        ty: types::lower_ast_type(&alias.ty, &alias.scope_requires),
                     },
                 );
             }

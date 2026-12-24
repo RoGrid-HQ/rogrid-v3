@@ -130,16 +130,24 @@ fn build_net_module_stub(net_mod: &NetModuleIr) -> String {
                 }
             }
             EndpointDirection::ServerToClient => {
+                let target_param = unique_param_name("target", &sig.payload_params);
+                let excluded_param = unique_param_name("excluded", &sig.payload_params);
                 let fire_params = if formatted_params.is_empty() {
-                    "target: PlayerTarget".to_string()
+                    format!("{target_param}: PlayerTarget")
                 } else {
-                    format!("target: PlayerTarget, {}", formatted_params.join(", "))
+                    format!(
+                        "{target_param}: PlayerTarget, {}",
+                        formatted_params.join(", ")
+                    )
                 };
                 let all_params = formatted_params.join(", ");
                 let except_params = if formatted_params.is_empty() {
-                    "excluded: PlayerTarget".to_string()
+                    format!("{excluded_param}: PlayerTarget")
                 } else {
-                    format!("excluded: PlayerTarget, {}", formatted_params.join(", "))
+                    format!(
+                        "{excluded_param}: PlayerTarget, {}",
+                        formatted_params.join(", ")
+                    )
                 };
 
                 out.push_str(&format!(
@@ -185,16 +193,24 @@ pub(crate) fn render_net_module_type(net_mod: &NetModuleIr) -> String {
                 ));
             }
             EndpointDirection::ServerToClient => {
+                let target_param = unique_param_name("target", &sig.payload_params);
+                let excluded_param = unique_param_name("excluded", &sig.payload_params);
                 let fire_params = if formatted_params.is_empty() {
-                    "target: PlayerTarget".to_string()
+                    format!("{target_param}: PlayerTarget")
                 } else {
-                    format!("target: PlayerTarget, {}", formatted_params.join(", "))
+                    format!(
+                        "{target_param}: PlayerTarget, {}",
+                        formatted_params.join(", ")
+                    )
                 };
                 let all_params = formatted_params.join(", ");
                 let except_params = if formatted_params.is_empty() {
-                    "excluded: PlayerTarget".to_string()
+                    format!("{excluded_param}: PlayerTarget")
                 } else {
-                    format!("excluded: PlayerTarget, {}", formatted_params.join(", "))
+                    format!(
+                        "{excluded_param}: PlayerTarget, {}",
+                        formatted_params.join(", ")
+                    )
                 };
                 out.push_str(&format!(
                     "\tread {key}: {{\n\t\tread fire: ({fire_params}) -> (),\n\t\tread fireAll: ({all_params}) -> (),\n\t\tread fireExcept: ({except_params}) -> (),\n\t}},\n"
@@ -204,6 +220,19 @@ pub(crate) fn render_net_module_type(net_mod: &NetModuleIr) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+fn unique_param_name(preferred: &str, payload_params: &[(String, LuauType)]) -> String {
+    if !payload_params.iter().any(|(name, _)| name == preferred) {
+        return preferred.to_string();
+    }
+    let mut candidate = format!("_{preferred}");
+    let mut idx = 1usize;
+    while payload_params.iter().any(|(name, _)| name == &candidate) {
+        candidate = format!("_{preferred}{idx}");
+        idx += 1;
+    }
+    candidate
 }
 
 fn format_return_type(return_types: &[LuauType]) -> String {

@@ -26,7 +26,7 @@ pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mu
                         let target = &project.modules[target_idx];
                         format_roblox_require(module, target, is_multi_place)
                     }
-                    ResolvedTarget::Virtual(vm) => vm.roblox_require.clone(),
+                    ResolvedTarget::Virtual(vm) => vm.roblox_require_for(module.realm).to_string(),
                 };
                 emit_plan.add_source_edit(
                     module.relative_path.clone(),

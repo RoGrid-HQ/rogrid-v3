@@ -7,12 +7,19 @@ use serde::{Deserialize, Serialize};
 use crate::config;
 use crate::constants;
 
+pub fn canonical_project_root(project_root: &Path) -> String {
+    let canonical = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    canonical.to_string_lossy().into_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompanionLockfile {
     pub protocol_version: u32,
     pub port: u16,
     pub pid: u32,
     pub project: String,
+    #[serde(default)]
+    pub project_root: String,
     pub places: Vec<String>,
 }
 

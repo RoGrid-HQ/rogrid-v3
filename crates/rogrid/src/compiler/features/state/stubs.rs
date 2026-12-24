@@ -50,18 +50,35 @@ pub fn emit_stubs(project: &ProjectIr, state_ir: &StateIr, emit_plan: &mut EmitP
 fn rogrid_state_types_decl() -> String {
     format!(
         r#"export type function ReadOnly(ty: type): type
+	local seen: {{ [type]: type }} = {{}}
 	local function ro(t: type): type
+		local cached = seen[t]
+		if cached ~= nil then
+			return cached
+		end
 		if t:is("union") then
 			local comps = {{}}
 			for _, c in t:components() do
 				table.insert(comps, ro(c))
 			end
-			return types.unionof(table.unpack(comps))
+			local res = types.unionof(table.unpack(comps))
+			seen[t] = res
+			return res
+		end
+		if t:is("intersection") then
+			local comps = {{}}
+			for _, c in t:components() do
+				table.insert(comps, ro(c))
+			end
+			local res = types.intersectionof(table.unpack(comps))
+			seen[t] = res
+			return res
 		end
 		if not t:is("table") then
 			return t
 		end
 		local out = types.newtable()
+		seen[t] = out
 		local idx = t:indexer()
 		if idx ~= nil then
 			out:setindexer(idx.index, ro(idx.readresult))
@@ -92,11 +109,7 @@ export type function Present(ty: type): type
 	return types.unionof(table.unpack(comps))
 end
 
-export type GlobalOptions = {{
-	read {private}: boolean?,
-}}
-
-export type PublicOptions = {{
+export type StateOptions = {{
 	read {public}: boolean?,
 }}
 
@@ -136,7 +149,6 @@ export type WatchConnection = {{
 	Disconnect: (self: WatchConnection) -> (),
 }}
 "#,
-        private = constants::STATE_OPT_PRIVATE,
         public = constants::STATE_OPT_PUBLIC,
     )
 }
@@ -149,15 +161,15 @@ fn build_rogrid_state_stub() -> String {
     let types_decl = rogrid_state_types_decl();
     format!(
         r#"{header}{types_decl}
-local function {global}<T>(initial: T, options: GlobalOptions?): Global<T>
+local function {global}<T>(initial: T, options: StateOptions?): Global<T>
 	error("RoGrid editor stub: cannot execute directly")
 end
 
-local function {player}<T>(initial: T, options: PublicOptions?): PlayerState<T>
+local function {player}<T>(initial: T, options: StateOptions?): PlayerState<T>
 	error("RoGrid editor stub: cannot execute directly")
 end
 
-local function {dict}<K, V>(initial: {{ [K]: V }}, options: PublicOptions?): Dict<K, V>
+local function {dict}<K, V>(initial: {{ [K]: V }}, options: StateOptions?): Dict<K, V>
 	error("RoGrid editor stub: cannot execute directly")
 end
 

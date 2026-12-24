@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use rogrid_luau::{ParseOutput, Span};
 
+use crate::compiler::analysis::ModuleAnalysis;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::layout::{display_forward_slashes, roblox_instance_key};
 use crate::compiler::luau;
@@ -100,6 +101,7 @@ pub struct SourceFile {
 pub struct ParsedFile {
     pub source: SourceFile,
     pub ast: ParseOutput,
+    pub analysis: ModuleAnalysis,
 }
 
 /// Feature-agnostic module metadata kept in `ProjectIr` after `extract`.
@@ -161,8 +163,19 @@ pub struct VirtualModule {
     pub scope: Scope,
     /// Realms allowed to import this virtual module. Empty means any realm.
     pub allowed_realms: Vec<Realm>,
-    /// Exact Roblox Luau `require(...)` expression emitted in compiled output.
+    /// Default Roblox Luau `require(...)` expression emitted in compiled output.
     pub roblox_require: String,
+    /// Optional per-realm override for `roblox_require` (e.g., server vs client state runtime).
+    pub roblox_require_by_realm: BTreeMap<Realm, String>,
+}
+
+impl VirtualModule {
+    pub fn roblox_require_for(&self, realm: Realm) -> &str {
+        self.roblox_require_by_realm
+            .get(&realm)
+            .map(String::as_str)
+            .unwrap_or(&self.roblox_require)
+    }
 }
 
 /// Extra Rojo service mount contributed by a feature (e.g. `ReplicatedStorage.Packages`)
