@@ -122,7 +122,8 @@ fn build_proxy_module(net_mod: &NetModuleIr) -> String {
     out.push_str(&luau::runtime_require_line(
         constants::GENERATED_RUNTIME_MODULE,
     ));
-    out.push_str("local Net = {}\n\n");
+    out.push_str(&stubs::render_net_module_type(net_mod));
+    out.push_str("\nlocal Net: { [string]: unknown } = {}\n\n");
 
     for ep in &net_mod.endpoints {
         let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
@@ -152,7 +153,7 @@ fn build_proxy_module(net_mod: &NetModuleIr) -> String {
         }
     }
 
-    out.push_str("\nreturn Net\n");
+    out.push_str("\nreturn (Net :: unknown) :: NetModule\n");
     out
 }
 

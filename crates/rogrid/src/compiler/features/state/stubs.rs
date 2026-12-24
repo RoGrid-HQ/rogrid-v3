@@ -50,11 +50,11 @@ pub fn emit_stubs(project: &ProjectIr, state_ir: &StateIr, emit_plan: &mut EmitP
 fn rogrid_state_types_decl() -> String {
     format!(
         r#"export type GlobalOptions = {{
-	{private}: boolean?,
+	read {private}: boolean?,
 }}
 
 export type PublicOptions = {{
-	{public}: boolean?,
+	read {public}: boolean?,
 }}
 
 export type ViewerTarget = Player | {{ Player }} | Team
@@ -142,9 +142,8 @@ return {{
     )
 }
 
-fn build_state_module_stub(state_mod: &StateModuleIr) -> String {
-    let mut out = String::from(luau::GENERATED_HEADER);
-    out.push_str("export type StateModule = {\n");
+pub(crate) fn render_state_module_type(state_mod: &StateModuleIr) -> String {
+    let mut out = String::from("export type StateModule = {\n");
 
     for decl in &state_mod.decls {
         let Some(client_ty) = render_client_state_type(decl) else {
@@ -157,8 +156,14 @@ fn build_state_module_stub(state_mod: &StateModuleIr) -> String {
         ));
     }
 
-    out.push_str("}\n\n");
-    out.push_str("return (nil :: unknown) :: StateModule\n");
+    out.push_str("}\n");
+    out
+}
+
+fn build_state_module_stub(state_mod: &StateModuleIr) -> String {
+    let mut out = String::from(luau::GENERATED_HEADER);
+    out.push_str(&render_state_module_type(state_mod));
+    out.push_str("\nreturn (nil :: unknown) :: StateModule\n");
     out
 }
 

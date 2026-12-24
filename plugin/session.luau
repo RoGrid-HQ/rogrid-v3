@@ -190,9 +190,10 @@ function Session.create(options: SessionOptions): SessionHandle
 					break
 				end
 				local nextIdentity = Studio.readIdentity()
-				if activeSocket and identityChanged(state.identity, nextIdentity) then
+				local socket = activeSocket
+				if socket and identityChanged(state.identity, nextIdentity) then
 					state.identity = nextIdentity
-					activeSocket.send(Transport.buildIdentityPayload("identity", nextIdentity))
+					socket.send(Transport.buildIdentityPayload("identity", nextIdentity))
 					notify()
 				end
 			elseif
