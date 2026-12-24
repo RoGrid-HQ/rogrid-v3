@@ -280,8 +280,15 @@ struct BootScript {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EmitPlan {
     files: BTreeMap<PathBuf, String>,
+    luau_instance_keys: HashMap<PathBuf, PathBuf>,
     boot_scripts: BTreeMap<PathBuf, BootScript>,
     source_edits: BTreeMap<PathBuf, Vec<TextEdit>>,
+}
+
+fn is_luau_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e == constants::LUAU_EXTENSION)
 }
 
 impl EmitPlan {
@@ -290,7 +297,13 @@ impl EmitPlan {
     }
 
     pub fn insert(&mut self, relative_path: impl Into<PathBuf>, contents: impl Into<String>) {
-        self.files.insert(relative_path.into(), contents.into());
+        let path = relative_path.into();
+        if is_luau_path(&path) {
+            self.luau_instance_keys
+                .entry(roblox_instance_key(&path))
+                .or_insert_with(|| path.clone());
+        }
+        self.files.insert(path, contents.into());
     }
 
     /// Inserts a file into the plan, reporting a `layout/output-collision` diagnostic
@@ -304,19 +317,15 @@ impl EmitPlan {
         diagnostics: &mut Diagnostics,
     ) {
         let path = relative_path.into();
-        let candidate_instance = roblox_instance_key(&path);
-        let colliding = self.files.keys().find(|existing| {
-            **existing == path
-                || (existing
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e == constants::LUAU_EXTENSION)
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e == constants::LUAU_EXTENSION)
-                    && roblox_instance_key(existing) == candidate_instance)
-        });
+        let colliding = if self.files.contains_key(&path) {
+            Some(path.clone())
+        } else if is_luau_path(&path) {
+            self.luau_instance_keys
+                .get(&roblox_instance_key(&path))
+                .cloned()
+        } else {
+            None
+        };
         if let Some(existing_path) = colliding {
             let source_hint = source_file
                 .as_ref()
@@ -327,14 +336,14 @@ impl EmitPlan {
                 format!(
                     "output file `{}` collides with RoGrid-generated `{}`{source_hint}",
                     display_forward_slashes(&path),
-                    display_forward_slashes(existing_path)
+                    display_forward_slashes(&existing_path)
                 ),
                 source_file,
                 None,
             );
             return;
         }
-        self.files.insert(path, contents.into());
+        self.insert(path, contents);
     }
 
     /// Contributes a source-span edit to a discovered user module (keyed by `module.relative_path`).
@@ -397,7 +406,7 @@ impl EmitPlan {
                 first = false;
             }
             if !first {
-                self.files.insert(boot_path, out);
+                self.insert(boot_path, out);
             }
         }
     }
