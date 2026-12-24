@@ -1,4 +1,3 @@
-pub mod analysis;
 pub mod ast;
 pub mod constants;
 mod decode;
@@ -8,9 +7,8 @@ use std::slice;
 use std::sync::Once;
 
 pub use ast::{
-    AstTableIndexer, AstTableProp, AstType, Block, ExportedCall, Expr, FunctionExpr, LocalBinding,
-    LocalId, MemberCall, RequireBinding, RequireCall, Stat, TableItem, TableItemKind,
-    TypeAliasDecl, UnaryOp,
+    AstTableIndexer, AstTableProp, AstType, Block, Expr, FunctionExpr, LocalBinding, LocalId, Stat,
+    TableItem, TableItemKind, UnaryOp,
 };
 
 static INIT_FLAGS: Once = Once::new();
@@ -51,11 +49,6 @@ pub struct ParseOutput {
     pub hot_comments: Vec<HotComment>,
     pub errors: Vec<SyntaxError>,
     pub root: Block,
-    pub requires: Vec<RequireCall>,
-    pub require_bindings: Vec<RequireBinding>,
-    pub type_aliases: Vec<TypeAliasDecl>,
-    pub exported_calls: Vec<ExportedCall>,
-    pub member_calls: Vec<MemberCall>,
 }
 
 impl ParseOutput {
@@ -115,20 +108,12 @@ pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
     drop(guard);
 
     match decoded {
-        Ok(payload) => {
-            let analyzed = analysis::analyze_module(&payload.root);
-            ParseOutput {
-                lines: payload.lines,
-                hot_comments: payload.hot_comments,
-                errors: payload.errors,
-                root: payload.root,
-                requires: analyzed.requires,
-                require_bindings: analyzed.require_bindings,
-                type_aliases: analyzed.type_aliases,
-                exported_calls: analyzed.exported_calls,
-                member_calls: analyzed.member_calls,
-            }
-        }
+        Ok(payload) => ParseOutput {
+            lines: payload.lines,
+            hot_comments: payload.hot_comments,
+            errors: payload.errors,
+            root: payload.root,
+        },
         Err(err) => {
             let zero = Span {
                 begin: Position { line: 0, column: 0 },
@@ -145,11 +130,6 @@ pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
                     body: Vec::new(),
                     span: zero,
                 },
-                requires: Vec::new(),
-                require_bindings: Vec::new(),
-                type_aliases: Vec::new(),
-                exported_calls: Vec::new(),
-                member_calls: Vec::new(),
             }
         }
     }
@@ -211,117 +191,7 @@ return {
     }
 
     #[test]
-    fn extracts_string_require_calls_and_ignores_shadowed_local() {
-        let src = r#"--!strict
-local Math = require("@shared/Math")
-local Helper = require "./Helper"
-
-local function loadLater()
-    return require("@lobby/server/Queue")
-end
-
-local function shadowed()
-    local require = function(_: string) return nil end
-    return require("@not/a/real/import")
-end
-"#;
-        let out = parse(src);
-        assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
-        assert_eq!(out.requires.len(), 3);
-        assert_eq!(out.requires[0].target, "@shared/Math");
-        assert_eq!(out.requires[0].arg_span.begin.line, 1);
-        assert_eq!(out.requires[1].target, "./Helper");
-        assert_eq!(out.requires[2].target, "@lobby/server/Queue");
-    }
-
-    #[test]
-    fn extracts_bindings_type_aliases_and_exported_calls() {
-        let src = r#"--!strict
-local Net = require("@rogrid/net")
-local Types = require("@shared/Types")
-
-export type Purchase = {
-    itemId: string,
-    qty: number,
-    tags: { string }?,
-}
-
-export type Box<T> = { value: T }
-
-local buy = Net.remote(function(player: Player, req: Types.Purchase): boolean
-    return true
-end)
-
-local aim = Net.remote({ unreliable = true }, function(player: Player, dir: Vector3)
-end)
-
-return {
-    buy = buy,
-    aim = aim,
-}
-"#;
-        let out = parse(src);
-        assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
-        assert_eq!(out.require_bindings.len(), 2);
-        assert_eq!(out.require_bindings[0].binding, "Net");
-        assert_eq!(out.require_bindings[0].target, "@rogrid/net");
-        assert_eq!(out.type_aliases.len(), 2);
-        assert_eq!(out.type_aliases[0].name, "Purchase");
-        assert!(out.type_aliases[0].exported);
-        assert!(!out.type_aliases[0].has_generics);
-        assert_eq!(out.type_aliases[1].name, "Box");
-        assert!(out.type_aliases[1].has_generics);
-        assert_eq!(out.exported_calls.len(), 2);
-        assert_eq!(out.exported_calls[0].export_name, "buy");
-        assert_eq!(out.exported_calls[0].object, "Net");
-        assert_eq!(out.exported_calls[0].method, "remote");
-        assert_eq!(out.exported_calls[1].export_name, "aim");
-        assert_eq!(out.exported_calls[1].args.len(), 2);
-    }
-
-    #[test]
-    fn tracks_aliased_modules_aliased_methods_parenthesized_and_frozen_returns() {
-        let src = r#"--!strict
-local Net = require("@rogrid/net")
-local State = require("@rogrid/state")
-
-local N2 = Net
-local remote = Net.remote
-local g = State.global
-
-local match = g({ round = 1 })
-
-local M = {}
-M.buy = remote(function(player: Player) end)
-M.sell = N2.remote(function(player: Player) end)
-M.match = match
-
-return table.freeze((M))
-"#;
-        let out = parse(src);
-        assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
-        assert_eq!(out.exported_calls.len(), 3);
-        assert_eq!(out.exported_calls[0].export_name, "buy");
-        assert_eq!(out.exported_calls[1].export_name, "sell");
-        assert_eq!(out.exported_calls[2].export_name, "match");
-        assert_eq!(out.exported_calls[2].require_target, "@rogrid/state");
-
-        // Inline `return table.freeze({ ... })` also works.
-        let inline_frozen = r#"--!strict
-local Net = require("@rogrid/net")
-return table.freeze({
-    ping = Net.remote(function(player: Player) end),
-})
-"#;
-        let out2 = parse(inline_frozen);
-        assert!(!out2.has_errors(), "{:?}", out2.errors);
-        assert_eq!(out2.exported_calls.len(), 1);
-        assert_eq!(out2.exported_calls[0].export_name, "ping");
-    }
-
-    #[test]
     fn handles_deeply_nested_ui_trees_callbacks_elseif_and_concat_chains() {
-        // 60 nested Vide/React-style UI calls (~300 JSON depth levels previously, panicked at 25).
         let mut ui = String::from("--!strict\nlocal function render(e: any)\n\treturn ");
         for _ in 0..60 {
             ui.push_str("e(\"Frame\", { child = ");
@@ -334,7 +204,6 @@ return table.freeze({
         let ui_out = parse(&ui);
         assert!(!ui_out.has_errors(), "{:?}", ui_out.errors);
 
-        // 150-branch elseif chain (previously panicked at 120).
         let mut if_chain = String::from(
             "--!strict\nlocal function f(x: number): number\n\tif x == 0 then return 0\n",
         );
@@ -345,7 +214,6 @@ return table.freeze({
         let if_out = parse(&if_chain);
         assert!(!if_out.has_errors(), "{:?}", if_out.errors);
 
-        // 150-term string concat chain (previously panicked at 122).
         let mut concat = String::from("--!strict\nlocal s = \"0\"");
         for i in 1..=150 {
             concat.push_str(&format!(" .. \"{i}\""));
@@ -354,7 +222,6 @@ return table.freeze({
         let concat_out = parse(&concat);
         assert!(!concat_out.has_errors(), "{:?}", concat_out.errors);
 
-        // 50 nested callbacks (previously panicked at 20).
         let mut cb = String::from("--!strict\nlocal function run(f: any)\n");
         for _ in 0..50 {
             cb.push_str("\tf(function()\n");
@@ -394,72 +261,6 @@ return table.freeze({
         assert_eq!(type_args.len(), 2);
         assert!(matches!(&type_args[0], AstType::Reference { name, .. } if name == "Team"));
         assert!(matches!(&type_args[1], AstType::Reference { name, .. } if name == "number"));
-    }
-
-    #[test]
-    fn extracts_member_calls_with_annotations_nested_tables_and_type_assertions() {
-        let src = r#"--!strict
-local State = require("@rogrid/state")
-
-type Save = { level: number }
-
-local match = State.global({ arena = "Dunes", timeLeft = 60, nested = { ok = true } })
-local admin = State.global({ private = true }, { logs = {} :: { string } })
-local save = State.player(nil :: Save?)
-local scores: { [Team]: { points: number } } = State.dict({ points = 0 })
-
-local function helper()
-    State.show(admin, player)
-end
-"#;
-        let out = parse(src);
-        assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
-        assert_eq!(out.member_calls.len(), 5);
-        assert!(out.member_calls[0].top_level);
-        assert_eq!(out.member_calls[0].method, "global");
-        assert_eq!(out.member_calls[0].binding_name.as_deref(), Some("match"));
-        assert!(out.member_calls[1].top_level);
-        assert_eq!(out.member_calls[1].args.len(), 2);
-        assert!(out.member_calls[2].top_level);
-        assert!(matches!(
-            out.member_calls[2].args[0],
-            Expr::TypeAssertion { .. }
-        ));
-        assert!(out.member_calls[3].top_level);
-        assert!(out.member_calls[3].binding_annotation.is_some());
-        assert!(!out.member_calls[4].top_level);
-        assert_eq!(out.member_calls[4].method, "show");
-    }
-
-    #[test]
-    fn clears_stale_table_exports_when_fields_or_table_are_overwritten() {
-        let overwritten_field = r#"--!strict
-local Net = require("@rogrid/net")
-local M = {}
-M.buy = Net.remote(function(player: Player) end)
-M.sell = Net.remote(function(player: Player) end)
-M.buy = function() end
-M.keep = Net.remote(function(player: Player) end)
-M.sell = nil
-return M
-"#;
-        let out = parse(overwritten_field);
-        assert!(!out.has_errors(), "{:?}", out.errors);
-        assert_eq!(out.exported_calls.len(), 1);
-        assert_eq!(out.exported_calls[0].export_name, "keep");
-        // All 3 `Net.remote` calls are still recorded as member_calls so `net/unexported-remote` catches them!
-        assert_eq!(out.member_calls.len(), 3);
-
-        let overwritten_table = r#"--!strict
-local Net = require("@rogrid/net")
-local M = { buy = Net.remote(function(player: Player) end) }
-M = getSomething()
-return M
-"#;
-        let out2 = parse(overwritten_table);
-        assert!(!out2.has_errors(), "{:?}", out2.errors);
-        assert!(out2.exported_calls.is_empty());
-        assert_eq!(out2.member_calls.len(), 1);
     }
 
     #[test]

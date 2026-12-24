@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use rogrid_luau::{ExportedCall, Expr, TableItem};
+use rogrid_luau::{Expr, TableItem};
 
+use crate::compiler::analysis::ExportedCall;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
     EndpointDirection, EndpointIr, EndpointOptions, NetIr, NetModuleIr, ParamIr,
@@ -61,12 +62,7 @@ pub fn init(project: &mut ProjectIr) {
 
 pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
     let net_spec = constants::ROGRID_NET_SPECIFIER;
-    let imports_net = file.ast.requires.iter().any(|r| r.target == net_spec)
-        || file
-            .ast
-            .require_bindings
-            .iter()
-            .any(|rb| rb.target == net_spec);
+    let imports_net = file.analysis.requires.iter().any(|r| r.target == net_spec);
 
     if imports_net {
         let net_ir = project.features.get_or_default::<NetIr>();
@@ -77,7 +73,23 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
     let mut endpoints = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut exported_spans = HashSet::new();
-    for call in &file.ast.exported_calls {
+    for mutation in &file.analysis.ambiguous_mutations {
+        if mutation.require_target != net_spec || mutation.method != constants::NET_METHOD_REMOTE {
+            continue;
+        }
+        exported_spans.insert(mutation.decl_span);
+        diagnostics.error(
+            constants::DIAG_NET_UNEXPORTED_REMOTE,
+            format!(
+                "remote export `{}` is conditionally modified after declaration; exported remotes must be unconditionally bound on the module return table",
+                mutation.export_name
+            ),
+            Some(file.source.relative_path.clone()),
+            Some(mutation.mutation_span),
+        );
+    }
+
+    for call in &file.analysis.exported_calls {
         if call.require_target != net_spec || call.method != constants::NET_METHOD_REMOTE {
             continue;
         }
@@ -134,7 +146,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         }
     }
 
-    for call in &file.ast.member_calls {
+    for call in &file.analysis.member_calls {
         if call.require_target != net_spec || call.method != constants::NET_METHOD_REMOTE {
             continue;
         }
@@ -263,12 +275,19 @@ fn extract_remote_call(
         .iter()
         .map(|p| ParamIr {
             name: p.name.clone(),
-            ty: p.annotation.as_ref().map(lower_ast_type),
+            ty: p
+                .annotation
+                .as_ref()
+                .map(|ty| lower_ast_type(ty, &call.scope_requires)),
             span: p.span,
         })
         .collect();
 
-    let return_types = func.return_types.iter().map(lower_ast_type).collect();
+    let return_types = func
+        .return_types
+        .iter()
+        .map(|ty| lower_ast_type(ty, &call.scope_requires))
+        .collect();
 
     Some(EndpointIr {
         name: call.export_name.clone(),

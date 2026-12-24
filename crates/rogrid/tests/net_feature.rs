@@ -1401,3 +1401,124 @@ return {
     .unwrap();
     assert!(!rogrid_luau::parse(&proxy).has_errors(), "{proxy}");
 }
+
+#[test]
+fn resolves_shadowed_import_types_lexically_and_rejects_overwritten_or_conditional_exports() {
+    let shadowed = TempDir::new("net-shadowed-imports");
+    write_file(
+        &shadowed.path().join("rogrid.toml"),
+        "[project]\nname = \"shadow-test\"\n",
+    );
+    write_file(
+        &shadowed.path().join("src/shared/First.luau"),
+        "--!strict\nexport type Item = string\nreturn {}\n",
+    );
+    write_file(
+        &shadowed.path().join("src/shared/Second.luau"),
+        "--!strict\nexport type Item = number\nreturn {}\n",
+    );
+    write_file(
+        &shadowed.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local T = require("@shared/First")
+local buy = Net.remote(function(player: Player, item: T.Item): string
+	local _ = player
+	return item
+end)
+local T = require("@shared/Second")
+local sell = Net.remote(function(player: Player, id: T.Item): number
+	local _ = player
+	return id
+end)
+return {
+	buy = buy,
+	sell = sell,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: shadowed.path().to_path_buf(),
+        out_dir: Some(shadowed.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    let stub =
+        fs::read_to_string(shadowed.path().join(".rogrid/stubs/net/server/Shop.luau")).unwrap();
+    assert!(
+        stub.contains("function Net.buy(item: string): string"),
+        "expected `buy` to resolve T.Item to string:\n{stub}"
+    );
+    assert!(
+        stub.contains("function Net.sell(id: number): number"),
+        "expected `sell` to resolve T.Item to number:\n{stub}"
+    );
+
+    let boot = fs::read_to_string(
+        shadowed
+            .path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
+    )
+    .unwrap();
+    assert!(boot.contains("typeof(a0) == \"string\""), "{boot}");
+    assert!(boot.contains("typeof(a0) == \"number\""), "{boot}");
+
+    // Overwritten by `function M.buy() end`, aliased deletion `A.buy = nil`, and conditional
+    // overwrite inside `if` must all fail cleanly instead of wiring stale validators.
+    for (label, source) in [
+        (
+            "fn-overwrite",
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player, x: string) local _ = player local _ = x end)
+function M.buy() end
+return M
+"#,
+        ),
+        (
+            "alias-delete",
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player, x: string) local _ = player local _ = x end)
+local A = M
+A.buy = nil
+return M
+"#,
+        ),
+        (
+            "cond-overwrite",
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player, x: string) local _ = player local _ = x end)
+if math.random() > 0.5 then
+	M.buy = function() end
+end
+return M
+"#,
+        ),
+    ] {
+        let dir = TempDir::new(label);
+        write_file(&dir.path().join("rogrid.toml"), "[project]\nname = \"x\"\n");
+        write_file(&dir.path().join("src/server/Shop.luau"), source);
+        let res = compile(&CompileOptions {
+            root_dir: dir.path().to_path_buf(),
+            out_dir: None,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            res.diagnostics
+                .items()
+                .iter()
+                .any(|d| d.code == constants::DIAG_NET_UNEXPORTED_REMOTE),
+            "expected {label} to fail with net/unexported-remote, got: {:?}",
+            res.diagnostics
+        );
+    }
+}

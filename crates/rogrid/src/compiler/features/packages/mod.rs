@@ -25,12 +25,7 @@ impl Feature for PackagesFeature {
         let mut imports_shared = false;
         let mut imports_server = false;
 
-        for target in file.ast.requires.iter().map(|r| r.target.as_str()).chain(
-            file.ast
-                .require_bindings
-                .iter()
-                .map(|rb| rb.target.as_str()),
-        ) {
+        for target in file.analysis.requires.iter().map(|r| r.target.as_str()) {
             if target.starts_with(&pkg_prefix) {
                 imports_shared = true;
             } else if target.starts_with(&server_pkg_prefix) {

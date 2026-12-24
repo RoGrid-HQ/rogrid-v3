@@ -1,0 +1,1276 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use rogrid_luau::{
+    AstType, Block, Expr, FunctionExpr, LocalBinding, LocalId, Span, Stat, TableItem,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequireCall {
+    pub call_span: Span,
+    pub arg_span: Span,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDecl {
+    pub name: String,
+    pub exported: bool,
+    pub has_generics: bool,
+    pub ty: AstType,
+    /// Snapshot of lexically in-scope `local T = require("...")` bindings at this alias.
+    pub scope_requires: BTreeMap<String, String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportedCall {
+    pub export_name: String,
+    pub method: String,
+    pub require_target: String,
+    pub args: Vec<Expr>,
+    /// Snapshot of lexically in-scope `local T = require("...")` bindings at this call site.
+    pub scope_requires: BTreeMap<String, String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberCall {
+    pub method: String,
+    pub require_target: String,
+    pub args: Vec<Expr>,
+    pub top_level: bool,
+    pub span: Span,
+}
+
+/// Recorded when an exported table field holding a tracked declaration is written or
+/// overwritten conditionally (e.g. inside an `if`, loop, or nested function) so features
+/// fail loudly instead of silently emitting stale metadata or validators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousExportMutation {
+    pub export_name: String,
+    pub require_target: String,
+    pub method: String,
+    pub decl_span: Span,
+    pub mutation_span: Span,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ModuleAnalysis {
+    pub requires: Vec<RequireCall>,
+    pub type_aliases: Vec<TypeAliasDecl>,
+    pub exported_calls: Vec<ExportedCall>,
+    pub member_calls: Vec<MemberCall>,
+    pub ambiguous_mutations: Vec<AmbiguousExportMutation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TableId(u32);
+
+#[derive(Debug, Default, Clone)]
+struct TableState {
+    /// Exported calls stored on fields of this table in declaration order.
+    /// Multiple entries for the same field name are preserved so duplicate diagnostics fire.
+    fields: Vec<(String, TrackedCall)>,
+    /// Fields written inside conditional/nested blocks since their last unconditional write.
+    conditional_writes: HashMap<String, Span>,
+}
+
+#[derive(Debug, Clone)]
+struct MethodAlias {
+    method_name: String,
+    require_target: String,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedCall {
+    method_name: String,
+    require_target: String,
+    args: Vec<Expr>,
+    scope_requires: BTreeMap<String, String>,
+    span: Span,
+}
+
+/// Performs lexical binding, require, type-alias, and export analysis over a parsed Luau module.
+pub fn analyze_module(root: &Block) -> ModuleAnalysis {
+    let mut requires = Vec::new();
+    collect_requires_in_block(root, &mut requires);
+
+    let mut analyzer = ModuleAnalyzer::new();
+    analyzer.analyze_root(root);
+
+    analyzer
+        .member_calls
+        .sort_by_key(|call| (call.span.begin.line, call.span.begin.column));
+
+    ModuleAnalysis {
+        requires,
+        type_aliases: analyzer.type_aliases,
+        exported_calls: analyzer.exported_calls,
+        member_calls: analyzer.member_calls,
+        ambiguous_mutations: analyzer.ambiguous_mutations,
+    }
+}
+
+/// Extracts `(target, arg_span)` if `expr` is a direct `require("...")` call on the global `require`.
+/// Shadowed `local require = ...` resolves to `Expr::Local` in Luau's parser and is ignored.
+pub fn try_extract_require_target(expr: &Expr) -> Option<(&str, Span)> {
+    let Expr::Call {
+        func,
+        args,
+        is_self: false,
+        ..
+    } = expr.unwrap_group()
+    else {
+        return None;
+    };
+
+    let Expr::Global { name, .. } = func.unwrap_group() else {
+        return None;
+    };
+    if name != "require" || args.len() != 1 {
+        return None;
+    }
+
+    match args[0].unwrap_group() {
+        Expr::String { value, span, .. } => Some((value.as_str(), *span)),
+        _ => None,
+    }
+}
+
+fn collect_requires_in_block(block: &Block, out: &mut Vec<RequireCall>) {
+    for stat in &block.body {
+        collect_requires_in_stat(stat, out);
+    }
+}
+
+fn collect_requires_in_stat(stat: &Stat, out: &mut Vec<RequireCall>) {
+    match stat {
+        Stat::Local { values, .. } => {
+            for val in values {
+                collect_requires_in_expr(val, out);
+            }
+        }
+        Stat::LocalFunction { func, .. } => collect_requires_in_block(&func.body, out),
+        Stat::Function { name, func, .. } => {
+            collect_requires_in_expr(name, out);
+            collect_requires_in_block(&func.body, out);
+        }
+        Stat::Assign { vars, values, .. } => {
+            for var in vars {
+                collect_requires_in_expr(var, out);
+            }
+            for val in values {
+                collect_requires_in_expr(val, out);
+            }
+        }
+        Stat::CompoundAssign { var, value, .. } => {
+            collect_requires_in_expr(var, out);
+            collect_requires_in_expr(value, out);
+        }
+        Stat::Return { values, .. } => {
+            for val in values {
+                collect_requires_in_expr(val, out);
+            }
+        }
+        Stat::Expr { expr, .. } => collect_requires_in_expr(expr, out),
+        Stat::If {
+            condition,
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_requires_in_expr(condition, out);
+            collect_requires_in_block(then_body, out);
+            if let Some(else_stat) = else_body {
+                collect_requires_in_stat(else_stat, out);
+            }
+        }
+        Stat::While {
+            condition, body, ..
+        } => {
+            collect_requires_in_expr(condition, out);
+            collect_requires_in_block(body, out);
+        }
+        Stat::Repeat {
+            body, condition, ..
+        } => {
+            collect_requires_in_block(body, out);
+            collect_requires_in_expr(condition, out);
+        }
+        Stat::For {
+            from,
+            to,
+            step,
+            body,
+            ..
+        } => {
+            collect_requires_in_expr(from, out);
+            collect_requires_in_expr(to, out);
+            if let Some(step_expr) = step {
+                collect_requires_in_expr(step_expr, out);
+            }
+            collect_requires_in_block(body, out);
+        }
+        Stat::ForIn { values, body, .. } => {
+            for val in values {
+                collect_requires_in_expr(val, out);
+            }
+            collect_requires_in_block(body, out);
+        }
+        Stat::Block { block } => collect_requires_in_block(block, out),
+        Stat::TryCatch {
+            try_body,
+            catch_body,
+            ..
+        } => {
+            collect_requires_in_block(try_body, out);
+            collect_requires_in_block(catch_body, out);
+        }
+        Stat::TypeAlias { .. } | Stat::TypeFunction { .. } | Stat::Other { .. } => {}
+    }
+}
+
+fn collect_requires_in_expr(expr: &Expr, out: &mut Vec<RequireCall>) {
+    match expr {
+        Expr::Call {
+            func, args, span, ..
+        } => {
+            if let Some((target, arg_span)) = try_extract_require_target(expr) {
+                out.push(RequireCall {
+                    call_span: *span,
+                    arg_span,
+                    target: target.to_string(),
+                });
+            }
+            collect_requires_in_expr(func, out);
+            for arg in args {
+                collect_requires_in_expr(arg, out);
+            }
+        }
+        Expr::Group { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::IndexName { expr, .. }
+        | Expr::TypeAssertion { expr, .. }
+        | Expr::Instantiate { expr, .. } => collect_requires_in_expr(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_requires_in_expr(left, out);
+            collect_requires_in_expr(right, out);
+        }
+        Expr::IndexExpr { expr, index, .. } => {
+            collect_requires_in_expr(expr, out);
+            collect_requires_in_expr(index, out);
+        }
+        Expr::Function { func } => collect_requires_in_block(&func.body, out),
+        Expr::Table { items, .. } => {
+            for item in items {
+                if let Some(key) = &item.key {
+                    collect_requires_in_expr(key, out);
+                }
+                collect_requires_in_expr(&item.value, out);
+            }
+        }
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_requires_in_expr(condition, out);
+            collect_requires_in_expr(then_expr, out);
+            if let Some(e) = else_expr {
+                collect_requires_in_expr(e, out);
+            }
+        }
+        Expr::InterpString { expressions, .. } => {
+            for e in expressions {
+                collect_requires_in_expr(e, out);
+            }
+        }
+        Expr::Nil { .. }
+        | Expr::Bool { .. }
+        | Expr::Number { .. }
+        | Expr::String { .. }
+        | Expr::Local { .. }
+        | Expr::Global { .. }
+        | Expr::Other { .. } => {}
+    }
+}
+
+struct ModuleAnalyzer {
+    type_aliases: Vec<TypeAliasDecl>,
+    exported_calls: Vec<ExportedCall>,
+    member_calls: Vec<MemberCall>,
+    ambiguous_mutations: Vec<AmbiguousExportMutation>,
+
+    /// Stack of lexical scopes mapping local name -> `Some(require_target)` if bound to a
+    /// required module (or alias of one), or `None` if shadowed by a non-module local.
+    lexical_require_scopes: Vec<HashMap<String, Option<String>>>,
+
+    /// Maps a local's `LocalId` to its required module target.
+    module_locals: HashMap<LocalId, String>,
+    /// Maps a local's `LocalId` to an extracted method (`local remote = Net.remote`).
+    method_locals: HashMap<LocalId, MethodAlias>,
+    /// Maps a top-level local's `LocalId` to a tracked call value (`local buy = Net.remote(...)`).
+    local_call_bindings: HashMap<LocalId, TrackedCall>,
+    /// Shared heap of tracked table literals so aliases (`local A = M`) share identity.
+    tables: Vec<TableState>,
+    /// Maps a local's `LocalId` to a tracked table identity.
+    local_tables: HashMap<LocalId, TableId>,
+    /// Tracks call spans already recorded as `MemberCall`s so nested walks don't duplicate them.
+    seen_member_calls: HashSet<Span>,
+}
+
+impl ModuleAnalyzer {
+    fn new() -> Self {
+        Self {
+            type_aliases: Vec::new(),
+            exported_calls: Vec::new(),
+            member_calls: Vec::new(),
+            ambiguous_mutations: Vec::new(),
+            lexical_require_scopes: vec![HashMap::new()],
+            module_locals: HashMap::new(),
+            method_locals: HashMap::new(),
+            local_call_bindings: HashMap::new(),
+            tables: Vec::new(),
+            local_tables: HashMap::new(),
+            seen_member_calls: HashSet::new(),
+        }
+    }
+
+    fn current_scope_requires(&self) -> BTreeMap<String, String> {
+        let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+        for scope in &self.lexical_require_scopes {
+            for (name, target) in scope {
+                match target {
+                    Some(req) => {
+                        resolved.insert(name.clone(), req.clone());
+                    }
+                    None => {
+                        resolved.remove(name);
+                    }
+                }
+            }
+        }
+        resolved
+    }
+
+    fn set_lexical_binding(&mut self, name: &str, target: Option<String>) {
+        if let Some(scope) = self.lexical_require_scopes.last_mut() {
+            scope.insert(name.to_string(), target);
+        }
+    }
+
+    fn update_lexical_assignment(&mut self, name: &str, target: Option<String>) {
+        for scope in self.lexical_require_scopes.iter_mut().rev() {
+            if let Some(slot) = scope.get_mut(name) {
+                *slot = target;
+                return;
+            }
+        }
+        self.set_lexical_binding(name, target);
+    }
+
+    fn alloc_table(&mut self, fields: Vec<(String, TrackedCall)>) -> TableId {
+        let id = TableId(self.tables.len() as u32);
+        self.tables.push(TableState {
+            fields,
+            conditional_writes: HashMap::new(),
+        });
+        id
+    }
+
+    fn analyze_root(&mut self, root: &Block) {
+        for stat in &root.body {
+            self.process_top_level_stat(stat);
+        }
+    }
+
+    fn process_top_level_stat(&mut self, stat: &Stat) {
+        match stat {
+            Stat::TypeAlias {
+                name,
+                exported,
+                has_generics,
+                ty,
+                span,
+            } => {
+                self.type_aliases.push(TypeAliasDecl {
+                    name: name.clone(),
+                    exported: *exported,
+                    has_generics: *has_generics,
+                    ty: ty.clone(),
+                    scope_requires: self.current_scope_requires(),
+                    span: *span,
+                });
+            }
+            Stat::Local {
+                vars,
+                values,
+                is_exported,
+                ..
+            } => {
+                // Evaluate RHS expressions before introducing new LHS bindings into lexical scope,
+                // matching Luau's evaluation rules (`local T = f(T)` sees outer `T`).
+                let scope_snapshot = self.current_scope_requires();
+
+                for (i, var) in vars.iter().enumerate() {
+                    let Some(val) = values.get(i) else {
+                        self.set_lexical_binding(&var.name, None);
+                        continue;
+                    };
+
+                    // Walk nested expressions inside RHS first (for nested calls/mutations).
+                    self.record_top_level_member_call(val, &scope_snapshot);
+                    let call_binding = self.resolve_exportable_call(val, &scope_snapshot);
+                    let module_target = self.resolve_module_target(val);
+                    let method_alias = self.resolve_method_alias(val);
+
+                    if *is_exported {
+                        if let Some(call) = call_binding.clone() {
+                            self.push_exported_call(var.name.clone(), call);
+                        }
+                    } else if let Expr::Table { items, .. } = unwrap_group_and_assertion(val) {
+                        let table_exports = self.collect_table_exports(items, &scope_snapshot);
+                        let tid = self.alloc_table(table_exports);
+                        self.local_tables.insert(var.id, tid);
+                        for item in items {
+                            self.record_top_level_member_call(&item.value, &scope_snapshot);
+                        }
+                    } else if let Expr::Local { id: src_id, .. } = unwrap_group_and_assertion(val)
+                        && let Some(&tid) = self.local_tables.get(src_id)
+                    {
+                        // Alias shares the exact same TableId!
+                        self.local_tables.insert(var.id, tid);
+                    }
+
+                    self.walk_expr_nested(val);
+
+                    // Now commit the local's lexical/alias bindings.
+                    self.set_lexical_binding(&var.name, module_target.clone());
+                    if let Some(target) = module_target {
+                        self.module_locals.insert(var.id, target);
+                    }
+                    if let Some(method) = method_alias {
+                        self.method_locals.insert(var.id, method);
+                    }
+                    if let Some(call) = call_binding {
+                        self.local_call_bindings.insert(var.id, call);
+                    }
+                }
+
+                // Walk any extra trailing RHS expressions (e.g. `local a = f(), g()`).
+                for extra in values.iter().skip(vars.len()) {
+                    self.walk_expr_nested(extra);
+                }
+            }
+            Stat::LocalFunction { name, func, .. } => {
+                self.set_lexical_binding(&name.name, None);
+                self.walk_function_nested(func);
+            }
+            Stat::Function { name, func, .. } => {
+                // `function M.buy(...) end` overwrites `M.buy` with a plain function — clear any
+                // previously tracked export on `M.buy` so RoGrid cannot wire stale metadata!
+                if let Some((table_id, field_name)) = self.extract_table_field_target(name) {
+                    let table = &mut self.tables[table_id.0 as usize];
+                    table.fields.retain(|(f, _)| f != &field_name);
+                    table.conditional_writes.remove(&field_name);
+                }
+                self.walk_expr_nested(name);
+                self.walk_function_nested(func);
+            }
+            Stat::Expr { expr, .. } => {
+                let scope_snapshot = self.current_scope_requires();
+                self.record_top_level_member_call(expr, &scope_snapshot);
+                self.walk_expr_nested(expr);
+            }
+            Stat::Assign { vars, values, .. } => {
+                let scope_snapshot = self.current_scope_requires();
+
+                for (i, lhs) in vars.iter().enumerate() {
+                    let Some(val) = values.get(i) else {
+                        match lhs.unwrap_group() {
+                            Expr::Local { id, name, .. } => {
+                                self.module_locals.remove(id);
+                                self.method_locals.remove(id);
+                                self.local_call_bindings.remove(id);
+                                self.local_tables.remove(id);
+                                self.update_lexical_assignment(name, None);
+                            }
+                            other => {
+                                if let Some((table_id, field_name)) =
+                                    self.extract_table_field_target(other)
+                                {
+                                    let table = &mut self.tables[table_id.0 as usize];
+                                    table.fields.retain(|(f, _)| f != &field_name);
+                                    table.conditional_writes.remove(&field_name);
+                                }
+                            }
+                        }
+                        self.walk_expr_nested(lhs);
+                        continue;
+                    };
+
+                    match lhs.unwrap_group() {
+                        Expr::Local { id, name, .. } => {
+                            let module_target = self.resolve_module_target(val);
+                            let method_alias = self.resolve_method_alias(val);
+                            let call_binding = self.resolve_exportable_call(val, &scope_snapshot);
+
+                            self.record_top_level_member_call(val, &scope_snapshot);
+
+                            self.module_locals.remove(id);
+                            self.method_locals.remove(id);
+                            self.local_call_bindings.remove(id);
+
+                            if let Some(target) = module_target.clone() {
+                                self.module_locals.insert(*id, target);
+                            }
+                            if let Some(method) = method_alias {
+                                self.method_locals.insert(*id, method);
+                            }
+                            if let Some(call) = call_binding {
+                                self.local_call_bindings.insert(*id, call);
+                            }
+                            self.update_lexical_assignment(name, module_target);
+
+                            if let Expr::Table { items, .. } = unwrap_group_and_assertion(val) {
+                                let table_exports =
+                                    self.collect_table_exports(items, &scope_snapshot);
+                                let tid = self.alloc_table(table_exports);
+                                self.local_tables.insert(*id, tid);
+                                for item in items {
+                                    self.record_top_level_member_call(&item.value, &scope_snapshot);
+                                }
+                            } else if let Expr::Local { id: src_id, .. } =
+                                unwrap_group_and_assertion(val)
+                                && let Some(&tid) = self.local_tables.get(src_id)
+                            {
+                                self.local_tables.insert(*id, tid);
+                            } else {
+                                self.local_tables.remove(id);
+                            }
+
+                            self.walk_expr_nested(val);
+                        }
+                        other => {
+                            self.record_top_level_member_call(val, &scope_snapshot);
+                            if let Some((table_id, field_name)) =
+                                self.extract_table_field_target(other)
+                            {
+                                let resolved = self.resolve_exportable_call(val, &scope_snapshot);
+                                let table = &mut self.tables[table_id.0 as usize];
+                                // An unconditional top-level write supersedes earlier conditional writes.
+                                table.conditional_writes.remove(&field_name);
+                                if let Some(call) = resolved {
+                                    table.fields.push((field_name, call));
+                                } else {
+                                    table.fields.retain(|(f, _)| f != &field_name);
+                                }
+                            }
+                            self.walk_expr_nested(lhs);
+                            self.walk_expr_nested(val);
+                        }
+                    }
+                }
+
+                for extra in values.iter().skip(vars.len()) {
+                    self.walk_expr_nested(extra);
+                }
+            }
+            Stat::CompoundAssign { var, value, .. } => {
+                if let Some((table_id, field_name)) = self.extract_table_field_target(var) {
+                    let table = &mut self.tables[table_id.0 as usize];
+                    table.fields.retain(|(f, _)| f != &field_name);
+                    table.conditional_writes.remove(&field_name);
+                }
+                self.walk_expr_nested(var);
+                self.walk_expr_nested(value);
+            }
+            Stat::Return { values, .. } if values.len() == 1 => {
+                let scope_snapshot = self.current_scope_requires();
+                match unwrap_return_export_target(&values[0]) {
+                    Expr::Table { items, .. } => {
+                        let exports = self.collect_table_exports(items, &scope_snapshot);
+                        for (name, call) in exports {
+                            self.push_exported_call(name, call);
+                        }
+                        for item in items {
+                            self.record_top_level_member_call(&item.value, &scope_snapshot);
+                        }
+                    }
+                    Expr::Local { id, .. } => {
+                        if let Some(&tid) = self.local_tables.get(id) {
+                            let table = self.tables[tid.0 as usize].clone();
+                            for (name, call) in table.fields {
+                                if let Some(&mutation_span) = table.conditional_writes.get(&name) {
+                                    self.ambiguous_mutations.push(AmbiguousExportMutation {
+                                        export_name: name,
+                                        require_target: call.require_target,
+                                        method: call.method_name,
+                                        decl_span: call.span,
+                                        mutation_span,
+                                    });
+                                } else {
+                                    self.push_exported_call(name, call);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.walk_expr_nested(&values[0]);
+            }
+            Stat::Return { values, .. } => {
+                for val in values {
+                    self.walk_expr_nested(val);
+                }
+            }
+            Stat::If { .. }
+            | Stat::While { .. }
+            | Stat::Repeat { .. }
+            | Stat::For { .. }
+            | Stat::ForIn { .. }
+            | Stat::Block { .. }
+            | Stat::TryCatch { .. } => {
+                self.walk_stat_nested(stat);
+            }
+            Stat::TypeFunction { .. } | Stat::Other { .. } => {}
+        }
+    }
+
+    fn resolve_module_target(&self, val: &Expr) -> Option<String> {
+        if let Some((target, _)) = try_extract_require_target(val) {
+            return Some(target.to_string());
+        }
+        if let Expr::Local { id, .. } = unwrap_group_and_assertion(val) {
+            return self.module_locals.get(id).cloned();
+        }
+        None
+    }
+
+    fn resolve_method_alias(&self, val: &Expr) -> Option<MethodAlias> {
+        let unwrapped = unwrap_group_and_assertion(val);
+        if let Expr::Local { id, .. } = unwrapped {
+            return self.method_locals.get(id).cloned();
+        }
+        self.extract_member_method(unwrapped)
+    }
+
+    fn extract_member_method(&self, expr: &Expr) -> Option<MethodAlias> {
+        let (target_expr, method_name) = match expr.unwrap_group() {
+            Expr::IndexName { expr, index, .. } => (expr.as_ref(), index.as_str()),
+            Expr::IndexExpr { expr, index, .. } => match index.unwrap_group() {
+                Expr::String { value, .. } => (expr.as_ref(), value.as_str()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+
+        let obj_expr = target_expr.unwrap_group();
+        if let Expr::Local { id, .. } = obj_expr
+            && let Some(req_target) = self.module_locals.get(id)
+        {
+            return Some(MethodAlias {
+                method_name: method_name.to_string(),
+                require_target: req_target.clone(),
+            });
+        }
+
+        if let Some((req_target, _)) = try_extract_require_target(obj_expr) {
+            return Some(MethodAlias {
+                method_name: method_name.to_string(),
+                require_target: req_target.to_string(),
+            });
+        }
+
+        None
+    }
+
+    fn match_tracked_call(
+        &self,
+        expr: &Expr,
+        scope_requires: &BTreeMap<String, String>,
+    ) -> Option<TrackedCall> {
+        let cur = unwrap_group_and_assertion(expr);
+        let Expr::Call {
+            func,
+            args,
+            is_self: false,
+            span,
+        } = cur
+        else {
+            return None;
+        };
+
+        let func_unwrapped = match func.unwrap_group() {
+            Expr::Instantiate { expr: inner, .. } => inner.unwrap_group(),
+            other => other,
+        };
+        let method = if let Some(m) = self.extract_member_method(func_unwrapped) {
+            m
+        } else if let Expr::Local { id, .. } = func_unwrapped
+            && let Some(m) = self.method_locals.get(id)
+        {
+            m.clone()
+        } else {
+            return None;
+        };
+
+        Some(TrackedCall {
+            method_name: method.method_name,
+            require_target: method.require_target,
+            args: args.clone(),
+            scope_requires: scope_requires.clone(),
+            span: *span,
+        })
+    }
+
+    fn record_top_level_member_call(
+        &mut self,
+        expr: &Expr,
+        scope_requires: &BTreeMap<String, String>,
+    ) {
+        let Some(call) = self.match_tracked_call(expr, scope_requires) else {
+            return;
+        };
+        if !self.seen_member_calls.insert(call.span) {
+            return;
+        }
+        self.member_calls.push(MemberCall {
+            method: call.method_name,
+            require_target: call.require_target,
+            args: call.args,
+            top_level: true,
+            span: call.span,
+        });
+    }
+
+    fn resolve_exportable_call(
+        &self,
+        expr: &Expr,
+        scope_requires: &BTreeMap<String, String>,
+    ) -> Option<TrackedCall> {
+        if let Some(call) = self.match_tracked_call(expr, scope_requires) {
+            return Some(call);
+        }
+        if let Expr::Local { id, .. } = unwrap_group_and_assertion(expr)
+            && let Some(call) = self.local_call_bindings.get(id)
+        {
+            return Some(call.clone());
+        }
+        None
+    }
+
+    fn collect_table_exports(
+        &self,
+        items: &[TableItem],
+        scope_requires: &BTreeMap<String, String>,
+    ) -> Vec<(String, TrackedCall)> {
+        let mut out = Vec::new();
+        for item in items {
+            let Some(export_name) = item.string_key() else {
+                continue;
+            };
+            if let Some(call) = self.resolve_exportable_call(&item.value, scope_requires) {
+                out.push((export_name.to_string(), call));
+            }
+        }
+        out
+    }
+
+    fn push_exported_call(&mut self, export_name: String, call: TrackedCall) {
+        self.exported_calls.push(ExportedCall {
+            export_name,
+            method: call.method_name,
+            require_target: call.require_target,
+            args: call.args,
+            scope_requires: call.scope_requires,
+            span: call.span,
+        });
+    }
+
+    fn extract_table_field_target(&self, expr: &Expr) -> Option<(TableId, String)> {
+        let (local_id, field) = match expr.unwrap_group() {
+            Expr::IndexName { expr, index, .. } => match expr.unwrap_group() {
+                Expr::Local { id, .. } => (*id, index.clone()),
+                _ => return None,
+            },
+            Expr::IndexExpr { expr, index, .. } => {
+                let Expr::Local { id, .. } = expr.unwrap_group() else {
+                    return None;
+                };
+                let Expr::String { value, .. } = index.unwrap_group() else {
+                    return None;
+                };
+                (*id, value.clone())
+            }
+            _ => return None,
+        };
+        self.local_tables
+            .get(&local_id)
+            .copied()
+            .map(|tid| (tid, field))
+    }
+
+    fn record_conditional_table_write(&mut self, lhs: &Expr, span: Span) {
+        if let Some((table_id, field_name)) = self.extract_table_field_target(lhs) {
+            self.tables[table_id.0 as usize]
+                .conditional_writes
+                .entry(field_name)
+                .or_insert(span);
+        }
+    }
+
+    fn walk_block_nested(&mut self, block: &Block) {
+        self.lexical_require_scopes.push(HashMap::new());
+        for stat in &block.body {
+            self.walk_stat_nested(stat);
+        }
+        self.lexical_require_scopes.pop();
+    }
+
+    fn walk_function_nested(&mut self, func: &FunctionExpr) {
+        self.lexical_require_scopes.push(HashMap::new());
+        for param in &func.params {
+            self.set_lexical_binding(&param.name, None);
+        }
+        for stat in &func.body.body {
+            self.walk_stat_nested(stat);
+        }
+        self.lexical_require_scopes.pop();
+    }
+
+    fn track_nested_local(&mut self, var: &LocalBinding, val: Option<&Expr>) {
+        let Some(val) = val else {
+            self.set_lexical_binding(&var.name, None);
+            return;
+        };
+        let module_target = self.resolve_module_target(val);
+        let method_alias = self.resolve_method_alias(val);
+        if let Expr::Local { id: src_id, .. } = unwrap_group_and_assertion(val)
+            && let Some(&tid) = self.local_tables.get(src_id)
+        {
+            self.local_tables.insert(var.id, tid);
+        }
+        self.set_lexical_binding(&var.name, module_target.clone());
+        if let Some(target) = module_target {
+            self.module_locals.insert(var.id, target);
+        }
+        if let Some(method) = method_alias {
+            self.method_locals.insert(var.id, method);
+        }
+    }
+
+    fn walk_stat_nested(&mut self, stat: &Stat) {
+        match stat {
+            Stat::Local { vars, values, .. } => {
+                for val in values {
+                    self.walk_expr_nested(val);
+                }
+                for (i, var) in vars.iter().enumerate() {
+                    self.track_nested_local(var, values.get(i));
+                }
+            }
+            Stat::LocalFunction { name, func, .. } => {
+                self.set_lexical_binding(&name.name, None);
+                self.walk_function_nested(func);
+            }
+            Stat::Function { name, func, span } => {
+                self.record_conditional_table_write(name, *span);
+                self.walk_expr_nested(name);
+                self.walk_function_nested(func);
+            }
+            Stat::Assign { vars, values, span } => {
+                for (i, lhs) in vars.iter().enumerate() {
+                    self.record_conditional_table_write(lhs, *span);
+                    if let Expr::Local { id, name, .. } = lhs.unwrap_group() {
+                        if let Some(val) = values.get(i) {
+                            let module_target = self.resolve_module_target(val);
+                            let method_alias = self.resolve_method_alias(val);
+                            self.module_locals.remove(id);
+                            self.method_locals.remove(id);
+                            if let Some(t) = module_target.clone() {
+                                self.module_locals.insert(*id, t);
+                            }
+                            if let Some(m) = method_alias {
+                                self.method_locals.insert(*id, m);
+                            }
+                            self.update_lexical_assignment(name, module_target);
+                        } else {
+                            self.module_locals.remove(id);
+                            self.method_locals.remove(id);
+                            self.update_lexical_assignment(name, None);
+                        }
+                    }
+                    self.walk_expr_nested(lhs);
+                }
+                for val in values {
+                    self.walk_expr_nested(val);
+                }
+            }
+            Stat::CompoundAssign { var, value, span } => {
+                self.record_conditional_table_write(var, *span);
+                self.walk_expr_nested(var);
+                self.walk_expr_nested(value);
+            }
+            Stat::Return { values, .. } => {
+                for val in values {
+                    self.walk_expr_nested(val);
+                }
+            }
+            Stat::Expr { expr, .. } => self.walk_expr_nested(expr),
+            Stat::If {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                self.walk_expr_nested(condition);
+                self.walk_block_nested(then_body);
+                if let Some(else_stat) = else_body {
+                    self.walk_stat_nested(else_stat);
+                }
+            }
+            Stat::While {
+                condition, body, ..
+            } => {
+                self.walk_expr_nested(condition);
+                self.walk_block_nested(body);
+            }
+            Stat::Repeat {
+                body, condition, ..
+            } => {
+                self.walk_block_nested(body);
+                self.walk_expr_nested(condition);
+            }
+            Stat::For {
+                var,
+                from,
+                to,
+                step,
+                body,
+                ..
+            } => {
+                self.walk_expr_nested(from);
+                self.walk_expr_nested(to);
+                if let Some(step_expr) = step {
+                    self.walk_expr_nested(step_expr);
+                }
+                self.lexical_require_scopes.push(HashMap::new());
+                self.set_lexical_binding(&var.name, None);
+                for s in &body.body {
+                    self.walk_stat_nested(s);
+                }
+                self.lexical_require_scopes.pop();
+            }
+            Stat::ForIn {
+                vars, values, body, ..
+            } => {
+                for val in values {
+                    self.walk_expr_nested(val);
+                }
+                self.lexical_require_scopes.push(HashMap::new());
+                for var in vars {
+                    self.set_lexical_binding(&var.name, None);
+                }
+                for s in &body.body {
+                    self.walk_stat_nested(s);
+                }
+                self.lexical_require_scopes.pop();
+            }
+            Stat::Block { block } => self.walk_block_nested(block),
+            Stat::TryCatch {
+                try_body,
+                catch_body,
+                ..
+            } => {
+                self.walk_block_nested(try_body);
+                self.walk_block_nested(catch_body);
+            }
+            Stat::TypeAlias { .. } | Stat::TypeFunction { .. } | Stat::Other { .. } => {}
+        }
+    }
+
+    fn walk_expr_nested(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Call {
+                func, args, span, ..
+            } => {
+                if !self.seen_member_calls.contains(span) {
+                    let scope_snapshot = self.current_scope_requires();
+                    if let Some(call) = self.match_tracked_call(expr, &scope_snapshot) {
+                        self.seen_member_calls.insert(call.span);
+                        self.member_calls.push(MemberCall {
+                            method: call.method_name,
+                            require_target: call.require_target,
+                            args: call.args,
+                            top_level: false,
+                            span: call.span,
+                        });
+                    }
+                }
+                self.walk_expr_nested(func);
+                for arg in args {
+                    self.walk_expr_nested(arg);
+                }
+            }
+            Expr::Group { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::IndexName { expr, .. }
+            | Expr::TypeAssertion { expr, .. }
+            | Expr::Instantiate { expr, .. } => self.walk_expr_nested(expr),
+            Expr::Binary { left, right, .. } => {
+                self.walk_expr_nested(left);
+                self.walk_expr_nested(right);
+            }
+            Expr::IndexExpr { expr, index, .. } => {
+                self.walk_expr_nested(expr);
+                self.walk_expr_nested(index);
+            }
+            Expr::Function { func } => self.walk_function_nested(func),
+            Expr::Table { items, .. } => {
+                for item in items {
+                    if let Some(key) = &item.key {
+                        self.walk_expr_nested(key);
+                    }
+                    self.walk_expr_nested(&item.value);
+                }
+            }
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.walk_expr_nested(condition);
+                self.walk_expr_nested(then_expr);
+                if let Some(e) = else_expr {
+                    self.walk_expr_nested(e);
+                }
+            }
+            Expr::InterpString { expressions, .. } => {
+                for e in expressions {
+                    self.walk_expr_nested(e);
+                }
+            }
+            Expr::Nil { .. }
+            | Expr::Bool { .. }
+            | Expr::Number { .. }
+            | Expr::String { .. }
+            | Expr::Local { .. }
+            | Expr::Global { .. }
+            | Expr::Other { .. } => {}
+        }
+    }
+}
+
+fn unwrap_group_and_assertion(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Group { expr: inner, .. } | Expr::TypeAssertion { expr: inner, .. } => {
+                expr = inner;
+            }
+            _ => return expr,
+        }
+    }
+}
+
+/// Unwraps groups, type assertions, and `table.freeze(...)` around a returned module value
+/// so `return table.freeze({ ... })` and `return table.freeze(M)` export remotes and states cleanly.
+fn unwrap_return_export_target(mut expr: &Expr) -> &Expr {
+    loop {
+        let unwrapped = unwrap_group_and_assertion(expr);
+        if let Expr::Call {
+            func,
+            args,
+            is_self: false,
+            ..
+        } = unwrapped
+            && args.len() == 1
+            && let Expr::IndexName {
+                expr: target,
+                index,
+                ..
+            } = func.unwrap_group()
+            && index == "freeze"
+            && let Expr::Global { name, .. } = target.unwrap_group()
+            && name == "table"
+        {
+            expr = &args[0];
+            continue;
+        }
+        return unwrapped;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analyze(src: &str) -> ModuleAnalysis {
+        let parsed = rogrid_luau::parse(src);
+        assert!(!parsed.has_errors(), "parse errors: {:?}", parsed.errors);
+        analyze_module(&parsed.root)
+    }
+
+    #[test]
+    fn extracts_string_require_calls_and_ignores_shadowed_local() {
+        let out = analyze(
+            r#"--!strict
+local Math = require("@shared/Math")
+local Helper = require "./Helper"
+
+local function loadLater()
+    return require("@lobby/server/Queue")
+end
+
+local function shadowed()
+    local require = function(_: string) return nil end
+    return require("@not/a/real/import")
+end
+"#,
+        );
+        assert_eq!(out.requires.len(), 3);
+        assert_eq!(out.requires[0].target, "@shared/Math");
+        assert_eq!(out.requires[1].target, "./Helper");
+        assert_eq!(out.requires[2].target, "@lobby/server/Queue");
+    }
+
+    #[test]
+    fn captures_exact_lexical_require_scope_for_shadowed_imports() {
+        let out = analyze(
+            r#"--!strict
+local Net = require("@rogrid/net")
+local T = require("@shared/First")
+export type FirstAlias = T.Item
+local buy = Net.remote(function(player: Player, item: T.Item): string
+    return item
+end)
+local T = require("@shared/Second")
+export type SecondAlias = T.Item
+local sell = Net.remote(function(player: Player, id: T.Item): number
+    return id
+end)
+return {
+    buy = buy,
+    sell = sell,
+}
+"#,
+        );
+        assert_eq!(out.type_aliases.len(), 2);
+        assert_eq!(
+            out.type_aliases[0]
+                .scope_requires
+                .get("T")
+                .map(String::as_str),
+            Some("@shared/First")
+        );
+        assert_eq!(
+            out.type_aliases[1]
+                .scope_requires
+                .get("T")
+                .map(String::as_str),
+            Some("@shared/Second")
+        );
+        assert_eq!(out.exported_calls.len(), 2);
+        assert_eq!(
+            out.exported_calls[0]
+                .scope_requires
+                .get("T")
+                .map(String::as_str),
+            Some("@shared/First")
+        );
+        assert_eq!(
+            out.exported_calls[1]
+                .scope_requires
+                .get("T")
+                .map(String::as_str),
+            Some("@shared/Second")
+        );
+    }
+
+    #[test]
+    fn handles_function_overwrite_table_aliasing_and_conditional_mutations() {
+        // 1. `function M.buy() end` clears stale remote export on M.buy.
+        let fn_overwrite = analyze(
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player, x: string) end)
+function M.buy() end
+return M
+"#,
+        );
+        assert!(fn_overwrite.exported_calls.is_empty());
+        assert_eq!(fn_overwrite.member_calls.len(), 1);
+
+        // 2. Aliasing `local A = M` shares table identity: `A.buy = nil` clears `M.buy`,
+        //    and `local M2 = M; return M2` preserves exports.
+        let alias_clear = analyze(
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player) end)
+local A = M
+A.buy = nil
+return M
+"#,
+        );
+        assert!(alias_clear.exported_calls.is_empty());
+
+        let alias_return = analyze(
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player) end)
+local M2 = M
+return M2
+"#,
+        );
+        assert_eq!(alias_return.exported_calls.len(), 1);
+        assert_eq!(alias_return.exported_calls[0].export_name, "buy");
+
+        // 3. Conditional overwrite inside `if` flags an ambiguous mutation instead of silently exporting.
+        let cond_overwrite = analyze(
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player) end)
+if math.random() > 0.5 then
+    M.buy = function() end
+end
+return M
+"#,
+        );
+        assert!(cond_overwrite.exported_calls.is_empty());
+        assert_eq!(cond_overwrite.ambiguous_mutations.len(), 1);
+        assert_eq!(cond_overwrite.ambiguous_mutations[0].export_name, "buy");
+    }
+
+    #[test]
+    fn tracks_aliased_modules_aliased_methods_and_frozen_returns() {
+        let out = analyze(
+            r#"--!strict
+local Net = require("@rogrid/net")
+local State = require("@rogrid/state")
+local N2 = Net
+local remote = Net.remote
+local g = State.global
+
+local match = g({ round = 1 })
+
+local M = {}
+M.buy = remote(function(player: Player) end)
+M.sell = N2.remote(function(player: Player) end)
+M.match = match
+
+return table.freeze((M))
+"#,
+        );
+        assert_eq!(out.exported_calls.len(), 3);
+        assert_eq!(out.exported_calls[0].export_name, "buy");
+        assert_eq!(out.exported_calls[1].export_name, "sell");
+        assert_eq!(out.exported_calls[2].export_name, "match");
+        assert_eq!(out.exported_calls[2].require_target, "@rogrid/state");
+    }
+}

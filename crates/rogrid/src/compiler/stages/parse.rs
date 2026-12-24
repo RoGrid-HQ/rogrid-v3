@@ -1,3 +1,4 @@
+use crate::compiler::analysis;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::ir::{ParsedFile, SourceFile};
 use crate::constants;
@@ -16,7 +17,12 @@ pub fn parse_files(sources: Vec<SourceFile>, diagnostics: &mut Diagnostics) -> V
                 Some(err.span),
             );
         }
-        parsed.push(ParsedFile { source, ast });
+        let analysis = analysis::analyze_module(&ast.root);
+        parsed.push(ParsedFile {
+            source,
+            ast,
+            analysis,
+        });
     }
 
     parsed

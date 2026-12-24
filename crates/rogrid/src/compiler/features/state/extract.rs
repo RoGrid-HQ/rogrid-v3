@@ -1,8 +1,9 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use rogrid_luau::{ExportedCall, Expr, MemberCall, Span, TableItem};
+use rogrid_luau::{Expr, Span, TableItem};
 
+use crate::compiler::analysis::{ExportedCall, MemberCall};
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{
     StateDeclIr, StateIr, StateKind, StateModuleIr, StateVisibility,
@@ -62,12 +63,11 @@ pub fn init(project: &mut ProjectIr) {
 
 pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
     let state_spec = constants::ROGRID_STATE_SPECIFIER;
-    let imports_state = file.ast.requires.iter().any(|r| r.target == state_spec)
-        || file
-            .ast
-            .require_bindings
-            .iter()
-            .any(|rb| rb.target == state_spec);
+    let imports_state = file
+        .analysis
+        .requires
+        .iter()
+        .any(|r| r.target == state_spec);
 
     if imports_state {
         let state_ir = project.features.get_or_default::<StateIr>();
@@ -81,7 +81,25 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
     let mut seen_names = BTreeSet::new();
     let mut exported_spans = HashSet::new();
 
-    for call in &file.ast.exported_calls {
+    for mutation in &file.analysis.ambiguous_mutations {
+        if mutation.require_target != state_spec
+            || state_kind_from_method(&mutation.method).is_none()
+        {
+            continue;
+        }
+        exported_spans.insert(mutation.decl_span);
+        diagnostics.error(
+            constants::DIAG_STATE_UNEXPORTED_STATE,
+            format!(
+                "state export `{}` is conditionally modified after declaration; exported states must be unconditionally bound on the module return table",
+                mutation.export_name
+            ),
+            Some(file.source.relative_path.clone()),
+            Some(mutation.mutation_span),
+        );
+    }
+
+    for call in &file.analysis.exported_calls {
         if call.require_target != state_spec {
             continue;
         }
@@ -157,7 +175,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         }
     }
 
-    for call in &file.ast.member_calls {
+    for call in &file.analysis.member_calls {
         if call.require_target != state_spec {
             continue;
         }
@@ -339,12 +357,19 @@ fn extract_state_decl(
                 );
                 return None;
             }
-            let ty = infer_type_from_expr(initial_arg, file_path, &name, None, diagnostics)?;
+            let ty = infer_type_from_expr(
+                initial_arg,
+                &call.scope_requires,
+                file_path,
+                &name,
+                None,
+                diagnostics,
+            )?;
             (false, ty)
         }
         StateKind::Player => match initial_arg.unwrap_group() {
             Expr::TypeAssertion { expr, ty, .. } if expr.is_nil_literal() => {
-                (true, lower_ast_type(ty))
+                (true, lower_ast_type(ty, &call.scope_requires))
             }
             Expr::Nil { span } => {
                 diagnostics.error(
@@ -358,7 +383,14 @@ fn extract_state_decl(
                 return None;
             }
             _ => {
-                let ty = infer_type_from_expr(initial_arg, file_path, &name, None, diagnostics)?;
+                let ty = infer_type_from_expr(
+                    initial_arg,
+                    &call.scope_requires,
+                    file_path,
+                    &name,
+                    None,
+                    diagnostics,
+                )?;
                 (false, ty)
             }
         },
@@ -375,7 +407,7 @@ fn extract_state_decl(
                 return None;
             }
             match initial_arg.unwrap_group() {
-                Expr::TypeAssertion { ty, .. } => (false, lower_ast_type(ty)),
+                Expr::TypeAssertion { ty, .. } => (false, lower_ast_type(ty, &call.scope_requires)),
                 Expr::Table { items, span } if items.is_empty() => {
                     diagnostics.error(
                         constants::DIAG_STATE_UNSUPPORTED_TYPE,
@@ -388,8 +420,14 @@ fn extract_state_decl(
                     return None;
                 }
                 _ => {
-                    let ty =
-                        infer_type_from_expr(initial_arg, file_path, &name, None, diagnostics)?;
+                    let ty = infer_type_from_expr(
+                        initial_arg,
+                        &call.scope_requires,
+                        file_path,
+                        &name,
+                        None,
+                        diagnostics,
+                    )?;
                     (false, ty)
                 }
             }
@@ -513,6 +551,7 @@ fn parse_visibility_options(
 /// Infers a static `TypeExpr` from any Luau initial-value expression (top-level or nested field).
 fn infer_type_from_expr(
     expr: &Expr,
+    scope_requires: &BTreeMap<String, String>,
     file_path: &Path,
     state_name: &str,
     field_name: Option<&str>,
@@ -520,22 +559,31 @@ fn infer_type_from_expr(
 ) -> Option<TypeExpr> {
     let unwrapped = expr.unwrap_group();
     match unwrapped {
-        Expr::TypeAssertion { ty, .. } => Some(lower_ast_type(ty)),
-        Expr::Table { items, span } => {
-            infer_table_type(items, *span, file_path, state_name, field_name, diagnostics)
-        }
+        Expr::TypeAssertion { ty, .. } => Some(lower_ast_type(ty, scope_requires)),
+        Expr::Table { items, span } => infer_table_type(
+            items,
+            *span,
+            scope_requires,
+            file_path,
+            state_name,
+            field_name,
+            diagnostics,
+        ),
         Expr::Bool { span, .. } => Some(TypeExpr::Reference {
             prefix: None,
+            resolved_module: None,
             name: "boolean".to_string(),
             span: *span,
         }),
         e if e.as_number_literal().is_some() => Some(TypeExpr::Reference {
             prefix: None,
+            resolved_module: None,
             name: "number".to_string(),
             span: e.span(),
         }),
         Expr::String { span, .. } => Some(TypeExpr::Reference {
             prefix: None,
+            resolved_module: None,
             name: "string".to_string(),
             span: *span,
         }),
@@ -577,6 +625,7 @@ fn infer_type_from_expr(
 fn infer_table_type(
     items: &[TableItem],
     span: Span,
+    scope_requires: &BTreeMap<String, String>,
     file_path: &Path,
     state_name: &str,
     field_context: Option<&str>,
@@ -623,8 +672,14 @@ fn infer_table_type(
             );
             return None;
         }
-        let field_ty =
-            infer_type_from_expr(&item.value, file_path, state_name, Some(key), diagnostics)?;
+        let field_ty = infer_type_from_expr(
+            &item.value,
+            scope_requires,
+            file_path,
+            state_name,
+            Some(key),
+            diagnostics,
+        )?;
         props.push((key.to_string(), field_ty));
     }
 
