@@ -93,11 +93,21 @@ fn build_sourcemap_node(name: &str, class_name: &str, path: &Path) -> Value {
         .collect();
     entries.sort_by_key(|e| e.file_name());
 
+    let init_file = path.join("init.luau");
+    let mut node_class = class_name;
+    let mut node_file_paths: Option<Vec<String>> = None;
+    if class_name == "Folder" && init_file.is_file() {
+        node_class = "ModuleScript";
+        node_file_paths = Some(vec![init_file.to_string_lossy().into_owned()]);
+    }
+
     for entry in entries {
         let child_path = entry.path();
         let file_name = entry.file_name().to_string_lossy().into_owned();
         if child_path.is_dir() {
             children.push(build_sourcemap_node(&file_name, "Folder", &child_path));
+        } else if file_name == "init.luau" && node_file_paths.is_some() {
+            continue;
         } else if let Some(stem) = file_name.strip_suffix(".server.luau") {
             children.push(json!({
                 "name": stem,
@@ -119,11 +129,14 @@ fn build_sourcemap_node(name: &str, class_name: &str, path: &Path) -> Value {
         }
     }
 
-    json!({
-        "name": name,
-        "className": class_name,
-        "children": children,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(name));
+    obj.insert("className".into(), json!(node_class));
+    if let Some(fps) = node_file_paths {
+        obj.insert("filePaths".into(), json!(fps));
+    }
+    obj.insert("children".into(), json!(children));
+    Value::Object(obj)
 }
 
 #[test]
@@ -269,6 +282,55 @@ return {
 }
 "#,
     );
+    write_file(
+        &dir.path().join("src/server/Shop.v2.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+return {
+	quote = Net.remote(function(_player: Player, id: string): number
+		return #id
+	end),
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/main.luau"),
+        r#"--!strict
+local Players = game:GetService("Players")
+local Match = require("./Match")
+
+local function onPlayer(player: Player)
+	Match.nextRound(player)
+end
+
+if #Players:GetPlayers() < 0 then
+	return
+end
+
+Players.PlayerAdded:Connect(onPlayer)
+"#,
+    );
+    write_file(
+        &dir.path().join("src/client/main.luau"),
+        r#"--!strict
+local Hud = require("./Hud")
+local ShopV2 = require("@net/server/Shop.v2")
+
+local _conn = Hud.mount()
+local _price: number = ShopV2.quote("shield")
+"#,
+    );
+    write_file(
+        &dir.path().join("src/preload/Theme.luau"),
+        "--!strict\nreturn { accent = Color3.fromRGB(10, 20, 30) }\n",
+    );
+    write_file(
+        &dir.path().join("src/preload/main.luau"),
+        r#"--!strict
+local Theme = require("./Theme")
+local _color: Color3 = Theme.accent
+"#,
+    );
 
     let out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
@@ -308,7 +370,12 @@ return {
                         &out_root.join("StarterPlayer/StarterPlayerScripts"),
                     )
                 ]
-            }
+            },
+            build_sourcemap_node(
+                "ReplicatedFirst",
+                "ReplicatedFirst",
+                &out_root.join("ReplicatedFirst"),
+            )
         ]
     });
     let sm_path = dir.path().join(".rogrid/sourcemap.json");

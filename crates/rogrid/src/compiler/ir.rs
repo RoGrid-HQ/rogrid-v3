@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rogrid_luau::{ParseOutput, Span};
 
 use crate::compiler::diagnostics::Diagnostics;
-use crate::compiler::layout::display_forward_slashes;
+use crate::compiler::layout::{display_forward_slashes, roblox_instance_key};
 use crate::compiler::luau;
 use crate::compiler::resolve::{ModuleIndex, ResolveError, ResolvedTarget};
 use crate::compiler::types::TypeRegistry;
@@ -74,10 +74,18 @@ impl fmt::Display for Realm {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ModuleKind {
+    #[default]
+    Module,
+    Entrypoint,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
     pub scope: Scope,
     pub realm: Realm,
+    pub kind: ModuleKind,
     /// Path relative to the project root (e.g. `src/server/Shop.luau`).
     pub relative_path: PathBuf,
     /// Path relative to the realm folder (e.g. `Shop.luau` or `combat/Sword.luau`).
@@ -99,6 +107,7 @@ pub struct ParsedFile {
 pub struct ModuleIr {
     pub scope: Scope,
     pub realm: Realm,
+    pub kind: ModuleKind,
     pub relative_path: PathBuf,
     pub module_path: PathBuf,
     pub source: String,
@@ -251,17 +260,20 @@ pub struct TextEdit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BootPhase {
     /// Runs synchronously on frame 1 before any user modules load (e.g. creating
-    /// remote instances and connecting core server/client listeners).
+    /// remote instances, connecting core listeners, and waiting for preload replication).
     Prepare,
-    /// Loads user modules and registers feature handlers (wrapped in `task.spawn`
-    /// so a yielding or failing user module never stalls other modules).
+    /// Loads user modules that declare feature handlers (`Net.remote`, `State.*`), wrapped
+    /// in `task.spawn` so a yielding or failing module never stalls sibling modules.
     Modules,
+    /// Launches user `main.luau` entrypoints in deterministic `root -> groups -> place` order.
+    Entrypoints,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct BootScript {
     prepare: Vec<String>,
     modules: Vec<String>,
+    entrypoints: Vec<String>,
 }
 
 /// Virtual output map produced by `generate` and `link` stages before touching disk.
@@ -282,7 +294,8 @@ impl EmitPlan {
     }
 
     /// Inserts a file into the plan, reporting a `layout/output-collision` diagnostic
-    /// instead of silently overwriting an existing entry at the same output path.
+    /// instead of silently overwriting an existing entry at the same output path or
+    /// Roblox instance name (e.g. `_Boot.luau` colliding with `_Boot.server.luau`).
     pub fn insert_checked(
         &mut self,
         relative_path: impl Into<PathBuf>,
@@ -291,7 +304,20 @@ impl EmitPlan {
         diagnostics: &mut Diagnostics,
     ) {
         let path = relative_path.into();
-        if self.files.contains_key(&path) {
+        let candidate_instance = roblox_instance_key(&path);
+        let colliding = self.files.keys().find(|existing| {
+            **existing == path
+                || (existing
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e == constants::LUAU_EXTENSION)
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e == constants::LUAU_EXTENSION)
+                    && roblox_instance_key(existing) == candidate_instance)
+        });
+        if let Some(existing_path) = colliding {
             let source_hint = source_file
                 .as_ref()
                 .map(|p| format!(" (rename `{}`)", display_forward_slashes(p)))
@@ -299,8 +325,9 @@ impl EmitPlan {
             diagnostics.error(
                 constants::DIAG_LAYOUT_OUTPUT_COLLISION,
                 format!(
-                    "output file `{}` collides with another RoGrid-generated file{source_hint}",
-                    display_forward_slashes(&path)
+                    "output file `{}` collides with RoGrid-generated `{}`{source_hint}",
+                    display_forward_slashes(&path),
+                    display_forward_slashes(existing_path)
                 ),
                 source_file,
                 None,
@@ -342,6 +369,7 @@ impl EmitPlan {
         match phase {
             BootPhase::Prepare => entry.prepare.push(block),
             BootPhase::Modules => entry.modules.push(block),
+            BootPhase::Entrypoints => entry.entrypoints.push(block),
         }
     }
 
@@ -351,7 +379,12 @@ impl EmitPlan {
         for (boot_path, script) in boot_scripts {
             let mut out = String::from(luau::GENERATED_HEADER);
             let mut first = true;
-            for block in script.prepare.into_iter().chain(script.modules) {
+            for block in script
+                .prepare
+                .into_iter()
+                .chain(script.modules)
+                .chain(script.entrypoints)
+            {
                 let trimmed = block.trim();
                 if trimmed.is_empty() {
                     continue;

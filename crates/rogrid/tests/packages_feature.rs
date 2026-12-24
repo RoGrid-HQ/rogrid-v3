@@ -173,7 +173,7 @@ server = "game.ServerScriptService.Packages"
 
     // Lobby imports NO packages.
     write_file(
-        &dir.path().join("places/lobby/server/Main.luau"),
+        &dir.path().join("places/lobby/server/Lobby.luau"),
         "return {}\n",
     );
     // Arena imports ONLY `@server-pkg/profilestore` -> must mount BOTH ServerPackages and

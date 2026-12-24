@@ -10,7 +10,7 @@ use crate::constants;
 
 const STATE_RUNTIME_TEMPLATE: &str = include_str!("runtime.luau");
 
-pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mut Diagnostics) {
+pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {
     let Some(state_ir) = project.features.get::<StateIr>() else {
         return;
     };
@@ -24,6 +24,7 @@ pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, _diagnostics: &mu
             &target.base_dir,
             target.place_name,
             emit_plan,
+            diagnostics,
         );
     }
 }
@@ -34,6 +35,7 @@ fn emit_place_state_runtime(
     base_dir: &Path,
     place_name: Option<&str>,
     emit_plan: &mut EmitPlan,
+    diagnostics: &mut Diagnostics,
 ) {
     let is_multi_place = place_name.is_some();
     let out_dir = base_dir.join(constants::OUT_SUBDIR_NAME);
@@ -76,14 +78,19 @@ fn emit_place_state_runtime(
         .map(|(_, state_mod)| state_mod.state_rel_path.as_path())
         .collect();
 
-    for (_, state_mod) in &active_state_modules {
+    for (module, state_mod) in &active_state_modules {
         let proxy_path = realm_rogrid_dir(&out_dir, Realm::Shared)
             .join(constants::GENERATED_STATE_DIR)
             .join(generated_module_file_path(
                 &state_mod.state_rel_path,
                 &active_paths,
             ));
-        emit_plan.insert(proxy_path, build_client_proxy_module(state_mod));
+        emit_plan.insert_checked(
+            proxy_path,
+            build_client_proxy_module(state_mod),
+            Some(module.relative_path.clone()),
+            diagnostics,
+        );
     }
 
     // 3. Contribute to shared `_Boot.server.luau`:

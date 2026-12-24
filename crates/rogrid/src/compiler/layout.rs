@@ -9,12 +9,46 @@ pub fn is_init_file(path: &Path) -> bool {
         .is_some_and(|name| name == constants::LUAU_INIT_FILE)
 }
 
-/// Converts `a/b/Foo.luau` -> `a/b/Foo` and `a/b/init.luau` -> `a/b`.
+/// Converts `a/b/Foo.luau` -> `a/b/Foo`, `a/b/Foo.v2.luau` -> `a/b/Foo.v2`, and `a/b/init.luau` -> `a/b`.
 pub fn logical_key(path: &Path) -> PathBuf {
     if is_init_file(path) {
         return path.parent().unwrap_or(Path::new("")).to_path_buf();
     }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && let Some(stem) = name.strip_suffix(constants::LUAU_DOT_EXTENSION)
+    {
+        return match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(stem),
+            _ => PathBuf::from(stem),
+        };
+    }
     path.with_extension("")
+}
+
+/// Computes the Roblox instance path represented by a Rojo `.luau` file
+/// (e.g. `_Boot.server.luau` and `_Boot.luau` both map to `_Boot`; `Shop.v2.luau` maps to `Shop.v2`).
+pub fn roblox_instance_key(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path.to_path_buf();
+    };
+    let stem = file_name
+        .strip_suffix(".server.luau")
+        .or_else(|| file_name.strip_suffix(".client.luau"))
+        .or_else(|| file_name.strip_suffix(".plugin.luau"))
+        .or_else(|| file_name.strip_suffix(constants::LUAU_DOT_EXTENSION));
+
+    let Some(stem) = stem else {
+        return path.to_path_buf();
+    };
+    let parent = path.parent().unwrap_or(Path::new(""));
+    if stem == "init" {
+        return parent.to_path_buf();
+    }
+    if parent.as_os_str().is_empty() {
+        PathBuf::from(stem)
+    } else {
+        parent.join(stem)
+    }
 }
 
 /// Returns a module's path inside `<Service>/RoGrid/`.
@@ -60,6 +94,7 @@ pub fn realm_rogrid_dir(out_dir: &Path, realm: Realm) -> PathBuf {
 
 /// Resolves whether a generated proxy or stub module path should be emitted as
 /// `<rel>/init.luau` (when another generated module sits underneath it) or `<rel>.luau`.
+/// Appends `.luau` without `Path::with_extension` so dotted stems (`Shop.v2`) are never stripped.
 pub fn generated_module_file_path(rel_path: &Path, all_paths: &[&Path]) -> PathBuf {
     let has_child = all_paths
         .iter()
@@ -67,6 +102,8 @@ pub fn generated_module_file_path(rel_path: &Path, all_paths: &[&Path]) -> PathB
     if has_child {
         rel_path.join(constants::LUAU_INIT_FILE)
     } else {
-        rel_path.with_extension(constants::LUAU_EXTENSION)
+        let mut os = rel_path.as_os_str().to_os_string();
+        os.push(constants::LUAU_DOT_EXTENSION);
+        PathBuf::from(os)
     }
 }

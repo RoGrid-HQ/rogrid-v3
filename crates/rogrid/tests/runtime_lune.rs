@@ -678,3 +678,160 @@ assert(serverAdmin.wasRan() == false, "handler with missing runtime check must n
 "#,
     );
 }
+
+#[test]
+fn lune_executes_entrypoints_in_deterministic_boot_order_with_preload() {
+    if !require_lune() {
+        return;
+    }
+
+    let dir = TempDir::new("lune-entrypoints-e2e");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        r#"
+[project]
+name = "entrypoints-e2e"
+
+[places.arena]
+groups = ["zeta", "alpha"]
+"#,
+    );
+    write_file(
+        &dir.path().join("src/shared/Trace.luau"),
+        r#"--!strict
+local log: { string } = {}
+return {
+	push = function(item: string)
+		table.insert(log, item)
+	end,
+	all = function(): { string }
+		return log
+	end,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/Game.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+local Trace = require("@shared/Trace")
+Trace.push("module:Game")
+return {
+	match = State.global({ round = 1 }),
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/main.luau"),
+        r#"--!strict
+local Trace = require("@shared/Trace")
+local Game = require("./Game")
+Trace.push("main:root:round=" .. tostring(Game.match.round))
+Game.match.round = 2
+"#,
+    );
+    write_file(
+        &dir.path().join("groups/zeta/server/main.luau"),
+        r#"--!strict
+local Trace = require("@shared/Trace")
+Trace.push("main:zeta")
+if true then
+	return
+end
+Trace.push("main:zeta:unreachable")
+"#,
+    );
+    write_file(
+        &dir.path().join("groups/alpha/server/main.luau"),
+        r#"--!strict
+local Trace = require("@shared/Trace")
+Trace.push("main:alpha")
+error("isolated alpha boom")
+"#,
+    );
+    write_file(
+        &dir.path().join("places/arena/server/main.luau"),
+        r#"--!strict
+local Trace = require("@shared/Trace")
+local Game = require("@server/Game")
+Trace.push("main:arena:round=" .. tostring(Game.match.round))
+"#,
+    );
+    write_file(
+        &dir.path().join("src/preload/Banner.luau"),
+        r#"--!strict
+local ran = false
+return {
+	mark = function()
+		ran = true
+	end,
+	didRun = function(): boolean
+		return ran
+	end,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("places/arena/preload/main.luau"),
+        r#"--!strict
+local Banner = require("@preload/Banner")
+Banner.mark()
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    // Run Lune against `.rogrid/places/arena/out`.
+    write_file(&dir.path().join("_harness.luau"), HARNESS_SOURCE);
+    let script_path = dir.path().join("_lune_test.luau");
+    write_file(
+        &script_path,
+        r#"local Harness = require("./_harness")
+local outDir = require("@lune/process").args[1]
+local world = Harness.new(outDir)
+
+-- Boot server: BootPhase::Modules (`Game`) runs BEFORE BootPhase::Entrypoints
+-- (`root` -> `zeta` -> `alpha` -> `arena`), early `return` exits cleanly, and
+-- `alpha`'s error is isolated so `arena` still runs!
+world.server.require(world.services.ServerScriptService.RoGrid:WaitForChild("_Boot"))
+local trace = world.server.require(world.services.ReplicatedStorage.RoGrid.core.Trace).all()
+
+assert(#trace == 5, "expected 5 trace entries, got " .. tostring(#trace))
+assert(trace[1] == "module:Game", "got: " .. tostring(trace[1]))
+assert(trace[2] == "main:root:round=1", "got: " .. tostring(trace[2]))
+assert(trace[3] == "main:zeta", "got: " .. tostring(trace[3]))
+assert(trace[4] == "main:alpha", "got: " .. tostring(trace[4]))
+assert(trace[5] == "main:arena:round=2", "got: " .. tostring(trace[5]))
+assert(#world.spawnedErrors == 1, "expected isolated alpha error")
+assert(string.find(tostring(world.spawnedErrors[1]), "isolated alpha boom") ~= nil)
+
+-- Boot preload on a client: waits for preload modules and executes `arena/preload/main.luau`.
+local _alice, aliceClient = world.addPlayer("Alice", nil)
+aliceClient.require(world.services.ReplicatedFirst.RoGrid:WaitForChild("_Boot"))
+local banner = aliceClient.require(world.services.ReplicatedFirst.RoGrid.core.Banner)
+assert(banner.didRun() == true, "preload entrypoint must run via ReplicatedFirst/_Boot")
+"#,
+    );
+
+    let out_dir = dir.path().join(".rogrid/places/arena/out");
+    let output = Command::new("lune")
+        .arg("run")
+        .arg(&script_path)
+        .arg(&out_dir)
+        .output()
+        .expect("failed to execute `lune`");
+
+    assert!(
+        output.status.success(),
+        "Lune multi-place entrypoints test failed (exit {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

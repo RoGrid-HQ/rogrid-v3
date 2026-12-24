@@ -127,6 +127,30 @@ pub enum Stat {
     },
 }
 
+impl Stat {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Local { span, .. }
+            | Self::LocalFunction { span, .. }
+            | Self::Function { span, .. }
+            | Self::Assign { span, .. }
+            | Self::CompoundAssign { span, .. }
+            | Self::Return { span, .. }
+            | Self::Expr { span, .. }
+            | Self::TypeAlias { span, .. }
+            | Self::TypeFunction { span, .. }
+            | Self::If { span, .. }
+            | Self::While { span, .. }
+            | Self::Repeat { span, .. }
+            | Self::For { span, .. }
+            | Self::ForIn { span, .. }
+            | Self::TryCatch { span, .. }
+            | Self::Other { span } => *span,
+            Self::Block { block } => block.span,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Not,
