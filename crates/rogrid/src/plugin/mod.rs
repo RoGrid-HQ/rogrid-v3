@@ -15,10 +15,21 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginStatus {
-    NotInstalled { path: PathBuf },
-    UpToDate { path: PathBuf, hash: String },
-    Outdated { path: PathBuf, installed_hash: String },
-    Foreign { path: PathBuf, reason: String },
+    NotInstalled {
+        path: PathBuf,
+    },
+    UpToDate {
+        path: PathBuf,
+        hash: String,
+    },
+    Outdated {
+        path: PathBuf,
+        installed_hash: String,
+    },
+    Foreign {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,14 +96,14 @@ pub fn resolve_target_dirs(custom_dir: Option<&Path>) -> Result<Vec<PathBuf>, Pl
 
     let dirs = paths::default_studio_plugins_dirs();
     if dirs.is_empty() {
-        return Err(
-            PluginError::new("could not detect a Roblox Studio Plugins folder on this machine")
-                .with_hint(format!(
-                    "pass `--path <dir>`, set `{}=<dir>`, or run `rogrid plugin export {}`",
-                    constants::PLUGIN_DIR_ENV,
-                    constants::PLUGIN_FILENAME
-                )),
-        );
+        return Err(PluginError::new(
+            "could not detect a Roblox Studio Plugins folder on this machine",
+        )
+        .with_hint(format!(
+            "pass `--path <dir>`, set `{}=<dir>`, or run `rogrid plugin export {}`",
+            constants::PLUGIN_DIR_ENV,
+            constants::PLUGIN_FILENAME
+        )));
     }
     Ok(dirs)
 }
@@ -130,7 +141,8 @@ pub fn status(custom_dir: Option<&Path>) -> Result<Vec<PluginStatus>, PluginErro
 pub fn export(dest_file: &Path) -> Result<PathBuf, PluginError> {
     let xml = bundle::build_plugin_rbxmx().map_err(PluginError::new)?;
     if let Some(parent) = dest_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| PluginError::from_io("create directory", parent, e))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| PluginError::from_io("create directory", parent, e))?;
     }
     reject_if_symlink(dest_file)?;
     atomic_write_file(dest_file, xml.as_bytes())?;
@@ -312,7 +324,9 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), PluginError> {
                 if !retryable || attempt + 1 >= constants::PLUGIN_INSTALL_RETRY_ATTEMPTS {
                     break;
                 }
-                thread::sleep(Duration::from_millis(constants::PLUGIN_INSTALL_RETRY_DELAY_MS));
+                thread::sleep(Duration::from_millis(
+                    constants::PLUGIN_INSTALL_RETRY_DELAY_MS,
+                ));
             }
         }
     }
@@ -378,7 +392,10 @@ mod tests {
         let dir = unique_temp_dir("roundtrip");
 
         let before = status(Some(&dir)).unwrap();
-        assert!(matches!(before.as_slice(), [PluginStatus::NotInstalled { .. }]));
+        assert!(matches!(
+            before.as_slice(),
+            [PluginStatus::NotInstalled { .. }]
+        ));
 
         let installed = install(Some(&dir)).unwrap();
         assert_eq!(installed, vec![dir.join(constants::PLUGIN_FILENAME)]);
@@ -401,7 +418,11 @@ mod tests {
     fn refuses_to_overwrite_or_delete_foreign_file() {
         let dir = unique_temp_dir("foreign");
         let dest = dir.join(constants::PLUGIN_FILENAME);
-        fs::write(&dest, "<roblox version=\"4\"><!-- someone else --></roblox>").unwrap();
+        fs::write(
+            &dest,
+            "<roblox version=\"4\"><!-- someone else --></roblox>",
+        )
+        .unwrap();
 
         let st = status(Some(&dir)).unwrap();
         assert!(matches!(st.as_slice(), [PluginStatus::Foreign { .. }]));

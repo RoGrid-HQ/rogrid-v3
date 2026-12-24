@@ -43,7 +43,10 @@ impl fmt::Display for CompanionStartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AddrInUse { port } => {
-                write!(f, "port {port} is already in use — Studio Companion not started")
+                write!(
+                    f,
+                    "port {port} is already in use — Studio Companion not started"
+                )
             }
             Self::Other(msg) => write!(f, "{msg}"),
         }
@@ -120,14 +123,7 @@ impl CompanionServer {
         let t_conns = Arc::clone(&active_conns);
 
         let accept_thread = thread::spawn(move || {
-            accept_loop(
-                listener,
-                actual_port,
-                t_token,
-                t_state,
-                t_shutdown,
-                t_conns,
-            );
+            accept_loop(listener, actual_port, t_token, t_state, t_shutdown, t_conns);
         });
 
         Ok(Self {
@@ -480,7 +476,10 @@ fn handle_studio_websocket(
                             }
                         }
                         WsClientMessage::Ping => {
-                            if ws.send_text(&json!({ "type": "pong" }).to_string()).is_err() {
+                            if ws
+                                .send_text(&json!({ "type": "pong" }).to_string())
+                                .is_err()
+                            {
                                 break;
                             }
                         }

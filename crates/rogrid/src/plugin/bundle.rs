@@ -349,10 +349,7 @@ mod tests {
             "DEFAULT_PORT = {},",
             constants::DEFAULT_COMPANION_PORT
         )));
-        assert!(config_src.contains(&format!(
-            "WS_PATH = {:?},",
-            constants::COMPANION_WS_PATH
-        )));
+        assert!(config_src.contains(&format!("WS_PATH = {:?},", constants::COMPANION_WS_PATH)));
         assert!(config_src.contains(&format!(
             "ROGRID_FOLDER_NAME = {:?},",
             constants::ROGRID_SERVICE_FOLDER
@@ -361,9 +358,6 @@ mod tests {
             "ATTR_PROJECT = {:?},",
             constants::ATTR_ROGRID_PROJECT
         )));
-        assert!(config_src.contains(&format!(
-            "ATTR_PLACE = {:?},",
-            constants::ATTR_ROGRID_PLACE
-        )));
+        assert!(config_src.contains(&format!("ATTR_PLACE = {:?},", constants::ATTR_ROGRID_PLACE)));
     }
 }

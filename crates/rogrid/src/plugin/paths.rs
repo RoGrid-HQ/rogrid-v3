@@ -238,15 +238,14 @@ mod tests {
         let wsl_users = root.join("mnt_c_users");
 
         fs::create_dir_all(home.join(".tuxblox/roblox")).unwrap();
-        fs::create_dir_all(xdg.join("vinegar/prefixes/studio/drive_c/users/sam/AppData/Local/Roblox/Plugins")).unwrap();
+        fs::create_dir_all(
+            xdg.join("vinegar/prefixes/studio/drive_c/users/sam/AppData/Local/Roblox/Plugins"),
+        )
+        .unwrap();
         fs::create_dir_all(wsl_users.join("SamWin/AppData/Local/Roblox/Plugins")).unwrap();
 
-        let dirs = detect_linux_plugins_dirs_in(
-            Some(&home),
-            Some(&xdg),
-            Some("sam"),
-            Some(&wsl_users),
-        );
+        let dirs =
+            detect_linux_plugins_dirs_in(Some(&home), Some(&xdg), Some("sam"), Some(&wsl_users));
 
         assert_eq!(dirs.len(), 3);
         assert!(dirs.contains(&home.join(".tuxblox/roblox/Plugins")));

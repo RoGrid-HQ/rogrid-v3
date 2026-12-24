@@ -20,10 +20,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "rogrid-int-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rogrid-int-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -78,7 +76,10 @@ fn open_ws(port: u16) -> TcpStream {
     let mut buf = [0u8; 512];
     let n = stream.read(&mut buf).unwrap();
     let resp = String::from_utf8_lossy(&buf[..n]);
-    assert!(resp.contains("101 Switching Protocols"), "handshake failed: {resp}");
+    assert!(
+        resp.contains("101 Switching Protocols"),
+        "handshake failed: {resp}"
+    );
     stream
 }
 
@@ -100,8 +101,16 @@ groups = []
 "#,
     );
     write_file(dir.path(), "src/server/Core.luau", "--!strict\nreturn {}\n");
-    write_file(dir.path(), "places/lobby/server/Lobby.luau", "--!strict\nreturn {}\n");
-    write_file(dir.path(), "places/arena/server/Arena.luau", "--!strict\nreturn {}\n");
+    write_file(
+        dir.path(),
+        "places/lobby/server/Lobby.luau",
+        "--!strict\nreturn {}\n",
+    );
+    write_file(
+        dir.path(),
+        "places/arena/server/Arena.luau",
+        "--!strict\nreturn {}\n",
+    );
 
     let dev_out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
@@ -279,7 +288,10 @@ return Combat
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(both_connected, "expected both lobby and arena Studio sessions");
+    assert!(
+        both_connected,
+        "expected both lobby and arena Studio sessions"
+    );
 
     // MCP `rogrid_status` sees both connected Studio sessions live.
     let status_resp = mcp::handle_request_json(

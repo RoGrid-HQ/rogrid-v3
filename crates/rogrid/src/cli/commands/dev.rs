@@ -125,7 +125,12 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
                 if let Some(ref server) = companion {
                     server.state().update_from_compile(&out);
                 } else if !no_companion {
-                    companion = start_companion_with_config(&root_dir, port, &out.project.config, Some(&out));
+                    companion = start_companion_with_config(
+                        &root_dir,
+                        port,
+                        &out.project.config,
+                        Some(&out),
+                    );
                 }
             }
             Err(err) => {

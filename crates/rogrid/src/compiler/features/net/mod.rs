@@ -68,10 +68,7 @@ impl Feature for NetFeature {
                                 ty: ty.to_luau_type(),
                             })
                             .collect(),
-                        sig.return_types
-                            .iter()
-                            .map(|t| t.to_luau_type())
-                            .collect(),
+                        sig.return_types.iter().map(|t| t.to_luau_type()).collect(),
                     ),
                     None => (Vec::new(), Vec::new()),
                 };

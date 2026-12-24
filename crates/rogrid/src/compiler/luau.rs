@@ -111,7 +111,7 @@ pub fn server_module_instance_expr(module: &ModuleIr, is_multi_place: bool) -> S
 /// Replaces exact placeholder tokens inside an embedded `.luau` runtime template
 /// with escaped values sourced from `constants.rs`.
 pub fn render_template(template: &str, replacements: &[(&str, &str)]) -> String {
-    let mut out = template.to_string();
+    let mut out = template.replace("\r\n", "\n").replace('\r', "\n");
     for &(placeholder, value) in replacements {
         assert!(
             out.contains(placeholder),

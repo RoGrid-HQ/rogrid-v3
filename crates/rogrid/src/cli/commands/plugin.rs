@@ -55,7 +55,12 @@ pub fn run(command: PluginCommand) -> ExitCode {
                             output::print_success("removed", &p.display().to_string());
                         }
                         UninstallOutcome::NotInstalled(p) => {
-                            output::print_notice("-", "not installed", &p.display().to_string(), None);
+                            output::print_notice(
+                                "-",
+                                "not installed",
+                                &p.display().to_string(),
+                                None,
+                            );
                         }
                     }
                 }

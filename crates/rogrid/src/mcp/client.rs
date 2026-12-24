@@ -23,7 +23,8 @@ pub struct CompanionClient {
 impl CompanionClient {
     pub fn from_project(project_root: &Path) -> Result<Self, CompanionClientError> {
         let lock_path = CompanionLockfile::path_for_project(project_root);
-        let lock = CompanionLockfile::read_from(&lock_path).ok_or(CompanionClientError::NotRunning)?;
+        let lock =
+            CompanionLockfile::read_from(&lock_path).ok_or(CompanionClientError::NotRunning)?;
         Ok(Self {
             port: lock.port,
             token: lock.token,
@@ -34,7 +35,10 @@ impl CompanionClient {
         self.get_json("/v1/status")
     }
 
-    pub fn fetch_schema(&self, place: Option<&str>) -> Result<SchemaResponse, CompanionClientError> {
+    pub fn fetch_schema(
+        &self,
+        place: Option<&str>,
+    ) -> Result<SchemaResponse, CompanionClientError> {
         let path = match place {
             Some(p) if !p.is_empty() => format!("/v1/schema?place={}", percent_encode(p)),
             _ => "/v1/schema".to_string(),
@@ -45,8 +49,8 @@ impl CompanionClient {
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, CompanionClientError> {
         let timeout = Duration::from_secs(constants::MCP_HTTP_TIMEOUT_SECS);
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let mut stream =
-            TcpStream::connect_timeout(&addr, timeout).map_err(|_| CompanionClientError::NotRunning)?;
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|_| CompanionClientError::NotRunning)?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
@@ -94,8 +98,9 @@ impl CompanionClient {
         }
 
         let body = &raw[split_pos + 4..];
-        serde_json::from_slice(body)
-            .map_err(|err| CompanionClientError::Http(format!("invalid JSON from companion: {err}")))
+        serde_json::from_slice(body).map_err(|err| {
+            CompanionClientError::Http(format!("invalid JSON from companion: {err}"))
+        })
     }
 }
 

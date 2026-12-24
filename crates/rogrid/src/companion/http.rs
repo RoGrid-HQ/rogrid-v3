@@ -36,12 +36,10 @@ impl HttpRequest {
         let upgrade_ws = self
             .header("upgrade")
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-        let conn_upgrade = self
-            .header("connection")
-            .is_some_and(|v| {
-                v.split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-            });
+        let conn_upgrade = self.header("connection").is_some_and(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        });
         upgrade_ws && conn_upgrade && self.header("sec-websocket-key").is_some()
     }
 }
@@ -54,7 +52,9 @@ pub enum HttpParseError {
     Io(io::Error),
 }
 
-pub fn read_request(stream: TcpStream) -> Result<(HttpRequest, BufReader<TcpStream>), HttpParseError> {
+pub fn read_request(
+    stream: TcpStream,
+) -> Result<(HttpRequest, BufReader<TcpStream>), HttpParseError> {
     let timeout = Duration::from_secs(constants::COMPANION_HTTP_TIMEOUT_SECS);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -195,7 +195,9 @@ fn read_bounded_line(
         let mut byte = [0u8; 1];
         let n = reader.read(&mut byte).map_err(HttpParseError::Io)?;
         if n == 0 {
-            return Err(HttpParseError::BadRequest("unexpected EOF while reading headers"));
+            return Err(HttpParseError::BadRequest(
+                "unexpected EOF while reading headers",
+            ));
         }
         *total_bytes += 1;
         if *total_bytes > constants::COMPANION_MAX_HEADER_BYTES {

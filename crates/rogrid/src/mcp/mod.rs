@@ -81,11 +81,7 @@ fn handle_request(project_root: &Path, req: JsonRpcRequest) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = req
                 .params
                 .get("arguments")
@@ -333,10 +329,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "rogrid-mcp-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rogrid-mcp-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -393,7 +387,10 @@ return Shop
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(tool_names, vec!["rogrid_status", "rogrid_places", "rogrid_schema"]);
+        assert_eq!(
+            tool_names,
+            vec!["rogrid_status", "rogrid_places", "rogrid_schema"]
+        );
 
         let schema = handle_request_json(
             &dir,

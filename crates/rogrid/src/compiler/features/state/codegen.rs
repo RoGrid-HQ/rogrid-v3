@@ -135,8 +135,10 @@ mod tests {
 
     #[test]
     fn embedded_state_runtime_parses_strictly_with_no_any_or_placeholders() {
-        for source in [STATE_RUNTIME_TEMPLATE, &state_runtime_source()] {
-            assert!(source.starts_with("--!strict\n"));
+        let rendered = state_runtime_source();
+        assert!(rendered.starts_with("--!strict\n"));
+        for source in [STATE_RUNTIME_TEMPLATE, rendered.as_str()] {
+            assert_eq!(source.lines().next(), Some("--!strict"));
             assert!(!source.contains(":: any"));
             assert!(!source.contains(": any"));
             let parsed = rogrid_luau::parse(source);
@@ -146,6 +148,6 @@ mod tests {
                 parsed.errors
             );
         }
-        assert!(!state_runtime_source().contains("__ROGRID_"));
+        assert!(!rendered.contains("__ROGRID_"));
     }
 }

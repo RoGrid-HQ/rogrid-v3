@@ -78,7 +78,11 @@ pub fn print_compile_error(err: &CompileError) {
     print_error(&err.to_string(), hint);
 }
 
-pub fn run_compile(root_dir: &Path, emit: bool, emit_mode: EmitMode) -> Result<CompileOutput, ExitCode> {
+pub fn run_compile(
+    root_dir: &Path,
+    emit: bool,
+    emit_mode: EmitMode,
+) -> Result<CompileOutput, ExitCode> {
     let started = Instant::now();
     let options = CompileOptions {
         root_dir: root_dir.to_path_buf(),
@@ -206,7 +210,12 @@ fn format_diagnostic_styled(diag: &Diagnostic, s: Styler) -> String {
     };
 
     match location {
-        Some(loc) => format!("{header} {}\n  {} {}", diag.message, s.dim("-->"), s.cyan(loc)),
+        Some(loc) => format!(
+            "{header} {}\n  {} {}",
+            diag.message,
+            s.dim("-->"),
+            s.cyan(loc)
+        ),
         None => format!("{header} {}", diag.message),
     }
 }

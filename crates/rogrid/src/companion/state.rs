@@ -229,7 +229,8 @@ impl CompanionState {
         let mut inner = self.inner.write().expect("companion state lock");
         inner.sessions.retain(|_, existing| {
             existing.transport == "websocket"
-                || now.saturating_sub(existing.last_seen_ms) <= constants::COMPANION_SESSION_STALE_MS
+                || now.saturating_sub(existing.last_seen_ms)
+                    <= constants::COMPANION_SESSION_STALE_MS
         });
 
         if let Some(existing) = inner.sessions.get(&session.instance_id) {

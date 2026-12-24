@@ -53,9 +53,11 @@ impl WebSocketConn {
             .map_err(WsError::Io)?;
         reader.get_mut().flush().map_err(WsError::Io)?;
 
-        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_millis(
-            constants::COMPANION_WS_READ_TIMEOUT_MS,
-        )));
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(
+                constants::COMPANION_WS_READ_TIMEOUT_MS,
+            )));
         let _ = reader.get_ref().set_write_timeout(Some(Duration::from_secs(
             constants::COMPANION_HTTP_TIMEOUT_SECS,
         )));
