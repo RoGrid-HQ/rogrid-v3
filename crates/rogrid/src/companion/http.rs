@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::companion::crypto;
 use crate::constants;
 
 #[derive(Debug)]
@@ -150,16 +149,6 @@ pub fn has_disallowed_browser_origin(req: &HttpRequest) -> bool {
         return true;
     }
     false
-}
-
-pub fn has_valid_bearer_token(req: &HttpRequest, expected_token: &str) -> bool {
-    let Some(auth) = req.header("authorization") else {
-        return false;
-    };
-    let Some(token) = auth.strip_prefix("Bearer ") else {
-        return false;
-    };
-    crypto::constant_time_eq(token.as_bytes(), expected_token.as_bytes())
 }
 
 pub fn write_json<T: Serialize>(stream: &mut TcpStream, status: u16, reason: &str, body: &T) {

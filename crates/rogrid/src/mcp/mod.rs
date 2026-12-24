@@ -277,6 +277,9 @@ fn handle_schema(project_root: &Path, place: Option<&str>) -> Result<Value, Stri
             "source": "live",
             "project": schema.project,
             "place": schema.place,
+            "compileStatus": schema.compile_status,
+            "stale": schema.stale,
+            "errorCount": schema.error_count,
             "endpoints": schema.endpoints,
             "states": schema.states,
         }));
@@ -290,6 +293,33 @@ fn handle_schema(project_root: &Path, place: Option<&str>) -> Result<Value, Stri
         emit_mode: EmitMode::Release,
     })
     .map_err(|err| err.to_string())?;
+
+    if output.diagnostics.has_errors() {
+        let summary: Vec<String> = output
+            .diagnostics
+            .items()
+            .iter()
+            .filter(|d| d.severity == crate::compiler::diagnostics::Severity::Error)
+            .take(5)
+            .map(|d| match (&d.file, d.span) {
+                (Some(file), Some(span)) => {
+                    format!(
+                        "{}:{}: [{}] {}",
+                        file.display(),
+                        span.begin.line + 1,
+                        d.code,
+                        d.message
+                    )
+                }
+                (Some(file), None) => format!("{}: [{}] {}", file.display(), d.code, d.message),
+                _ => format!("[{}] {}", d.code, d.message),
+            })
+            .collect();
+        return Err(format!(
+            "cannot build schema because the project has compile errors:\n{}",
+            summary.join("\n")
+        ));
+    }
 
     if let Some(target_place) = place
         && output.project.config.is_multi_place()
@@ -350,6 +380,7 @@ groups = []
         )
         .unwrap();
         fs::create_dir_all(dir.join("src/server")).unwrap();
+        fs::create_dir_all(dir.join("places/lobby/server")).unwrap();
         fs::write(
             dir.join("src/server/Shop.luau"),
             r#"
@@ -402,6 +433,22 @@ return Shop
         assert_eq!(structured["project"], "demo-game");
         assert_eq!(structured["endpoints"][0]["name"], "buy");
         assert_eq!(structured["states"][0]["name"], "coins");
+
+        // Introducing a syntax error must make offline `rogrid_schema` return an error
+        // instead of silently returning an empty schema.
+        fs::write(dir.join("src/server/Broken.luau"), "local x =\n").unwrap();
+        let broken = handle_request_json(
+            &dir,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(broken["result"]["isError"], true);
+        assert!(
+            broken["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("compile errors")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

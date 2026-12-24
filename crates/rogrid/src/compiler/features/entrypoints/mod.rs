@@ -317,8 +317,7 @@ fn build_preload_wait_block(preload_modules: &[&ModuleIr], is_multi_place: bool)
         "\t\tlocal _timeout = {}\n",
         constants::PRELOAD_REPLICATION_TIMEOUT_SECS
     ));
-    let mut next_id = 0usize;
-    emit_preload_wait_children(&root, "_root", 2, &mut next_id, &mut out);
+    emit_preload_wait_children(&root, "_root", 2, 0, &mut out);
     out.push_str("\tend\n");
     out.push_str("end\n");
     out
@@ -328,7 +327,7 @@ fn emit_preload_wait_children(
     node: &PreloadNode,
     parent_var: &str,
     indent: usize,
-    next_id: &mut usize,
+    depth: usize,
     out: &mut String,
 ) {
     let tabs = "\t".repeat(indent);
@@ -339,13 +338,14 @@ fn emit_preload_wait_children(
                 "{tabs}{parent_var}:WaitForChild(\"{escaped}\", _timeout)\n"
             ));
         } else {
-            let var = format!("_n{}", *next_id);
-            *next_id += 1;
+            let var = format!("_n{depth}");
+            out.push_str(&format!("{tabs}do\n"));
             out.push_str(&format!(
-                "{tabs}local {var} = {parent_var}:WaitForChild(\"{escaped}\", _timeout)\n"
+                "{tabs}\tlocal {var} = {parent_var}:WaitForChild(\"{escaped}\", _timeout)\n"
             ));
-            out.push_str(&format!("{tabs}if {var} then\n"));
-            emit_preload_wait_children(child, &var, indent + 1, next_id, out);
+            out.push_str(&format!("{tabs}\tif {var} then\n"));
+            emit_preload_wait_children(child, &var, indent + 2, depth + 1, out);
+            out.push_str(&format!("{tabs}\tend\n"));
             out.push_str(&format!("{tabs}end\n"));
         }
     }

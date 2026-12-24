@@ -16,7 +16,7 @@ pub fn format_roblox_require(
     if importer.realm == target.realm {
         let importer_subpath = service_subpath(importer, is_multi_place);
         let rel = compute_relative_luau_require(&importer_subpath, &target_subpath);
-        return format!("require(\"{rel}\")");
+        return format!("require(\"{}\")", luau::escape_string(&rel));
     }
 
     // Cross-realm validated requires always target `Realm::Shared` (`ReplicatedStorage`).

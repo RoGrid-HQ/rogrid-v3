@@ -32,6 +32,8 @@ pub struct ProjectSection {
     pub name: String,
     #[serde(default)]
     pub out: Option<String>,
+    #[serde(default)]
+    pub place_ids: Vec<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -39,6 +41,8 @@ pub struct ProjectSection {
 pub struct PlaceConfig {
     #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default)]
+    pub place_ids: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -121,6 +125,18 @@ impl ProjectConfig {
 
     pub fn is_multi_place(&self) -> bool {
         !self.places.is_empty()
+    }
+
+    /// Returns the configured Roblox place IDs for the given target (`None` = single-place).
+    pub fn place_ids_for(&self, place_name: Option<&str>) -> &[u64] {
+        match place_name {
+            None => &self.project.place_ids,
+            Some(name) => self
+                .places
+                .get(name)
+                .map(|cfg| cfg.place_ids.as_slice())
+                .unwrap_or(&[]),
+        }
     }
 
     /// Returns all unique group names referenced by any configured place.

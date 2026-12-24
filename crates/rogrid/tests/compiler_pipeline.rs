@@ -46,16 +46,7 @@ impl Feature for ExportCollectorFeature {
                     name,
                     ..
                 } => ir.exported_names.push(name.clone()),
-                rogrid_luau::Stat::Local {
-                    is_exported: true,
-                    vars,
-                    ..
-                } => {
-                    if let Some(first) = vars.first() {
-                        ir.exported_names.push(first.name.clone());
-                    }
-                }
-                rogrid_luau::Stat::LocalFunction { name, .. } if name.is_exported => {
+                rogrid_luau::Stat::LocalFunction { name, .. } => {
                     ir.exported_names.push(name.name.clone());
                 }
                 _ => {}
@@ -110,18 +101,21 @@ fn pipeline_runs_feature_hooks_and_emits_diff_aware() {
         r#"--!strict
 export type Item = { id: string }
 
-export function buy(item: Item): boolean
-    if local id = item.id then
+local function buy(item: Item): boolean
+    local id = item.id
+    if id then
         return id ~= ""
     end
     return false
 end
+
+return { buy = buy }
 "#,
     )
     .unwrap();
 
     // Ignored / non-realm files should never be discovered.
-    fs::write(ignored_dir.join("Ignored.luau"), "export local nope = 1\n").unwrap();
+    fs::write(ignored_dir.join("Ignored.luau"), "return { nope = 1 }\n").unwrap();
 
     let features: Vec<Box<dyn Feature>> =
         vec![Box::new(ExportCollectorFeature { forbid_name: None })];
@@ -208,7 +202,7 @@ fn validation_errors_block_generate_and_emit() {
     fs::create_dir_all(&shared_dir).unwrap();
     fs::write(
         shared_dir.join("Module.luau"),
-        "export local banned = true\n",
+        "local function banned() return true end\nreturn { banned = banned }\n",
     )
     .unwrap();
 
@@ -321,4 +315,57 @@ fn refuses_non_empty_unmanaged_out_dir_and_allows_empty_dir() {
     .unwrap();
     assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
     assert!(assets_dir.join(constants::OUT_MANIFEST_FILE_NAME).is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinked_output_dir_or_destination_file() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked `.rogrid` directory pointing outside the project must be refused.
+    let outside = TempDir::new("symlink-outside-dir");
+    let outside_secret = outside.path().join("keep.txt");
+    fs::write(&outside_secret, "untouched").unwrap();
+
+    let project_a = TempDir::new("symlink-out-dir");
+    write_minimal_config(project_a.path());
+    symlink(outside.path(), project_a.path().join(".rogrid")).unwrap();
+
+    let err = compile(&CompileOptions {
+        root_dir: project_a.path().to_path_buf(),
+        out_dir: Some(project_a.path().to_path_buf()),
+        ..Default::default()
+    })
+    .err()
+    .expect("expected refusal for symlinked .rogrid directory");
+    assert!(
+        err.to_string().contains("refusing to follow symlink"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read_to_string(&outside_secret).unwrap(), "untouched");
+
+    // 2. Symlinked `.luaurc` pointing to an outside file must be refused before overwriting.
+    let outside_file_dir = TempDir::new("symlink-outside-file");
+    let outside_target = outside_file_dir.path().join("target.json");
+    fs::write(&outside_target, "{\"keep\": true}\n").unwrap();
+
+    let project_b = TempDir::new("symlink-luaurc");
+    write_minimal_config(project_b.path());
+    symlink(&outside_target, project_b.path().join(".luaurc")).unwrap();
+
+    let err = compile(&CompileOptions {
+        root_dir: project_b.path().to_path_buf(),
+        out_dir: Some(project_b.path().to_path_buf()),
+        ..Default::default()
+    })
+    .err()
+    .expect("expected refusal for symlinked .luaurc file");
+    assert!(
+        err.to_string().contains("refusing to follow symlink"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_target).unwrap(),
+        "{\"keep\": true}\n"
+    );
 }

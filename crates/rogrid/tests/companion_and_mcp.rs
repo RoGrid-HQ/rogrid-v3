@@ -174,9 +174,11 @@ fn companion_hub_multiplace_websockets_and_mcp_end_to_end() {
 name = "battle-royale"
 
 [places.lobby]
+place_ids = [1001]
 groups = ["hud"]
 
 [places.arena]
+place_ids = [1002]
 groups = ["hud"]
 "#,
     );
@@ -246,12 +248,26 @@ return Combat
             .is_file()
     );
 
+    // Verify generated Rojo `default.project.json` emits `servePlaceIds` per place.
+    let lobby_proj: Value = serde_json::from_str(
+        &fs::read_to_string(
+            dir.path()
+                .join(".rogrid/places/lobby")
+                .join(constants::ROJO_PROJECT_FILE_NAME),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lobby_proj["servePlaceIds"], json!([1001]));
+
     // Connect two Studio windows simultaneously: lobby (edit) and arena (play_server).
+    // Arena sends no synced project/place attributes to verify `placeId` auto-tags it as `arena`.
     let mut lobby_ws = open_ws(server.port());
     lobby_ws
         .write_all(&build_masked_text_frame(
             &json!({
                 "type": "hello",
+                "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
                 "instanceId": "studio-lobby",
                 "mode": "edit",
                 "project": "battle-royale",
@@ -268,16 +284,64 @@ return Combat
         .write_all(&build_masked_text_frame(
             &json!({
                 "type": "hello",
+                "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
                 "instanceId": "studio-arena",
                 "mode": "play_server",
-                "project": "battle-royale",
-                "place": "arena",
                 "placeId": 1002,
                 "gameId": 42
             })
             .to_string(),
         ))
         .unwrap();
+
+    // Reject a Studio window with wrong protocolVersion, wrong project, or unlisted placeId.
+    for bad_hello in [
+        json!({
+            "type": "hello",
+            "protocolVersion": 999,
+            "instanceId": "bad-ver",
+            "mode": "edit",
+            "placeId": 1001
+        }),
+        json!({
+            "type": "hello",
+            "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+            "instanceId": "bad-proj",
+            "mode": "edit",
+            "project": "other-game",
+            "placeId": 0
+        }),
+        json!({
+            "type": "hello",
+            "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+            "instanceId": "bad-place-id",
+            "mode": "edit",
+            "placeId": 999999
+        }),
+    ] {
+        let mut bad_ws = open_ws(server.port());
+        bad_ws
+            .write_all(&build_masked_text_frame(&bad_hello.to_string()))
+            .unwrap();
+        let _ = bad_ws.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 2048];
+        let mut received = String::new();
+        for _ in 0..4 {
+            match bad_ws.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    received.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if received.contains("\"type\":\"error\"") {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            received.contains("\"type\":\"error\""),
+            "expected error frame for {bad_hello}, got: {received}"
+        );
+    }
 
     // Wait for both WebSocket sessions to register.
     let mut both_connected = false;

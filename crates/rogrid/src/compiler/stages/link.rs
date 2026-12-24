@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -128,21 +128,31 @@ fn emit_place_package(
             && project.config.includes_scope(&m.scope, place_name)
     });
 
-    // Snapshot generated `.luau` files already in `emit_plan` for this place so we can
-    // catch user files colliding with RoGrid-generated folders or scripts (e.g. `_Net.luau`
-    // vs `_Net/server/Shop.luau`, or `_Runtime/Foo.luau` vs `_Runtime.luau`).
-    let generated_entries: Vec<(PathBuf, PathBuf)> = emit_plan
-        .files()
-        .keys()
-        .filter(|path| {
-            path.starts_with(&out_dir)
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e == constants::LUAU_EXTENSION)
-        })
-        .map(|path| (path.clone(), roblox_instance_key(path)))
-        .collect();
+    // Index generated `.luau` files already in `emit_plan` for this place by exact
+    // Roblox instance key and ancestor prefixes so collision checks run in O(depth) per module.
+    let mut generated_exact: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut generated_ancestors: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for path in emit_plan.files().keys() {
+        if path.starts_with(&out_dir)
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == constants::LUAU_EXTENSION)
+        {
+            let gen_key = roblox_instance_key(path);
+            generated_exact
+                .entry(gen_key.clone())
+                .or_insert_with(|| path.clone());
+            for ancestor in gen_key.ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty() || !ancestor.starts_with(&out_dir) {
+                    break;
+                }
+                generated_ancestors
+                    .entry(ancestor.to_path_buf())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+    }
 
     for module in &project.modules {
         if !project.config.includes_scope(&module.scope, place_name) {
@@ -162,9 +172,18 @@ fn emit_place_package(
             realm_rogrid_dir(&out_dir, module.realm).join(service_subpath(module, is_multi_place));
         let dest_key = roblox_instance_key(&dest);
 
-        if let Some((gen_path, _)) = generated_entries.iter().find(|(_, gen_key)| {
-            gen_key == &dest_key || gen_key.starts_with(&dest_key) || dest_key.starts_with(gen_key)
-        }) {
+        let colliding_gen = generated_exact
+            .get(&dest_key)
+            .or_else(|| generated_ancestors.get(&dest_key))
+            .or_else(|| {
+                dest_key
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|anc| !anc.as_os_str().is_empty() && anc.starts_with(&out_dir))
+                    .find_map(|anc| generated_exact.get(anc))
+            });
+
+        if let Some(gen_path) = colliding_gen {
             diagnostics.error(
                 constants::DIAG_LAYOUT_OUTPUT_COLLISION,
                 format!(
@@ -199,7 +218,13 @@ fn emit_place_package(
         emit_dev_place_metadata(project, &out_dir, place_name, emit_plan);
     }
 
-    let project_json = build_rojo_project(project_name, base_dir, &active_realms, &extra_mounts);
+    let project_json = build_rojo_project(
+        project_name,
+        base_dir,
+        &active_realms,
+        &extra_mounts,
+        project.config.place_ids_for(place_name),
+    );
     let serialized =
         serde_json::to_string_pretty(&project_json).expect("serialize default.project.json") + "\n";
     emit_plan.insert(base_dir.join(constants::ROJO_PROJECT_FILE_NAME), serialized);
@@ -347,6 +372,7 @@ fn build_rojo_project(
     base_dir: &Path,
     active_realms: &BTreeSet<Realm>,
     extra_mounts: &BTreeSet<&ServiceMount>,
+    serve_place_ids: &[u64],
 ) -> Value {
     let mut tree = Map::new();
     tree.insert("$className".into(), json!("DataModel"));
@@ -435,10 +461,13 @@ fn build_rojo_project(
         }
     }
 
-    json!({
-        "name": name,
-        "tree": Value::Object(tree),
-    })
+    let mut root = Map::new();
+    root.insert("name".into(), json!(name));
+    if !serve_place_ids.is_empty() {
+        root.insert("servePlaceIds".into(), json!(serve_place_ids));
+    }
+    root.insert("tree".into(), Value::Object(tree));
+    Value::Object(root)
 }
 
 fn service_mount(class_name: &str, rogrid_path: &str) -> Value {

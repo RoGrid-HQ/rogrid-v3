@@ -16,15 +16,15 @@ fn single_place_emits_luaurc_rojo_project_and_rewritten_sources() {
     );
     write_file(
         &dir.path().join("src/shared/Math.luau"),
-        "--!strict\nexport function add(a: number, b: number): number\n    return a + b\nend\n",
+        "--!strict\nlocal function add(a: number, b: number): number\n    return a + b\nend\nreturn { add = add }\n",
     );
     write_file(
         &dir.path().join("src/server/Helper.luau"),
-        "--!strict\nexport local multiplier = 2\n",
+        "--!strict\nreturn { multiplier = 2 }\n",
     );
     write_file(
         &dir.path().join("src/server/Shop.luau"),
-        "--!strict\nlocal Math = require(\"@shared/Math\")\nlocal Helper = require(\"./Helper\")\n\nexport function calc(x: number): number\n    return Math.add(x, Helper.multiplier)\nend\n",
+        "--!strict\nlocal Math = require(\"@shared/Math\")\nlocal Helper = require(\"./Helper\")\n\nlocal function calc(x: number): number\n    return Math.add(x, Helper.multiplier)\nend\nreturn { calc = calc }\n",
     );
     write_file(
         &dir.path().join("src/client/UI.luau"),
@@ -82,7 +82,7 @@ fn single_place_emits_luaurc_rojo_project_and_rewritten_sources() {
             .contains("local Math = require(game:GetService(\"ReplicatedStorage\").RoGrid.Math)")
     );
     assert!(shop_out.contains("local Helper = require(\"./Helper\")"));
-    assert_eq!(shop_out.lines().count(), 7);
+    assert_eq!(shop_out.lines().count(), 8);
 }
 
 #[test]
@@ -108,11 +108,11 @@ groups = ["gameplay"]
     );
     write_file(
         &dir.path().join("src/server/Core.luau"),
-        "export local version = 1\n",
+        "return { version = 1 }\n",
     );
     write_file(
         &dir.path().join("groups/gameplay/shared/Weapons.luau"),
-        "export local swordDamage = 25\n",
+        "return { swordDamage = 25 }\n",
     );
     write_file(
         &dir.path().join("places/lobby/src/server/Queue.luau"),

@@ -100,7 +100,7 @@ groups = ["gameplay"]
     // `groups/gameplay` skips `src/` (direct realm folders)
     write_file(
         &dir.path().join("groups/gameplay/server/Combat.luau"),
-        "export local damage = 10\n",
+        "return { damage = 10 }\n",
     );
 
     // `places/lobby` uses `src/` alongside a non-code file
@@ -267,6 +267,58 @@ fn rejects_reserved_alias_and_internal_scope_names() {
         );
     }
 
-    let cfg = config::parse_str("[project]\nname = \"x\"\nout = \"./dist\"\n").unwrap();
+    let cfg =
+        config::parse_str("[project]\nname = \"x\"\nout = \"./dist\"\nplace_ids = [123, 456]\n")
+            .unwrap();
     assert_eq!(cfg.out_dir_path(), std::path::Path::new("dist"));
+    assert_eq!(cfg.place_ids_for(None), &[123, 456]);
+
+    // `project.out` must never overlap source, package, or `.git` directories (including nested or case variants).
+    for forbidden_out in [
+        "src",
+        "SRC",
+        "./src/nested",
+        "server",
+        "Server",
+        "client",
+        "shared",
+        "preload",
+        "places",
+        "places/lobby",
+        "groups",
+        "Packages",
+        "packages/sub",
+        "ServerPackages",
+        "roblox_packages",
+        "roblox_server_packages",
+        ".git",
+        ".git/hooks",
+    ] {
+        let toml = format!("[project]\nname = \"x\"\nout = \"{forbidden_out}\"\n");
+        assert!(
+            config::parse_str(&toml).is_err(),
+            "expected `project.out = \"{forbidden_out}\"` to be rejected"
+        );
+    }
+
+    // Multi-place `place_ids` per place are valid and distinct.
+    let multi = config::parse_str(
+        "[project]\nname = \"x\"\n[places.lobby]\nplace_ids = [101, 102]\n[places.arena]\nplace_ids = [201]\n",
+    )
+    .unwrap();
+    assert_eq!(multi.place_ids_for(Some("lobby")), &[101, 102]);
+    assert_eq!(multi.place_ids_for(Some("arena")), &[201]);
+
+    // Invalid `place_ids` configurations must be rejected.
+    for bad_toml in [
+        "[project]\nname = \"x\"\nplace_ids = [0]\n",
+        "[project]\nname = \"x\"\nplace_ids = [100, 100]\n",
+        "[project]\nname = \"x\"\nplace_ids = [100]\n[places.lobby]\n",
+        "[project]\nname = \"x\"\n[places.lobby]\nplace_ids = [100]\n[places.arena]\nplace_ids = [100]\n",
+    ] {
+        assert!(
+            config::parse_str(bad_toml).is_err(),
+            "expected config to be rejected:\n{bad_toml}"
+        );
+    }
 }
