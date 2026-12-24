@@ -100,7 +100,7 @@ groups = ["gameplay"]
     // `groups/gameplay` skips `src/` (direct realm folders)
     write_file(
         &dir.path().join("groups/gameplay/server/Combat.luau"),
-        "export local damage = 10\n",
+        "return { damage = 10 }\n",
     );
 
     // `places/lobby` uses `src/` alongside a non-code file

@@ -46,16 +46,7 @@ impl Feature for ExportCollectorFeature {
                     name,
                     ..
                 } => ir.exported_names.push(name.clone()),
-                rogrid_luau::Stat::Local {
-                    is_exported: true,
-                    vars,
-                    ..
-                } => {
-                    if let Some(first) = vars.first() {
-                        ir.exported_names.push(first.name.clone());
-                    }
-                }
-                rogrid_luau::Stat::LocalFunction { name, .. } if name.is_exported => {
+                rogrid_luau::Stat::LocalFunction { name, .. } => {
                     ir.exported_names.push(name.name.clone());
                 }
                 _ => {}
@@ -110,18 +101,21 @@ fn pipeline_runs_feature_hooks_and_emits_diff_aware() {
         r#"--!strict
 export type Item = { id: string }
 
-export function buy(item: Item): boolean
-    if local id = item.id then
+local function buy(item: Item): boolean
+    local id = item.id
+    if id then
         return id ~= ""
     end
     return false
 end
+
+return { buy = buy }
 "#,
     )
     .unwrap();
 
     // Ignored / non-realm files should never be discovered.
-    fs::write(ignored_dir.join("Ignored.luau"), "export local nope = 1\n").unwrap();
+    fs::write(ignored_dir.join("Ignored.luau"), "return { nope = 1 }\n").unwrap();
 
     let features: Vec<Box<dyn Feature>> =
         vec![Box::new(ExportCollectorFeature { forbid_name: None })];
@@ -208,7 +202,7 @@ fn validation_errors_block_generate_and_emit() {
     fs::create_dir_all(&shared_dir).unwrap();
     fs::write(
         shared_dir.join("Module.luau"),
-        "export local banned = true\n",
+        "local function banned() return true end\nreturn { banned = banned }\n",
     )
     .unwrap();
 

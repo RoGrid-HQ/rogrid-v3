@@ -27,7 +27,7 @@ export type Purchase = {
 "#,
     );
 
-    // Server uses Luau Modularity `export const` + private helper `getPrice`.
+    // Server exports remotes alongside a plain helper `getPrice`.
     write_file(
         &dir.path().join("src/server/Shop.luau"),
         r#"--!strict
@@ -35,27 +35,34 @@ local rg = require("@rogrid/net")
 local ShopTypes = require("@shared/ShopTypes")
 local Notifications = require("@net/client/Notifications")
 
-export const buy = rg.remote(function(player: Player, req: ShopTypes.Purchase): boolean
+local buy = rg.remote(function(player: Player, req: ShopTypes.Purchase): boolean
     Notifications.toast.fire(player, "Bought", req.itemId)
     Notifications.toast.fireAll("Sale", "Someone bought an item")
     Notifications.toast.fireExcept(player, "Other", req.itemId)
     return req.qty > 0
 end)
 
-export const equip = rg.remote(function(player: Player, itemId: string)
+local equip = rg.remote(function(player: Player, itemId: string)
     local _ = player
     local _ = itemId
 end)
 
-export const aim = rg.remote({ unreliable = true }, function(player: Player, dir: Vector3)
+local aim = rg.remote({ unreliable = true }, function(player: Player, dir: Vector3)
     local _ = player
     local _ = dir
 end)
 
-export function getPrice(itemId: string): number
+local function getPrice(itemId: string): number
     local _ = itemId
     return 100
 end
+
+return {
+    buy = buy,
+    equip = equip,
+    aim = aim,
+    getPrice = getPrice,
+}
 "#,
     );
 
@@ -233,9 +240,10 @@ name = "multi-net"
         &dir.path().join("places/lobby/server/Queue.luau"),
         r#"--!strict
 local rg = require("@rogrid/net")
-export const join = rg.remote(function(player: Player): boolean
+local join = rg.remote(function(player: Player): boolean
     return player ~= nil
 end)
+return { join = join }
 "#,
     );
 
@@ -313,27 +321,35 @@ fn reports_net_validation_errors() {
         r#"--!strict
 local rg = require("@rogrid/net")
 
-export const noPlayer = rg.remote(function(itemId: string)
+local noPlayer = rg.remote(function(itemId: string)
     local _ = itemId
 end)
 
-export const missingType = rg.remote(function(player: Player, x)
+local missingType = rg.remote(function(player: Player, x)
     local _ = player
     local _ = x
 end)
 
-export const badUnreliable = rg.remote({ unreliable = true }, function(player: Player): boolean
+local badUnreliable = rg.remote({ unreliable = true }, function(player: Player): boolean
     local _ = player
     return true
 end)
 
-export const badOption = rg.remote({ bogus = true }, function(player: Player)
+local badOption = rg.remote({ bogus = true }, function(player: Player)
     local _ = player
 end)
 
-export const badCheckLiteral = rg.remote({ check = true }, function(player: Player)
+local badCheckLiteral = rg.remote({ check = true }, function(player: Player)
     local _ = player
 end)
+
+return {
+    noPlayer = noPlayer,
+    missingType = missingType,
+    badUnreliable = badUnreliable,
+    badOption = badOption,
+    badCheckLiteral = badCheckLiteral,
+}
 "#,
     );
 
@@ -346,14 +362,19 @@ local function always(_: Player): boolean
     return true
 end
 
-export const forbiddenReturn = rg.remote(function(msg: string): boolean
+local forbiddenReturn = rg.remote(function(msg: string): boolean
     local _ = msg
     return true
 end)
 
-export const forbiddenCheck = rg.remote({ check = always }, function(msg: string)
+local forbiddenCheck = rg.remote({ check = always }, function(msg: string)
     local _ = msg
 end)
+
+return {
+    forbiddenReturn = forbiddenReturn,
+    forbiddenCheck = forbiddenCheck,
+}
 "#,
     );
 
@@ -362,9 +383,11 @@ end)
         r#"--!strict
 local rg = require("@rogrid/net")
 
-export const wrongRealm = rg.remote(function(x: number)
+local wrongRealm = rg.remote(function(x: number)
     local _ = x
 end)
+
+return { wrongRealm = wrongRealm }
 "#,
     );
 
@@ -428,12 +451,12 @@ local function validAmount(_player: Player, amount: number): boolean
     return amount > 0
 end
 
-export const kick = rg.remote({ check = isAdmin }, function(player: Player, target: Player)
+local kick = rg.remote({ check = isAdmin }, function(player: Player, target: Player)
     local _ = player
     local _ = target
 end)
 
-export const grant = rg.remote(
+local grant = rg.remote(
     { check = { isAdmin, cooldown(0.5), validAmount } },
     function(player: Player, amount: number): boolean
         local _ = player
@@ -441,13 +464,19 @@ export const grant = rg.remote(
     end
 )
 
-export const ping = rg.remote(
+local ping = rg.remote(
     { unreliable = true, check = cooldown(0.1) },
     function(player: Player, seq: number)
         local _ = player
         local _ = seq
     end
 )
+
+return {
+    kick = kick,
+    grant = grant,
+    ping = ping,
+}
 "#,
     );
 
@@ -532,20 +561,22 @@ fn covers_net_audit_edge_cases_and_invariants() {
         &nested.path().join("places/lobby/server/shop/init.luau"),
         r#"--!strict
 local rg = require("@rogrid/net")
-export const list = rg.remote(function(player: Player, tags: { string }): boolean
+local list = rg.remote(function(player: Player, tags: { string }): boolean
     local _ = player
     return #tags >= 0
 end)
+return { list = list }
 "#,
     );
     write_file(
         &nested.path().join("places/lobby/server/shop/Items.luau"),
         r#"--!strict
 local rg = require("@rogrid/net")
-export const inspect = rg.remote(function(player: Player, id: string)
+local inspect = rg.remote(function(player: Player, id: string)
     local _ = player
     local _ = id
 end)
+return { inspect = inspect }
 "#,
     );
     write_file(
@@ -640,7 +671,8 @@ return M
         &errs.path().join("src/client/NilCheck.luau"),
         r#"--!strict
 local rg = require("@rogrid/net")
-export const okNilCheck = rg.remote({ check = nil }, function(msg: string) local _ = msg end)
+local okNilCheck = rg.remote({ check = nil }, function(msg: string) local _ = msg end)
+return { okNilCheck = okNilCheck }
 "#,
     );
 
@@ -687,11 +719,16 @@ local rg = {
     end,
 }
 
-export const fake = rg.remote(function() end)
-export const realPing = require("@rogrid/net").remote(function(player: Player, seq: number): number
+local fake = rg.remote(function() end)
+local realPing = require("@rogrid/net").remote(function(player: Player, seq: number): number
     local _ = player
     return seq
 end)
+
+return {
+    fake = fake,
+    realPing = realPing,
+}
 "#,
     );
 
@@ -725,7 +762,7 @@ fn resolves_roblox_instance_subclasses_wire_datatypes_and_enums() {
         r#"--!strict
 local Net = require("@rogrid/net")
 
-export const hit = Net.remote(function(
+local hit = Net.remote(function(
     player: Player,
     part: BasePart,
     target: Model?,
@@ -741,6 +778,8 @@ export const hit = Net.remote(function(
     local _ = key
     return Enum.Material.Plastic
 end)
+
+return { hit = hit }
 "#,
     );
 
@@ -793,20 +832,26 @@ end)
         r#"--!strict
 local Net = require("@rogrid/net")
 
-export const typoClass = Net.remote(function(player: Player, p: BasePrat)
+local typoClass = Net.remote(function(player: Player, p: BasePrat)
     local _ = player
     local _ = p
 end)
 
-export const typoEnum = Net.remote(function(player: Player, e: Enum.NotARealEnum)
+local typoEnum = Net.remote(function(player: Player, e: Enum.NotARealEnum)
     local _ = player
     local _ = e
 end)
 
-export const nonWire = Net.remote(function(player: Player, sig: RBXScriptSignal)
+local nonWire = Net.remote(function(player: Player, sig: RBXScriptSignal)
     local _ = player
     local _ = sig
 end)
+
+return {
+    typoClass = typoClass,
+    typoEnum = typoEnum,
+    nonWire = nonWire,
+}
 "#,
     );
 

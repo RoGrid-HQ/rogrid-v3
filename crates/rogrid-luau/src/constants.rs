@@ -1,11 +1,13 @@
-/// Official Luau parser fast flags enabled by default so RoGrid parses modern
-/// Roblox Studio Luau syntax (including Luau Modularity `export` values and
-/// conditional `if local` / `while local` bindings).
+/// Official Luau parser fast flags enabled by default so RoGrid matches shipped
+/// Roblox Studio / live Luau syntax. Experimental flags (`LuauExportValueSyntax`,
+/// `LuauExperimentalIfLocalSyntax`, `LuauExperimentalWhileLocalSyntax`) stay `false`
+/// until Roblox ships them natively; all compiler AST/analyzer plumbing for
+/// `is_exported` remains intact so flipping them to `true` re-enables them cleanly.
 pub const DEFAULT_PARSER_BOOL_FLAGS: &[(&str, bool)] = &[
     ("LuauSolverV2", true),
-    ("LuauExportValueSyntax", true),
-    ("LuauExperimentalIfLocalSyntax", true),
-    ("LuauExperimentalWhileLocalSyntax", true),
+    ("LuauExportValueSyntax", false),
+    ("LuauExperimentalIfLocalSyntax", false),
+    ("LuauExperimentalWhileLocalSyntax", false),
     ("LuauNoInline", true),
 ];
 

@@ -194,32 +194,20 @@ return {
     }
 
     #[test]
-    fn parses_luau_modularity_and_if_local_syntax() {
-        let src = r#"--!strict
-export local count: number = 1
-
-export function greet(name: string?): string
-    if local actual = name then
-        return "Hello " .. actual
-    end
-    return "Hello"
-end
-"#;
-        let out = parse(src);
-        assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
-        assert_eq!(out.root.body.len(), 2);
-        assert!(matches!(
-            &out.root.body[0],
-            Stat::Local {
-                is_exported: true,
-                vars,
-                ..
-            } if vars.len() == 1 && vars[0].name == "count"
-        ));
-        assert!(matches!(
-            &out.root.body[1],
-            Stat::LocalFunction { name, .. } if name.is_exported && name.name == "greet"
-        ));
+    fn rejects_unshipped_experimental_luau_syntax_by_default() {
+        for snippet in [
+            "export const x = 1\n",
+            "export local count: number = 1\n",
+            "export function greet(name: string): string return name end\n",
+            "local function f(x: number?) if local y = x then return y end return 0 end\n",
+            "local function g(next: () -> number?) while local y = next() do local _ = y end end\n",
+        ] {
+            let out = parse(snippet);
+            assert!(
+                out.has_errors(),
+                "expected experimental syntax to be rejected by default: {snippet}"
+            );
+        }
     }
 
     #[test]
@@ -260,12 +248,17 @@ export type Purchase = {
 
 export type Box<T> = { value: T }
 
-export const buy = Net.remote(function(player: Player, req: Types.Purchase): boolean
+local buy = Net.remote(function(player: Player, req: Types.Purchase): boolean
     return true
 end)
 
-export const aim = Net.remote({ unreliable = true }, function(player: Player, dir: Vector3)
+local aim = Net.remote({ unreliable = true }, function(player: Player, dir: Vector3)
 end)
+
+return {
+    buy = buy,
+    aim = aim,
+}
 "#;
         let out = parse(src);
         assert!(!out.has_errors(), "unexpected errors: {:?}", out.errors);
