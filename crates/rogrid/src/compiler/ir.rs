@@ -154,6 +154,16 @@ pub struct VirtualModule {
     pub roblox_require: String,
 }
 
+/// Extra Rojo service mount contributed by a feature (e.g. `ReplicatedStorage.Packages`)
+/// so `features/imports` mounts it per place without coupling to individual features.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServiceMount {
+    pub service: String,
+    pub instance_name: String,
+    /// Directory relative to `project.root_dir` (e.g. `Packages` or `roblox_packages`).
+    pub target_path: PathBuf,
+}
+
 pub struct ProjectIr {
     pub root_dir: PathBuf,
     pub config: ProjectConfig,
@@ -177,6 +187,9 @@ pub struct ProjectIr {
     /// Extra realms (scoped to the feature owner's `Scope`) that features emit
     /// runtime/bootstrap files into so `default.project.json` mounts them per place.
     pub extra_active_realms: BTreeMap<Scope, BTreeSet<Realm>>,
+    /// Extra Rojo service mounts contributed by features (scoped to the importing `Scope`)
+    /// so `default.project.json` mounts them only for places that use them.
+    pub extra_service_mounts: BTreeMap<Scope, BTreeSet<ServiceMount>>,
     pub features: FeatureStore,
 }
 
@@ -200,6 +213,7 @@ impl ProjectIr {
             virtual_alias_prefixes: BTreeSet::new(),
             virtual_modules: BTreeMap::new(),
             extra_active_realms: BTreeMap::new(),
+            extra_service_mounts: BTreeMap::new(),
             features: FeatureStore::new(),
         }
     }
@@ -209,6 +223,13 @@ impl ProjectIr {
             .entry(scope)
             .or_default()
             .insert(realm);
+    }
+
+    pub fn add_service_mount(&mut self, scope: Scope, mount: ServiceMount) {
+        self.extra_service_mounts
+            .entry(scope)
+            .or_default()
+            .insert(mount);
     }
 
     pub fn resolve_module<'p>(

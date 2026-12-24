@@ -841,9 +841,8 @@ local function startServer()
 	end)
 end
 
-local function trackClientRead(name: string)
-	local watcher = activeWatcherByThread[coroutine.running()]
-	if watcher == nil or not watcher.connected then
+local function subscribeWatcher(watcher: WatcherRecord, name: string)
+	if not watcher.connected then
 		return
 	end
 	if not watcher.deps[name] then
@@ -855,6 +854,14 @@ local function trackClientRead(name: string)
 		end
 		bucket[watcher] = true
 	end
+end
+
+local function trackClientRead(name: string)
+	local watcher = activeWatcherByThread[coroutine.running()]
+	if watcher == nil then
+		return
+	end
+	subscribeWatcher(watcher, name)
 end
 
 local function clearWatcherDeps(watcher: WatcherRecord)
@@ -892,9 +899,26 @@ local function runWatcherCleanup(watcher: WatcherRecord, isolateErrors: boolean)
 	end
 end
 
+local function restoreDeps(watcher: WatcherRecord, saved: { string }?)
+	if saved == nil or not watcher.connected then
+		return
+	end
+	for _, name in saved do
+		subscribeWatcher(watcher, name)
+	end
+end
+
 local function runWatcher(watcher: WatcherRecord, isolateErrors: boolean)
 	if not watcher.connected then
 		return
+	end
+	local savedDeps: { string }? = nil
+	if isolateErrors then
+		local list: { string } = {}
+		for name in watcher.deps do
+			table.insert(list, name)
+		end
+		savedDeps = list
 	end
 	clearWatcherDeps(watcher)
 	runWatcherCleanup(watcher, isolateErrors)
@@ -909,22 +933,24 @@ local function runWatcher(watcher: WatcherRecord, isolateErrors: boolean)
 	activeWatcherByThread[thread] = prev
 
 	if not ok then
-		clearWatcherDeps(watcher)
 		if isolateErrors then
+			restoreDeps(watcher, savedDeps)
 			task.spawn(error, result, 0)
 			return
 		end
+		clearWatcherDeps(watcher)
 		error(result, 0)
 	end
 
 	if result ~= nil then
 		if typeof(result) ~= "function" then
-			clearWatcherDeps(watcher)
 			local msg = "RoGrid: `State.watch` callback must return a cleanup function or nil"
 			if isolateErrors then
+				restoreDeps(watcher, savedDeps)
 				task.spawn(error, msg, 0)
 				return
 			end
+			clearWatcherDeps(watcher)
 			error(msg, 0)
 		end
 		local cleanupFn = result :: () -> ()

@@ -34,6 +34,8 @@ pub const RESERVED_SCOPE_NAMES: &[&str] = &[
     GROUPS_DIR_NAME,
     ALIAS_ROGRID,
     ALIAS_NET,
+    ALIAS_PKG,
+    ALIAS_SERVER_PKG,
     ALIAS_SELF,
     MULTI_PLACE_CORE_FOLDER,
 ];
@@ -41,12 +43,14 @@ pub const RESERVED_SCOPE_NAMES: &[&str] = &[
 /// File extension for Luau source files discovered by the compiler.
 pub const LUAU_EXTENSION: &str = "luau";
 pub const LUAU_DOT_EXTENSION: &str = ".luau";
+pub const LUA_EXTENSION: &str = "lua";
 
 /// Built-in Luau relative child alias for `init.luau` modules.
 pub const ALIAS_SELF: &str = "self";
 
 /// Init module filename in Luau/Rojo folder modules.
 pub const LUAU_INIT_FILE: &str = "init.luau";
+pub const LUA_INIT_FILE: &str = "init.lua";
 
 /// Root `.luaurc` filename and language mode.
 pub const LUAURC_FILE_NAME: &str = ".luaurc";
@@ -164,6 +168,29 @@ pub const DIAG_STATE_DUPLICATE_NAME: &str = "state/duplicate-name";
 pub const DIAG_STATE_INVALID_OPTION: &str = "state/invalid-option";
 pub const DIAG_STATE_UNSUPPORTED_TYPE: &str = "state/unsupported-type";
 pub const DIAG_STATE_INVALID_KEY_TYPE: &str = "state/invalid-key-type";
+
+/// Third-party package feature constants (Wally & Pesde).
+pub const ALIAS_PKG: &str = "pkg";
+pub const ALIAS_SERVER_PKG: &str = "server-pkg";
+pub const PACKAGES_MOUNT_FOLDER: &str = "Packages";
+pub const WALLY_SHARED_DIR: &str = "Packages";
+pub const WALLY_SERVER_DIR: &str = "ServerPackages";
+pub const PESDE_SHARED_DIR: &str = "roblox_packages";
+pub const PESDE_SERVER_DIR: &str = "roblox_server_packages";
+pub const WALLY_CONFIG_FILE: &str = "wally.toml";
+pub const PESDE_CONFIG_FILE: &str = "pesde.toml";
+pub const PACKAGE_CONFIG_FILES: &[&str] = &[WALLY_CONFIG_FILE, PESDE_CONFIG_FILE];
+pub const PACKAGE_ROOT_DIRS: &[&str] = &[
+    WALLY_SHARED_DIR,
+    WALLY_SERVER_DIR,
+    PESDE_SHARED_DIR,
+    PESDE_SERVER_DIR,
+];
+pub const PACKAGES_SHARED_DM_PATH: &str = "game.ReplicatedStorage.Packages";
+pub const PACKAGES_SERVER_DM_PATH: &str = "game.ServerScriptService.Packages";
+
+pub const DIAG_PKG_CONFLICTING_DIRS: &str = "packages/conflicting-dirs";
+pub const DIAG_PKG_MOUNT_MISMATCH: &str = "packages/mount-mismatch";
 
 /// Dev-only Rojo metadata filename and instance attribute names stamped on
 /// `ReplicatedStorage/RoGrid` during `rogrid dev` so the Studio plugin identifies

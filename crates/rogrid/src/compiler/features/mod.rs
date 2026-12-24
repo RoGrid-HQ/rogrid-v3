@@ -1,5 +1,6 @@
 pub mod imports;
 pub mod net;
+pub mod packages;
 pub mod state;
 
 use crate::compiler::feature::Feature;
@@ -11,6 +12,7 @@ use crate::compiler::feature::Feature;
 pub fn registered_features() -> Vec<Box<dyn Feature>> {
     vec![
         Box::new(imports::ImportsFeature),
+        Box::new(packages::PackagesFeature),
         Box::new(net::NetFeature),
         Box::new(state::StateFeature),
     ]
