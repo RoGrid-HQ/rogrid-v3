@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::compiler::ir::ModuleIr;
 use crate::compiler::layout::{logical_key, path_segments, service_subpath};
 use crate::constants;
@@ -14,6 +16,9 @@ pub fn escape_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
             other => out.push(other),
         }
     }
@@ -125,4 +130,17 @@ pub fn render_template(template: &str, replacements: &[(&str, &str)]) -> String 
         out = out.replace(placeholder, &escape_string(value));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_string_handles_quotes_backslashes_and_control_bytes() {
+        let escaped = escape_string("a\"b\\c\n\r\t\0\x07\x1f\x7f1");
+        assert_eq!(escaped, "a\\\"b\\\\c\\n\\r\\t\\x00\\x07\\x1f\\x7f1");
+        let parsed = rogrid_luau::parse(&format!("local s = \"{escaped}\"\nreturn s\n"));
+        assert!(!parsed.has_errors(), "{:?}", parsed.errors);
+    }
 }
