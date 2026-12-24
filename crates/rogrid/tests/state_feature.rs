@@ -59,10 +59,12 @@ local function tick(player: Player, team: Team)
 	inlineGlobal.edit().ok = false
 
 	plots.show("A", player)
-	plots.show("A", team)
+	plots.show("A", { player })
 	plots.hide("A", player)
 	admin.show(player)
 	admin.hide(player)
+	local _viewers = admin.viewers()
+	local _plotViewers = plots.viewers("A")
 	local _ = shadowed()
 end
 
@@ -231,8 +233,8 @@ end
     assert!(runtime_src.contains("local OP_EDIT = 3"));
     assert!(!runtime_src.contains("scanAllStores"));
     assert!(runtime_src.contains("diffSeal"));
-    assert!(runtime_src.contains("GetPropertyChangedSignal(\"Team\")"));
-    assert!(runtime_src.contains("GetPropertyChangedSignal(\"Neutral\")"));
+    assert!(runtime_src.contains("listViewers"));
+    assert!(!runtime_src.contains("GetPropertyChangedSignal(\"Team\")"));
     assert!(runtime_src.contains("if childKey ~= nil then"));
     assert!(runtime_src.contains("Players.PlayerRemoving:Connect(function(leavingPlayer: Player)"));
     assert!(runtime_src.contains("isViewerSetEmpty"));

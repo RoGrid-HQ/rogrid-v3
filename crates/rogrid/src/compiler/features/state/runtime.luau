@@ -16,6 +16,7 @@ local OP_REPLACE = 2
 local OP_EDIT = 3
 
 local GLOBAL_KEY: unknown = newproxy(false)
+local EMPTY_PLAYERS: { Player } = table.freeze({} :: { Player })
 
 export type function ReadOnly(ty: type): type
 	local function ro(t: type): type
@@ -26,10 +27,14 @@ export type function ReadOnly(ty: type): type
 			end
 			return types.unionof(table.unpack(comps))
 		end
-		if not t:is("table") or t:indexer() ~= nil then
+		if not t:is("table") then
 			return t
 		end
 		local out = types.newtable()
+		local idx = t:indexer()
+		if idx ~= nil then
+			out:setindexer(idx.index, ro(idx.readresult))
+		end
 		for key, prop in t:properties() do
 			if prop.read then
 				out:setreadproperty(key, ro(prop.read))
@@ -64,7 +69,7 @@ export type PublicOptions = {
 	read public: boolean?,
 }
 
-export type ViewerTarget = Player | { Player } | Team
+export type ViewerTarget = Player | { Player }
 export type DictKey = string | number | Team
 
 export type Global<T> = {
@@ -73,6 +78,7 @@ export type Global<T> = {
 	read set: (value: T) -> (),
 	read show: (target: ViewerTarget) -> (),
 	read hide: (target: ViewerTarget) -> (),
+	read viewers: () -> { Player },
 }
 
 export type PlayerState<T> = {
@@ -91,6 +97,7 @@ export type Dict<K, V> = {
 	read all: () -> { [K]: ReadOnly<V> },
 	read show: (key: K, target: ViewerTarget) -> (),
 	read hide: (key: K, target: ViewerTarget) -> (),
+	read viewers: (key: K) -> { Player },
 }
 
 export type WatchConnection = {
@@ -109,12 +116,11 @@ type WatcherRecord = {
 	cleanup: (() -> ())?,
 }
 
+-- Private stores store explicitly allowed players in `players`;
+-- public stores store explicitly hidden players in `players`.
 type ViewerSet = {
 	defaultPublic: boolean,
 	players: { [Player]: boolean },
-	teams: { [Team]: boolean },
-	excludedPlayers: { [Player]: boolean },
-	excludedTeams: { [Team]: boolean },
 }
 
 type StoreRecord = {
@@ -126,7 +132,6 @@ type StoreRecord = {
 	base: Map,
 	dirty: { [unknown]: boolean },
 	thawed: { [unknown]: boolean },
-	fullPatches: { [unknown]: Patch },
 	globalViewers: ViewerSet?,
 	keyViewers: { [unknown]: ViewerSet }?,
 	globalSeen: { [Player]: boolean }?,
@@ -138,17 +143,17 @@ type StoreRecord = {
 local storesByName: { [string]: StoreRecord } = {}
 local storeByHandle: { [unknown]: StoreRecord } = {}
 local subscribedPlayers: { [Player]: boolean } = {}
-local playerConns: { [Player]: { RBXScriptConnection } } = {}
 
 -- Event queues checked on Heartbeat (all O(1) empty checks when idle).
 local dirtyStores: { [StoreRecord]: boolean } = {}
 local dirtyVisibility: { [StoreRecord]: { [unknown]: boolean } } = {}
 local pendingSubscribers: { [Player]: boolean } = {}
-local pendingTeamPlayers: { [Player]: boolean } = {}
+local pendingStores: { [StoreRecord]: boolean } = {}
 
 local clientValues: { [string]: unknown } = {}
 local watchersByStore: { [string]: { [WatcherRecord]: boolean } } = {}
-local activeWatcherByThread: { [thread]: { watcher: WatcherRecord, runId: number } } = {}
+local activeWatcherByThread: { [thread]: { watcher: WatcherRecord, runId: number } } =
+	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [thread]: { watcher: WatcherRecord, runId: number } }
 local serverStarted = false
 local clientStarted = false
 
@@ -207,11 +212,15 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 	end
 
 	local newTbl = new :: Map
-	local oldTbl: Map? = if typeof(old) == "table" then old :: Map else nil
-	local children: { Patch }? = if oldTbl == nil then {} else nil
+	if typeof(old) ~= "table" then
+		return { key, OP_SET, deepFreeze(newTbl) }
+	end
+
+	local oldTbl = old :: Map
+	local children: { Patch }? = nil
 
 	for field, v in newTbl do
-		local ov = if oldTbl ~= nil then oldTbl[field] else nil
+		local ov = oldTbl[field]
 		if ov ~= v or typeof(v) == "table" then
 			local childPatch = diffSeal(field, ov, v)
 			if childPatch ~= nil then
@@ -222,13 +231,11 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 		end
 	end
 
-	if oldTbl ~= nil then
-		for field in oldTbl do
-			if newTbl[field] == nil then
-				local list = children or {}
-				children = list
-				table.insert(list, { field, OP_REMOVE })
-			end
+	for field in oldTbl do
+		if newTbl[field] == nil then
+			local list = children or {}
+			children = list
+			table.insert(list, { field, OP_REMOVE })
 		end
 	end
 
@@ -239,31 +246,15 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 	if children == nil then
 		return nil
 	end
-	return { key, if oldTbl == nil then OP_REPLACE else OP_EDIT, children }
+	return { key, OP_EDIT, children }
 end
 
-local function buildFullPatch(key: unknown, value: unknown): Patch
+local function makeFullPatch(store: StoreRecord, rowKey: unknown, patchKey: unknown): Patch
+	local value = store.live[rowKey]
 	if value == nil then
-		return { key, OP_REMOVE }
+		return { patchKey, OP_REMOVE }
 	end
-	if typeof(value) ~= "table" then
-		return { key, OP_SET, value }
-	end
-	local children: { Patch } = {}
-	for k, v in value :: Map do
-		table.insert(children, buildFullPatch(k, v))
-	end
-	return { key, OP_REPLACE, children }
-end
-
-local function getFullPatch(store: StoreRecord, rowKey: unknown, patchKey: unknown): Patch
-	local cached = store.fullPatches[rowKey]
-	if cached ~= nil then
-		return cached
-	end
-	local built = buildFullPatch(patchKey, store.live[rowKey])
-	store.fullPatches[rowKey] = built
-	return built
+	return { patchKey, OP_SET, value }
 end
 
 local function applyPatch(prev: unknown, patch: Patch): unknown
@@ -272,7 +263,7 @@ local function applyPatch(prev: unknown, patch: Patch): unknown
 		return nil
 	end
 	if op == OP_SET then
-		return patch[3]
+		return deepFreeze(patch[3])
 	end
 
 	local nextTbl: Map = if op == OP_EDIT and typeof(prev) == "table"
@@ -296,41 +287,36 @@ local function makeViewerSet(defaultPublic: boolean): ViewerSet
 	return {
 		defaultPublic = defaultPublic,
 		players = {},
-		teams = {},
-		excludedPlayers = {},
-		excludedTeams = {},
 	}
 end
 
 local function isViewerSetEmpty(viewers: ViewerSet): boolean
 	return next(viewers.players) == nil
-		and next(viewers.teams) == nil
-		and next(viewers.excludedPlayers) == nil
-		and next(viewers.excludedTeams) == nil
 end
 
-local function hasTeamRules(viewers: ViewerSet): boolean
-	return next(viewers.teams) ~= nil or next(viewers.excludedTeams) ~= nil
-end
-
--- Explicit per-player rules take precedence over team rules, which take precedence over default visibility.
 local function canView(viewers: ViewerSet, player: Player): boolean
-	if viewers.players[player] then
-		return true
+	if viewers.defaultPublic then
+		return not viewers.players[player]
 	end
-	if viewers.excludedPlayers[player] then
-		return false
-	end
-	local team: Team? = if player.Neutral then nil else player.Team
-	if team ~= nil then
-		if viewers.teams[team] then
-			return true
+	return viewers.players[player] == true
+end
+
+local function listViewers(viewers: ViewerSet): { Player }
+	local result: { Player } = {}
+	if viewers.defaultPublic then
+		for _, p in Players:GetPlayers() do
+			if not viewers.players[p] then
+				table.insert(result, p)
+			end
 		end
-		if viewers.excludedTeams[team] then
-			return false
+	else
+		for p in viewers.players do
+			if p.Parent ~= nil then
+				table.insert(result, p)
+			end
 		end
 	end
-	return viewers.defaultPublic
+	return table.freeze(result)
 end
 
 local function canViewKey(store: StoreRecord, key: unknown, player: Player): boolean
@@ -345,38 +331,15 @@ local function canViewKey(store: StoreRecord, key: unknown, player: Player): boo
 end
 
 local function setPlayerAccess(viewers: ViewerSet, player: Player, allow: boolean)
-	if allow then
-		viewers.excludedPlayers[player] = nil
-		if viewers.defaultPublic and next(viewers.excludedTeams) == nil then
-			viewers.players[player] = nil
-		else
+	-- Private stores hold an allow-list (`show` adds, `hide` removes);
+	-- public stores hold a block-list (`hide` adds, `show` removes).
+	local insert = if viewers.defaultPublic then not allow else allow
+	if insert then
+		if player.Parent ~= nil then
 			viewers.players[player] = true
 		end
 	else
 		viewers.players[player] = nil
-		if not viewers.defaultPublic and next(viewers.teams) == nil then
-			viewers.excludedPlayers[player] = nil
-		else
-			viewers.excludedPlayers[player] = true
-		end
-	end
-end
-
-local function setTeamAccess(viewers: ViewerSet, team: Team, allow: boolean)
-	if allow then
-		viewers.excludedTeams[team] = nil
-		if viewers.defaultPublic then
-			viewers.teams[team] = nil
-		else
-			viewers.teams[team] = true
-		end
-	else
-		viewers.teams[team] = nil
-		if not viewers.defaultPublic then
-			viewers.excludedTeams[team] = nil
-		else
-			viewers.excludedTeams[team] = true
-		end
 	end
 end
 
@@ -384,10 +347,8 @@ local function applyViewerChange(viewers: ViewerSet, target: ViewerTarget, allow
 	if typeof(target) == "Instance" then
 		if target:IsA("Player") then
 			setPlayerAccess(viewers, target, allow)
-		elseif target:IsA("Team") then
-			setTeamAccess(viewers, target, allow)
 		else
-			error("RoGrid: state viewer target must be a Player, { Player }, or Team")
+			error("RoGrid: state viewer target must be a Player or { Player }")
 		end
 	elseif typeof(target) == "table" then
 		for _, item in target :: { Player } do
@@ -398,7 +359,7 @@ local function applyViewerChange(viewers: ViewerSet, target: ViewerTarget, allow
 			end
 		end
 	else
-		error("RoGrid: state viewer target must be a Player, { Player }, or Team")
+		error("RoGrid: state viewer target must be a Player or { Player }")
 	end
 end
 
@@ -488,30 +449,6 @@ local function initPlayerRow(store: StoreRecord, player: Player)
 	end
 end
 
-local function watchPlayerTeam(player: Player)
-	if playerConns[player] ~= nil then
-		return
-	end
-	local conns: { RBXScriptConnection } = {}
-	table.insert(
-		conns,
-		player:GetPropertyChangedSignal("Team"):Connect(function()
-			if subscribedPlayers[player] then
-				pendingTeamPlayers[player] = true
-			end
-		end)
-	)
-	table.insert(
-		conns,
-		player:GetPropertyChangedSignal("Neutral"):Connect(function()
-			if subscribedPlayers[player] then
-				pendingTeamPlayers[player] = true
-			end
-		end)
-	)
-	playerConns[player] = conns
-end
-
 local function registerStore(id: string, handle: unknown)
 	assertServer("_rogridRegister")
 	local store = storeByHandle[handle]
@@ -529,8 +466,8 @@ local function registerStore(id: string, handle: unknown)
 	for _, existingPlayer in Players:GetPlayers() do
 		initPlayerRow(store, existingPlayer)
 	end
-	for player in subscribedPlayers do
-		pendingSubscribers[player] = true
+	if next(subscribedPlayers) ~= nil then
+		pendingStores[store] = true
 	end
 end
 
@@ -553,7 +490,6 @@ local function globalImpl(initial: unknown, options: GlobalOptions?): unknown
 		base = {},
 		dirty = {},
 		thawed = {},
-		fullPatches = {},
 		globalViewers = viewers,
 		keyViewers = nil,
 		globalSeen = {},
@@ -573,7 +509,7 @@ local function globalImpl(initial: unknown, options: GlobalOptions?): unknown
 			if typeof(value) ~= "table" then
 				error("RoGrid: `global.set` requires a table")
 			end
-			setRow(store, GLOBAL_KEY, value)
+			setRow(store, GLOBAL_KEY, cloneFrozen(value))
 		end,
 		show = function(target: ViewerTarget)
 			applyViewerChange(viewers, target, true)
@@ -582,6 +518,9 @@ local function globalImpl(initial: unknown, options: GlobalOptions?): unknown
 		hide = function(target: ViewerTarget)
 			applyViewerChange(viewers, target, false)
 			markVisibilityDirty(store, GLOBAL_KEY)
+		end,
+		viewers = function(): { Player }
+			return listViewers(viewers)
 		end,
 	}
 
@@ -607,7 +546,6 @@ local function playerImpl(initial: unknown, options: PublicOptions?): unknown
 		base = {},
 		dirty = {},
 		thawed = {},
-		fullPatches = {},
 		globalViewers = nil,
 		keyViewers = nil,
 		globalSeen = nil,
@@ -631,7 +569,7 @@ local function playerImpl(initial: unknown, options: PublicOptions?): unknown
 			if targetPlayer.Parent == nil and store.live[targetPlayer] == nil then
 				return
 			end
-			setRow(store, targetPlayer, value)
+			setRow(store, targetPlayer, cloneFrozen(value))
 		end,
 		all = function(): unknown
 			return table.freeze(table.clone(store.live))
@@ -667,7 +605,6 @@ local function dictImpl(initial: unknown, options: PublicOptions?): unknown
 		base = {},
 		dirty = {},
 		thawed = {},
-		fullPatches = {},
 		globalViewers = nil,
 		keyViewers = keyViewers,
 		globalSeen = nil,
@@ -677,7 +614,10 @@ local function dictImpl(initial: unknown, options: PublicOptions?): unknown
 	}
 
 	local function removeKey(key: unknown)
-		keyViewers[key] = nil
+		if keyViewers[key] ~= nil then
+			keyViewers[key] = nil
+			markVisibilityDirty(store, key)
+		end
 		if store.live[key] ~= nil or store.dirty[key] then
 			setRow(store, key, nil)
 		end
@@ -695,12 +635,15 @@ local function dictImpl(initial: unknown, options: PublicOptions?): unknown
 				removeKey(key)
 				return
 			end
-			setRow(store, key, value)
+			setRow(store, key, cloneFrozen(value))
 		end,
 		remove = function(key: unknown)
 			removeKey(key)
 		end,
 		clear = function()
+			for key in keyViewers do
+				markVisibilityDirty(store, key)
+			end
 			table.clear(keyViewers)
 			for key in store.live do
 				setRow(store, key, nil)
@@ -738,6 +681,19 @@ local function dictImpl(initial: unknown, options: PublicOptions?): unknown
 				keyViewers[key] = nil
 			end
 			markVisibilityDirty(store, key)
+		end,
+		viewers = function(key: unknown): { Player }
+			if store.live[key] == nil then
+				return EMPTY_PLAYERS
+			end
+			local viewers = keyViewers[key]
+			if viewers ~= nil then
+				return listViewers(viewers)
+			end
+			if isPublic then
+				return table.freeze(table.clone(Players:GetPlayers()))
+			end
+			return EMPTY_PLAYERS
 		end,
 	}
 
@@ -809,7 +765,7 @@ local function syncInitialStoreForPlayer(
 				outputs,
 				targetPlayer,
 				store,
-				getFullPatch(store, GLOBAL_KEY, store.name)
+				makeFullPatch(store, GLOBAL_KEY, store.name)
 			)
 		end
 	elseif store.kind == "player" and not store.public then
@@ -821,7 +777,7 @@ local function syncInitialStoreForPlayer(
 				outputs,
 				targetPlayer,
 				store,
-				getFullPatch(store, targetPlayer, store.name)
+				makeFullPatch(store, targetPlayer, store.name)
 			)
 		end
 	else
@@ -850,7 +806,7 @@ local function syncInitialStoreForPlayer(
 					seenByKey[key] = seenSet
 				end
 				seenSet[targetPlayer] = true
-				entry.children[key] = getFullPatch(store, key, key)
+				entry.children[key] = makeFullPatch(store, key, key)
 			end
 		end
 	end
@@ -868,7 +824,7 @@ local function reconcileGlobalViewer(
 	local wasVisible = seen[targetPlayer] == true
 	if visible and not wasVisible then
 		seen[targetPlayer] = true
-		queueStorePatch(outputs, targetPlayer, store, getFullPatch(store, GLOBAL_KEY, store.name))
+		queueStorePatch(outputs, targetPlayer, store, makeFullPatch(store, GLOBAL_KEY, store.name))
 	elseif not visible and wasVisible then
 		seen[targetPlayer] = nil
 		queueStorePatch(outputs, targetPlayer, store, { store.name :: unknown, OP_REMOVE })
@@ -895,7 +851,7 @@ local function reconcileKeyViewer(
 			seenByKey[key] = seenSet
 		end
 		seenSet[targetPlayer] = true
-		queueKeyedChild(outputs, targetPlayer, store, key, getFullPatch(store, key, key), false)
+		queueKeyedChild(outputs, targetPlayer, store, key, makeFullPatch(store, key, key), false)
 	elseif not visible and wasVisible then
 		if seenSet ~= nil then
 			seenSet[targetPlayer] = nil
@@ -910,26 +866,15 @@ end
 local function cleanupPlayer(leavingPlayer: Player)
 	subscribedPlayers[leavingPlayer] = nil
 	pendingSubscribers[leavingPlayer] = nil
-	pendingTeamPlayers[leavingPlayer] = nil
-
-	local conns = playerConns[leavingPlayer]
-	if conns ~= nil then
-		for _, conn in conns do
-			conn:Disconnect()
-		end
-		playerConns[leavingPlayer] = nil
-	end
 
 	for _, store in storeByHandle do
 		if store.globalViewers ~= nil then
 			store.globalViewers.players[leavingPlayer] = nil
-			store.globalViewers.excludedPlayers[leavingPlayer] = nil
 		end
 		if store.keyViewers ~= nil then
 			local emptyKeys: { unknown }? = nil
 			for key, kv in store.keyViewers do
 				kv.players[leavingPlayer] = nil
-				kv.excludedPlayers[leavingPlayer] = nil
 				if isViewerSetEmpty(kv) then
 					local list = emptyKeys or {}
 					emptyKeys = list
@@ -977,7 +922,6 @@ local function cleanupPlayer(leavingPlayer: Player)
 				if store.live[leavingPlayer] ~= nil or store.dirty[leavingPlayer] then
 					setRow(store, leavingPlayer, nil)
 				end
-				store.fullPatches[leavingPlayer] = nil
 			end
 		end
 	end)
@@ -988,7 +932,7 @@ local function flushReplication(remote: RemoteEvent)
 		next(dirtyStores) == nil
 		and next(dirtyVisibility) == nil
 		and next(pendingSubscribers) == nil
-		and next(pendingTeamPlayers) == nil
+		and next(pendingStores) == nil
 	then
 		return
 	end
@@ -1005,7 +949,6 @@ local function flushReplication(remote: RemoteEvent)
 			local patch = diffSeal(patchKey, store.base[key], store.live[key])
 			if patch ~= nil then
 				storePatches[key] = patch
-				store.fullPatches[key] = nil
 			end
 		end
 		table.clear(store.dirty)
@@ -1019,13 +962,13 @@ local function flushReplication(remote: RemoteEvent)
 
 	if next(subscribedPlayers) == nil and next(pendingSubscribers) == nil then
 		table.clear(dirtyVisibility)
-		table.clear(pendingTeamPlayers)
+		table.clear(pendingStores)
 		return
 	end
 
 	local outputs: { [Player]: PendingPlayerOutput } = {}
 
-	-- 2. Snapshot newly subscribed players (or late-registered stores for existing subscribers).
+	-- 2a. Snapshot newly subscribed players across all registered stores.
 	local newSubs: { [Player]: boolean } = {}
 	for targetPlayer in pendingSubscribers do
 		if targetPlayer.Parent ~= nil then
@@ -1038,8 +981,24 @@ local function flushReplication(remote: RemoteEvent)
 	end
 	table.clear(pendingSubscribers)
 
+	-- 2b. Snapshot late-registered stores only for already-subscribed players,
+	--     without suppressing same-frame patches/hides on other stores.
+	local snapshottedStores: { [StoreRecord]: boolean } = {}
+	for store in pendingStores do
+		snapshottedStores[store] = true
+		for targetPlayer in subscribedPlayers do
+			if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
+				syncInitialStoreForPlayer(outputs, store, targetPlayer)
+			end
+		end
+	end
+	table.clear(pendingStores)
+
 	-- 3. Route dirty row patches only to affected viewers.
 	for store, storePatches in patchesByStore do
+		if snapshottedStores[store] then
+			continue
+		end
 		if store.kind == "global" then
 			local patch = storePatches[GLOBAL_KEY]
 			local seen = store.globalSeen
@@ -1065,7 +1024,7 @@ local function flushReplication(remote: RemoteEvent)
 								outputs,
 								owner,
 								store,
-								getFullPatch(store, owner, store.name)
+								makeFullPatch(store, owner, store.name)
 							)
 						end
 					elseif seen[owner] then
@@ -1159,7 +1118,7 @@ local function flushReplication(remote: RemoteEvent)
 									targetPlayer,
 									store,
 									key,
-									getFullPatch(store, key, key),
+									makeFullPatch(store, key, key),
 									false
 								)
 							end
@@ -1173,7 +1132,7 @@ local function flushReplication(remote: RemoteEvent)
 	-- 4. Reconcile explicit `.show()` / `.hide()` visibility changes (overwriting any
 	--    same-frame diff patch so hidden players never receive secret edits).
 	for store, keySet in dirtyVisibility do
-		if store.name ~= "" then
+		if store.name ~= "" and not snapshottedStores[store] then
 			if store.kind == "global" then
 				for targetPlayer in subscribedPlayers do
 					if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
@@ -1193,33 +1152,7 @@ local function flushReplication(remote: RemoteEvent)
 	end
 	table.clear(dirtyVisibility)
 
-	-- 5. Reconcile players whose `Team` or `Neutral` property changed this frame.
-	for targetPlayer in pendingTeamPlayers do
-		if
-			subscribedPlayers[targetPlayer]
-			and not newSubs[targetPlayer]
-			and targetPlayer.Parent ~= nil
-		then
-			for _, store in storesByName do
-				if
-					store.kind == "global"
-					and store.globalViewers ~= nil
-					and hasTeamRules(store.globalViewers)
-				then
-					reconcileGlobalViewer(outputs, store, targetPlayer)
-				elseif store.kind == "dict" and store.keyViewers ~= nil then
-					for key, kv in store.keyViewers do
-						if hasTeamRules(kv) then
-							reconcileKeyViewer(outputs, store, key, targetPlayer)
-						end
-					end
-				end
-			end
-		end
-	end
-	table.clear(pendingTeamPlayers)
-
-	-- 6. Emit one atomic batch per affected client.
+	-- 5. Emit one atomic batch per affected client.
 	for targetPlayer, out in outputs do
 		if targetPlayer.Parent ~= nil then
 			local batch: { Patch } = {}
@@ -1254,7 +1187,6 @@ local function startServer()
 	local remote = ensureStateRemote()
 
 	Players.PlayerAdded:Connect(function(joinedPlayer: Player)
-		watchPlayerTeam(joinedPlayer)
 		for _, store in storeByHandle do
 			initPlayerRow(store, joinedPlayer)
 		end
@@ -1262,7 +1194,6 @@ local function startServer()
 
 	-- Backfill any players who joined while server modules were loading.
 	for _, existingPlayer in Players:GetPlayers() do
-		watchPlayerTeam(existingPlayer)
 		for _, store in storeByHandle do
 			initPlayerRow(store, existingPlayer)
 		end
@@ -1274,7 +1205,6 @@ local function startServer()
 		if sender.Parent == nil or subscribedPlayers[sender] or pendingSubscribers[sender] then
 			return
 		end
-		watchPlayerTeam(sender)
 		for _, store in storeByHandle do
 			initPlayerRow(store, sender)
 		end
@@ -1452,7 +1382,7 @@ local function notifyStores(changedNames: { [string]: boolean })
 	end
 	for _, watcher in toRun do
 		if watcher.connected then
-			runWatcher(watcher, true)
+			task.spawn(runWatcher, watcher, true)
 		end
 	end
 end

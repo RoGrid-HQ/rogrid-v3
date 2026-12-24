@@ -323,8 +323,26 @@ local serverGame = world.server.require(world.services.ServerScriptService.RoGri
 local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
 local bobState = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
 
--- Initial Heartbeat delivers full snapshot to both clients.
+-- Capture raw wire batches sent to Alice to verify compact OP_SET snapshots vs minimal OP_EDIT diffs.
+local aliceWireBatches = {}
+local stateRemote = world.services.ReplicatedStorage.RoGridRemotes.RoGridState
+stateRemote:_clientSignalFor(alice):Connect(function(batch)
+	table.insert(aliceWireBatches, batch)
+end)
+
+-- Initial Heartbeat delivers full snapshot to both clients using raw OP_SET (1) tables (no per-field wrappers).
 world.stepHeartbeat()
+
+assert(#aliceWireBatches == 1, "expected single initial batch")
+local foundRawWallet = false
+for _, patch in aliceWireBatches[1] do
+	if patch[1] == "@state/server/GameState:wallet" then
+		assert(patch[2] == 1, "initial snapshot must use compact OP_SET (1), got " .. tostring(patch[2]))
+		assert(type(patch[3]) == "table" and patch[3].coins == 100, "OP_SET payload must be raw table")
+		foundRawWallet = true
+	end
+end
+assert(foundRawWallet, "expected wallet snapshot in initial batch")
 
 assert(aliceState.match.phase == "lobby" and aliceState.match.round == 1)
 assert(table.isfrozen(aliceState.match), "client state tables must be frozen")
@@ -346,6 +364,17 @@ serverGame.grantItem(alice, "Sword")
 serverGame.match.edit().round = 2
 world.stepHeartbeat()
 
+-- Incremental edit still sends minimal OP_EDIT (3) with only changed fields (e.g. `round` only on `match`).
+local foundMatchEdit = false
+for _, patch in aliceWireBatches[2] do
+	if patch[1] == "@state/server/GameState:match" then
+		assert(patch[2] == 3, "incremental edit must use OP_EDIT (3), got " .. tostring(patch[2]))
+		assert(#patch[3] == 1 and patch[3][1][1] == "round" and patch[3][1][3] == 2)
+		foundMatchEdit = true
+	end
+end
+assert(foundMatchEdit, "expected minimal OP_EDIT for match.round")
+
 assert(aliceState.wallet.coins == 75)
 assert(#aliceState.wallet.items == 1 and aliceState.wallet.items[1] == "Sword")
 assert(bobState.wallet.coins == 100)
@@ -358,44 +387,79 @@ local okStaleMut = pcall(function()
 end)
 assert(not okStaleMut, "mutating a stale draft after Heartbeat must fail loudly")
 
--- Passing a shallow-frozen table to `.set()` and calling `.edit()` same frame thaws nested tables too.
-local frozenNested = table.freeze({ "Shield" })
-serverGame.wallet.set(alice, { coins = 80, items = frozenNested })
+-- `.set()` clones and freezes its own copy: caller's table stays mutable before and after Heartbeat,
+-- and `.get()` is immediately frozen even before Heartbeat.
+local callerItems = { "Shield" }
+local callerData = { coins = 80, items = callerItems }
+serverGame.wallet.set(alice, callerData)
+assert(table.isfrozen(serverGame.wallet.get(alice)), ".get() must be frozen immediately after .set()")
+assert(table.isfrozen(serverGame.wallet.get(alice).items), "nested tables in .get() must be frozen immediately")
+callerData.coins = 999
+table.insert(callerItems, "MutatedAfterSet")
 table.insert(serverGame.wallet.edit(alice).items, "Bow")
 world.stepHeartbeat()
-assert(aliceState.wallet.coins == 80 and #aliceState.wallet.items == 2 and aliceState.wallet.items[2] == "Bow")
+assert(not table.isfrozen(callerData) and not table.isfrozen(callerItems), ".set() must never freeze caller's tables")
+callerData.coins = 1234
+assert(aliceState.wallet.coins == 80 and #aliceState.wallet.items == 2 and aliceState.wallet.items[1] == "Shield" and aliceState.wallet.items[2] == "Bow")
 
--- 2. Team visibility + `player.Neutral` guard + explicit player-over-team precedence.
-serverGame.intel.show(redTeam)
+-- 2. Player-only show/hide + `.viewers()` + direct Team.PlayerAdded/PlayerRemoved wiring.
+assert(#serverGame.intel.viewers() == 0, "private global starts with 0 viewers")
+assert(#serverGame.match.viewers() == 2, "public global starts with all online players")
+
+-- Connect Roblox Team events directly to `.show` / `.hide` (zero override ambiguity!):
+serverGame.intel.show(redTeam:GetPlayers())
+local connAdd = redTeam.PlayerAdded:Connect(serverGame.intel.show)
+local connRem = redTeam.PlayerRemoved:Connect(serverGame.intel.hide)
 world.stepHeartbeat()
 assert(aliceState.intel ~= nil and aliceState.intel.code == "red-secret")
 assert(bobState.intel == nil)
+local intelViewers = serverGame.intel.viewers()
+assert(table.isfrozen(intelViewers) and #intelViewers == 1 and intelViewers[1] == alice)
 
--- Explicit player hide overrides team show!
-serverGame.intel.hide(alice)
+-- Bob joins Red -> automatically receives intel via Team.PlayerAdded:Connect(intel.show).
+world.setPlayerTeam(bob, redTeam)
 world.stepHeartbeat()
-assert(aliceState.intel == nil, "explicit player hide must override team show")
+assert(bobState.intel ~= nil and bobState.intel.code == "red-secret")
+assert(#serverGame.intel.viewers() == 2)
 
--- Explicit player show overrides back, then Neutral revokes team-only visibility.
+-- Alice leaves Red -> automatically loses intel via Team.PlayerRemoved:Connect(intel.hide).
+world.setPlayerTeam(alice, blueTeam)
+world.stepHeartbeat()
+assert(aliceState.intel == nil)
+assert(#serverGame.intel.viewers() == 1 and serverGame.intel.viewers()[1] == bob)
+
+-- Hide always removes; show always adds (last call wins, no order surprises).
+connAdd:Disconnect()
+connRem:Disconnect()
+serverGame.intel.hide(bob)
 serverGame.intel.show(alice)
 world.stepHeartbeat()
-assert(aliceState.intel ~= nil and aliceState.intel.code == "red-secret")
+assert(bobState.intel == nil and aliceState.intel ~= nil)
+assert(#serverGame.intel.viewers() == 1 and serverGame.intel.viewers()[1] == alice)
 
-serverGame.intel.hide(alice)
-serverGame.intel.hide(redTeam)
+-- Public global `.hide()` removes from `.viewers()` and `.show()` restores.
+serverGame.match.hide(bob)
 world.stepHeartbeat()
-serverGame.intel.show(redTeam)
--- Re-show alice via team only (clear explicit override by showing redTeam on a fresh key or check neutral):
-serverGame.secretDict.set("k1", { note = "team-only" })
-serverGame.secretDict.show("k1", redTeam)
+assert(bobState.match == nil)
+assert(#serverGame.match.viewers() == 1 and serverGame.match.viewers()[1] == alice)
+serverGame.match.show(bob)
 world.stepHeartbeat()
-assert(aliceState.secretDict["k1"] ~= nil and aliceState.secretDict["k1"].note == "team-only")
+assert(bobState.match ~= nil and bobState.match.round == 2)
+assert(#serverGame.match.viewers() == 2)
 
--- Flip Alice to Neutral while keeping `alice.Team == redTeam` (Roblox quirk):
--- Alice must immediately lose access to Red's team-only state via GetPropertyChangedSignal.
-alice.Neutral = true
+-- Passing a Team directly to `.show()` now fails loudly.
+local okTeamTarget = pcall(function()
+	(serverGame.intel.show :: any)(redTeam)
+end)
+assert(not okTeamTarget, "Team is no longer a valid ViewerTarget")
+
+-- Dict `.viewers(key)` returns `{}` for missing keys, allowed players for private, non-hidden for public.
+assert(#serverGame.plots.viewers("missing") == 0)
+serverGame.secretDict.set("k1", { note = "alice-only" })
+serverGame.secretDict.show("k1", { alice })
 world.stepHeartbeat()
-assert(aliceState.secretDict["k1"] == nil, "neutral player must not see team-private state")
+assert(aliceState.secretDict["k1"] ~= nil and aliceState.secretDict["k1"].note == "alice-only")
+assert(#serverGame.secretDict.viewers("k1") == 1 and serverGame.secretDict.viewers("k1")[1] == alice)
 
 -- 3. Dict create, `pairs(dict.all())`, per-key hide, edit, same-frame remove+set ACL reset, and delete.
 serverGame.plots.set("p1", { owner = "Alice", level = 1 })
@@ -412,16 +476,39 @@ world.stepHeartbeat()
 assert(aliceState.plots["p1"] ~= nil and aliceState.plots["p1"].owner == "Alice" and aliceState.plots["p1"].level == 2)
 assert(bobState.plots["p1"] == nil, "hidden dict key must not replicate to Bob")
 
--- Same-frame remove + set on private dict must NOT leak access to previous viewers!
+-- Same-frame remove + set on private dict must NOT leak access to previous viewers,
+-- even when the replacement value is deeply equal to the removed value!
 serverGame.secretDict.set("k2", { note = "old-secret" })
 serverGame.secretDict.show("k2", alice)
 world.stepHeartbeat()
 assert(aliceState.secretDict["k2"] ~= nil and aliceState.secretDict["k2"].note == "old-secret")
 
 serverGame.secretDict.remove("k2")
-serverGame.secretDict.set("k2", { note = "new-secret" })
+serverGame.secretDict.set("k2", { note = "old-secret" })
 world.stepHeartbeat()
-assert(aliceState.secretDict["k2"] == nil, "same-frame remove+set must revoke previous viewers")
+assert(aliceState.secretDict["k2"] == nil, "same-frame remove+equal-set must revoke previous viewers")
+
+-- Same-frame clear + equal-set on private dict must also revoke previous viewers!
+serverGame.secretDict.set("k3", { note = "clear-secret" })
+serverGame.secretDict.show("k3", alice)
+world.stepHeartbeat()
+assert(aliceState.secretDict["k3"] ~= nil and aliceState.secretDict["k3"].note == "clear-secret")
+
+serverGame.secretDict.clear()
+serverGame.secretDict.set("k3", { note = "clear-secret" })
+world.stepHeartbeat()
+assert(aliceState.secretDict["k3"] == nil, "same-frame clear+equal-set must revoke previous viewers")
+
+-- Same-frame remove + equal-set on public dict must clear old hide overrides!
+serverGame.plots.set("p2", { owner = "Alice", level = 1 })
+serverGame.plots.hide("p2", bob)
+world.stepHeartbeat()
+assert(bobState.plots["p2"] == nil)
+
+serverGame.plots.remove("p2")
+serverGame.plots.set("p2", { owner = "Alice", level = 1 })
+world.stepHeartbeat()
+assert(bobState.plots["p2"] ~= nil and bobState.plots["p2"].owner == "Alice", "same-frame remove+equal-set must clear old hides on public dict")
 
 serverGame.plots.remove("p1")
 world.stepHeartbeat()
@@ -688,14 +775,57 @@ assert(recoveredCoins == 350, "watcher must keep subscriptions and recover after
 assert(hudRuns == 5 and lastText == "R2:350")
 brokenConn:Disconnect()
 
--- 5. Disconnect runs final cleanup, flips Connected = false, and stops future runs.
+-- 5. Yielding watcher must NOT block sibling watchers, and stale cleanups returned
+--    after a superseded yield are immediately disposed.
+local shouldYield = false
+local yieldedThread: thread? = nil
+local staleCleanupCount = 0
+local siblingCoins = 0
+local yieldConn = aliceRuntime.watch(function()
+	if aliceState.wallet then
+		local _ = aliceState.wallet.coins
+	end
+	if shouldYield then
+		shouldYield = false
+		yieldedThread = coroutine.running()
+		coroutine.yield()
+		return function()
+			staleCleanupCount += 1
+		end
+	end
+	return nil
+end)
+local siblingConn = aliceRuntime.watch(function()
+	if aliceState.wallet then
+		siblingCoins = aliceState.wallet.coins
+	end
+end)
+
+shouldYield = true
+serverGame.wallet.edit(alice).coins = 400
+world.stepHeartbeat()
+assert(yieldedThread ~= nil, "expected yielding watcher to suspend")
+assert(siblingCoins == 400, "yielding watcher must not block sibling watcher")
+assert(hudRuns == 6 and lastText == "R2:400", "hud watcher must not be blocked by yielding watcher")
+
+-- A newer update supersedes the suspended run; resuming the old thread must dispose its stale cleanup immediately.
+serverGame.wallet.edit(alice).coins = 450
+world.stepHeartbeat()
+assert(siblingCoins == 450)
+local okResume, resumeErr = coroutine.resume(yieldedThread :: thread)
+assert(okResume, tostring(resumeErr))
+assert(staleCleanupCount == 1, "superseded yielding watcher's stale cleanup must run immediately")
+yieldConn:Disconnect()
+siblingConn:Disconnect()
+
+-- 6. Disconnect runs final cleanup, flips Connected = false, and stops future runs.
 hudConn:Disconnect()
 assert(hudConn.Connected == false)
-assert(cleanups == 5, "Disconnect must run final cleanup")
+assert(cleanups == 7, "Disconnect must run final cleanup")
 
 serverGame.wallet.edit(alice).coins = 999
 world.stepHeartbeat()
-assert(hudRuns == 5, "disconnected watcher must never re-run")
+assert(hudRuns == 7, "disconnected watcher must never re-run")
 "#,
     );
 }
@@ -913,5 +1043,129 @@ assert(banner.didRun() == true, "preload entrypoint must run via ReplicatedFirst
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn lune_state_late_registered_store_does_not_drop_other_stores_updates() {
+    let dir = TempDir::new("lune_state_late_store");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"LateStoreGame\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Economy.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+
+local wallet = State.player({
+	coins = 100,
+})
+
+local secret = State.global({
+	code = "alpha",
+})
+
+local teamIntel = State.global({
+	plan = "push-mid",
+}, { private = true })
+
+return {
+	wallet = wallet,
+	secret = secret,
+	teamIntel = teamIntel,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/Quests.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+
+local board = State.global({
+	active = "Find Gems",
+})
+
+local progress = State.player({
+	done = 0,
+})
+
+return {
+	board = board,
+	progress = progress,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+local StateRuntime = world.server.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+StateRuntime._rogridStartServer()
+
+local redTeam = world.makeTeam("Red")
+local blueTeam = world.makeTeam("Blue")
+
+-- Load and register Economy first (simulating fast module), before players subscribe.
+local economyServer = world.server.require(world.services.ServerScriptService.RoGrid.Economy)
+StateRuntime._rogridRegister("@state/server/Economy:wallet", economyServer.wallet)
+StateRuntime._rogridRegister("@state/server/Economy:secret", economyServer.secret)
+StateRuntime._rogridRegister("@state/server/Economy:teamIntel", economyServer.teamIntel)
+
+local alice, aliceClient = world.addPlayer("Alice", redTeam)
+economyServer.teamIntel.show(alice)
+local stateClientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
+aliceClient.require(stateClientBoot)
+
+local aliceEconomy = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Economy)
+local aliceQuests = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Quests)
+
+-- Initial Heartbeat delivers Economy to Alice; Quests hasn't registered on server yet.
+world.stepHeartbeat()
+assert(aliceEconomy.wallet.coins == 100)
+assert(aliceEconomy.secret ~= nil and aliceEconomy.secret.code == "alpha")
+assert(aliceEconomy.teamIntel ~= nil and aliceEconomy.teamIntel.plan == "push-mid")
+assert(aliceQuests.board == nil and aliceQuests.progress == nil)
+
+-- Same frame: mutate Economy, hide secret & teamIntel from Alice,
+-- load & register late Quests module, AND join a brand-new player Bob.
+economyServer.wallet.edit(alice).coins = 500
+economyServer.secret.hide(alice)
+economyServer.teamIntel.hide(alice)
+
+local questsServer = world.server.require(world.services.ServerScriptService.RoGrid.Quests)
+StateRuntime._rogridRegister("@state/server/Quests:board", questsServer.board)
+StateRuntime._rogridRegister("@state/server/Quests:progress", questsServer.progress)
+questsServer.progress.edit(alice).done = 3
+
+local bob, bobClient = world.addPlayer("Bob", blueTeam)
+bobClient.require(stateClientBoot)
+local bobEconomy = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Economy)
+local bobQuests = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Quests)
+
+world.stepHeartbeat()
+
+-- Alice gets late-registered Quests (including same-frame edit) AND all Economy changes!
+assert(aliceQuests.board ~= nil and aliceQuests.board.active == "Find Gems", "Alice must receive late Quests board")
+assert(aliceQuests.progress ~= nil and aliceQuests.progress.done == 3, "Alice must receive late Quests progress")
+assert(aliceEconomy.wallet.coins == 500, "late store registration must not drop Alice's wallet update")
+assert(aliceEconomy.secret == nil, "late store registration must not leak hidden secret store")
+assert(aliceEconomy.teamIntel == nil, "late store registration must not skip Alice's team change")
+
+-- Bob (new subscriber on the same frame) gets clean initial snapshots of both stores.
+assert(bobEconomy.wallet.coins == 100)
+assert(bobEconomy.secret ~= nil and bobEconomy.secret.code == "alpha")
+assert(bobEconomy.teamIntel == nil)
+assert(bobQuests.board ~= nil and bobQuests.board.active == "Find Gems")
+assert(bobQuests.progress ~= nil and bobQuests.progress.done == 0)
+"#,
     );
 }
