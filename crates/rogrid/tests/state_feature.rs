@@ -32,7 +32,7 @@ local State = require("@rogrid/state")
 local SaveTypes = require("@shared/SaveTypes")
 
 local match = State.global({ arena = "Dunes", timeLeft = 60 })
-local admin = State.global({ logs = {} :: { string } }, { private = true })
+local admin = State.global({ logs = {} :: { string } }, { public = false })
 local wallet = State.player({ coins = 100 })
 local stats = State.player({ kills = 0 }, { public = true })
 local save = State.player(nil :: SaveTypes.Save?)
@@ -181,15 +181,15 @@ return { render = render }
     assert!(api_stub.contains("export type Dict<K, V> = {"));
     assert!(
         api_stub
-            .contains("local function global<T>(initial: T, options: GlobalOptions?): Global<T>")
+            .contains("local function global<T>(initial: T, options: StateOptions?): Global<T>")
     );
     assert!(
         api_stub.contains(
-            "local function player<T>(initial: T, options: PublicOptions?): PlayerState<T>"
+            "local function player<T>(initial: T, options: StateOptions?): PlayerState<T>"
         )
     );
     assert!(api_stub.contains(
-        "local function dict<K, V>(initial: { [K]: V }, options: PublicOptions?): Dict<K, V>"
+        "local function dict<K, V>(initial: { [K]: V }, options: StateOptions?): Dict<K, V>"
     ));
     assert!(api_stub.contains("watch = (watch :: unknown) ::"));
     assert!(!api_stub.contains("showAll"));
@@ -226,24 +226,36 @@ return { render = render }
     assert!(client_proxy.contains("match = \"@state/server/Game:match\""));
     assert!(client_proxy.contains("wallet = \"@state/server/Game:wallet\""));
 
-    // Check generated runtime and boot scripts (event-driven frozen-row engine, zero full scans).
-    let runtime_src = fs::read_to_string(
+    // Check generated split server & client runtimes (server code never shipped to clients).
+    let server_runtime_src = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/_StateRuntime.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/_StateServer.luau"),
     )
     .unwrap();
-    assert!(runtime_src.contains(constants::ROBLOX_STATE_REMOTE));
-    assert!(runtime_src.contains("local OP_REMOVE = 0"));
-    assert!(runtime_src.contains("local OP_EDIT = 3"));
-    assert!(!runtime_src.contains("scanAllStores"));
-    assert!(runtime_src.contains("diffSeal"));
-    assert!(runtime_src.contains("listViewers"));
-    assert!(!runtime_src.contains("GetPropertyChangedSignal(\"Team\")"));
-    assert!(runtime_src.contains("if childKey ~= nil then"));
-    assert!(runtime_src.contains("Players.PlayerRemoving:Connect(function(leavingPlayer: Player)"));
-    assert!(runtime_src.contains("isViewerSetEmpty"));
-    assert!(runtime_src.contains("task.defer"));
-    assert!(runtime_src.contains("keyViewers[key] = nil"));
+    assert!(server_runtime_src.contains(constants::ROBLOX_STATE_REMOTE));
+    assert!(server_runtime_src.contains("local OP_REMOVE = 0"));
+    assert!(server_runtime_src.contains("local OP_EDIT = 3"));
+    assert!(!server_runtime_src.contains("scanAllStores"));
+    assert!(server_runtime_src.contains("diffSeal"));
+    assert!(server_runtime_src.contains("listViewers"));
+    assert!(!server_runtime_src.contains("GetPropertyChangedSignal(\"Team\")"));
+    assert!(server_runtime_src.contains("isViewerSetEmpty"));
+    assert!(server_runtime_src.contains("task.defer"));
+    assert!(server_runtime_src.contains("keyViewers[key] = nil"));
+
+    let client_runtime_src = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/_StateClient.luau"),
+    )
+    .unwrap();
+    assert!(client_runtime_src.contains(constants::ROBLOX_STATE_REMOTE));
+    assert!(client_runtime_src.contains("if childKey ~= nil then"));
+    assert!(
+        client_runtime_src
+            .contains("Players.PlayerRemoving:Connect(function(leavingPlayer: Player)")
+    );
+    assert!(!client_runtime_src.contains("flushReplication"));
+    assert!(!client_runtime_src.contains("diffSeal"));
 
     let server_boot = fs::read_to_string(
         dir.path()
@@ -281,10 +293,20 @@ return { render = render }
     )
     .unwrap();
     assert!(compiled_hud.contains(
-        "local State = require(game:GetService(\"ReplicatedStorage\").RoGrid._StateRuntime)"
+        "local State = require(game:GetService(\"ReplicatedStorage\").RoGrid._StateClient)"
     ));
     assert!(compiled_hud.contains(
         "local Game = require(game:GetService(\"ReplicatedStorage\").RoGrid._State.server.Game)"
+    ));
+
+    // Server source rewrites `@rogrid/state` to `ServerScriptService.RoGrid._StateServer`.
+    let compiled_game = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/Game.luau"),
+    )
+    .unwrap();
+    assert!(compiled_game.contains(
+        "local State = require(game:GetService(\"ServerScriptService\").RoGrid._StateServer)"
     ));
 }
 
@@ -451,7 +473,7 @@ local State = require("@rogrid/state")
 
 local dup = State.global({ a = 1 })
 local unexported = State.global({ a = 1 })
-local badOpt1 = State.global({ a = 1 }, { public = true })
+local badOpt1 = State.global({ a = 1 }, { private = true })
 local badOpt2 = State.player({ a = 1 }, { private = true })
 local badNilGlobal = State.global(nil)
 local badNilTypedGlobal = State.global(nil :: number?)
@@ -652,7 +674,12 @@ return { buyItem = buyItem }
     );
     assert!(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/_StateRuntime.luau")
+            .join(".rogrid/out/ServerScriptService/RoGrid/_StateServer.luau")
+            .is_file()
+    );
+    assert!(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/_StateClient.luau")
             .is_file()
     );
     let unified_server_boot = fs::read_to_string(

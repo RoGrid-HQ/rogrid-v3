@@ -19,18 +19,35 @@ local GLOBAL_KEY: unknown = newproxy(false)
 local EMPTY_PLAYERS: { Player } = table.freeze({} :: { Player })
 
 export type function ReadOnly(ty: type): type
+	local seen: { [type]: type } = {}
 	local function ro(t: type): type
+		local cached = seen[t]
+		if cached ~= nil then
+			return cached
+		end
 		if t:is("union") then
 			local comps = {}
 			for _, c in t:components() do
 				table.insert(comps, ro(c))
 			end
-			return types.unionof(table.unpack(comps))
+			local res = types.unionof(table.unpack(comps))
+			seen[t] = res
+			return res
+		end
+		if t:is("intersection") then
+			local comps = {}
+			for _, c in t:components() do
+				table.insert(comps, ro(c))
+			end
+			local res = types.intersectionof(table.unpack(comps))
+			seen[t] = res
+			return res
 		end
 		if not t:is("table") then
 			return t
 		end
 		local out = types.newtable()
+		seen[t] = out
 		local idx = t:indexer()
 		if idx ~= nil then
 			out:setindexer(idx.index, ro(idx.readresult))
@@ -61,11 +78,7 @@ export type function Present(ty: type): type
 	return types.unionof(table.unpack(comps))
 end
 
-export type GlobalOptions = {
-	read private: boolean?,
-}
-
-export type PublicOptions = {
+export type StateOptions = {
 	read public: boolean?,
 }
 
@@ -108,14 +121,6 @@ export type WatchConnection = {
 type Map = { [unknown]: unknown }
 type Patch = { unknown }
 
-type WatcherRecord = {
-	effect: () -> (() -> ())?,
-	connected: boolean,
-	runId: number,
-	deps: { [string]: boolean },
-	cleanup: (() -> ())?,
-}
-
 -- Private stores store explicitly allowed players in `players`;
 -- public stores store explicitly hidden players in `players`.
 type ViewerSet = {
@@ -143,6 +148,13 @@ type StoreRecord = {
 local storesByName: { [string]: StoreRecord } = {}
 local storeByHandle: { [unknown]: StoreRecord } = {}
 local subscribedPlayers: { [Player]: boolean } = {}
+local removedPlayers: { [Player]: boolean } =
+	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [Player]: boolean }
+
+-- Weak-keyed cache of tables known to be *recursively* frozen so deepFreeze stays O(1)
+-- on RoGrid-owned snapshots while still recursing into shallow-frozen user tables.
+local deeplyFrozenTables: { [Map]: boolean } =
+	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [Map]: boolean }
 
 -- Event queues checked on Heartbeat (all O(1) empty checks when idle).
 local dirtyStores: { [StoreRecord]: boolean } = {}
@@ -150,12 +162,7 @@ local dirtyVisibility: { [StoreRecord]: { [unknown]: boolean } } = {}
 local pendingSubscribers: { [Player]: boolean } = {}
 local pendingStores: { [StoreRecord]: boolean } = {}
 
-local clientValues: { [string]: unknown } = {}
-local watchersByStore: { [string]: { [WatcherRecord]: boolean } } = {}
-local activeWatcherByThread: { [thread]: { watcher: WatcherRecord, runId: number } } =
-	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [thread]: { watcher: WatcherRecord, runId: number } }
 local serverStarted = false
-local clientStarted = false
 
 local function thaw(value: unknown): unknown
 	if typeof(value) ~= "table" then
@@ -170,21 +177,37 @@ local function thaw(value: unknown): unknown
 	return copy
 end
 
+local function deepFreezeInner(value: unknown, visiting: { [Map]: boolean }): unknown
+	if typeof(value) ~= "table" then
+		return value
+	end
+	local tbl = value :: Map
+	if deeplyFrozenTables[tbl] or visiting[tbl] then
+		return tbl
+	end
+	visiting[tbl] = true
+	for _, v in tbl do
+		if typeof(v) == "table" then
+			deepFreezeInner(v, visiting)
+		end
+	end
+	visiting[tbl] = nil
+	if not table.isfrozen(tbl) then
+		table.freeze(tbl)
+	end
+	deeplyFrozenTables[tbl] = true
+	return tbl
+end
+
 local function deepFreeze(value: unknown): unknown
 	if typeof(value) ~= "table" then
 		return value
 	end
 	local tbl = value :: Map
-	if table.isfrozen(tbl) then
+	if deeplyFrozenTables[tbl] then
 		return tbl
 	end
-	for _, v in tbl do
-		if typeof(v) == "table" then
-			deepFreeze(v)
-		end
-	end
-	table.freeze(tbl)
-	return tbl
+	return deepFreezeInner(tbl, {})
 end
 
 local function cloneFrozen(value: unknown): unknown
@@ -199,9 +222,13 @@ local function valuesEqual(a: unknown, b: unknown): boolean
 end
 
 -- Single-pass diff + deep freeze: computes the minimal wire patch from `old` to `new`
--- while recursively freezing every mutable table reachable from `new`.
+-- while recursively freezing every mutable table reachable from `new` (even nested
+-- tables inside a user-supplied shallow-frozen table).
 local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 	if valuesEqual(old, new) then
+		if typeof(new) == "table" and not deeplyFrozenTables[new :: Map] then
+			deepFreeze(new)
+		end
 		return nil
 	end
 	if new == nil then
@@ -221,7 +248,7 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 
 	for field, v in newTbl do
 		local ov = oldTbl[field]
-		if ov ~= v or typeof(v) == "table" then
+		if ov ~= v or (typeof(v) == "table" and not deeplyFrozenTables[v :: Map]) then
 			local childPatch = diffSeal(field, ov, v)
 			if childPatch ~= nil then
 				local list = children or {}
@@ -242,6 +269,7 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 	if not table.isfrozen(newTbl) then
 		table.freeze(newTbl)
 	end
+	deeplyFrozenTables[newTbl] = true
 
 	if children == nil then
 		return nil
@@ -255,32 +283,6 @@ local function makeFullPatch(store: StoreRecord, rowKey: unknown, patchKey: unkn
 		return { patchKey, OP_REMOVE }
 	end
 	return { patchKey, OP_SET, value }
-end
-
-local function applyPatch(prev: unknown, patch: Patch): unknown
-	local op = patch[2]
-	if op == OP_REMOVE then
-		return nil
-	end
-	if op == OP_SET then
-		return deepFreeze(patch[3])
-	end
-
-	local nextTbl: Map = if op == OP_EDIT and typeof(prev) == "table"
-		then table.clone(prev :: Map)
-		else {}
-
-	local children = patch[3]
-	if typeof(children) == "table" then
-		for _, childPatch in children :: { Patch } do
-			local childKey = childPatch[1]
-			if childKey ~= nil then
-				nextTbl[childKey] = applyPatch(nextTbl[childKey], childPatch)
-			end
-		end
-	end
-
-	return deepFreeze(nextTbl)
 end
 
 local function makeViewerSet(defaultPublic: boolean): ViewerSet
@@ -368,15 +370,10 @@ local function getRemotesFolder(): Folder
 	if existing and existing:IsA("Folder") then
 		return existing
 	end
-	if RunService:IsServer() then
-		local folder = Instance.new("Folder")
-		folder.Name = REMOTES_FOLDER
-		folder.Parent = ReplicatedStorage
-		return folder
-	end
-	local waited = ReplicatedStorage:WaitForChild(REMOTES_FOLDER)
-	assert(waited:IsA("Folder"), "RoGrid: expected " .. REMOTES_FOLDER .. " to be a Folder")
-	return waited
+	local folder = Instance.new("Folder")
+	folder.Name = REMOTES_FOLDER
+	folder.Parent = ReplicatedStorage
+	return folder
 end
 
 local function ensureStateRemote(): RemoteEvent
@@ -385,15 +382,10 @@ local function ensureStateRemote(): RemoteEvent
 	if existing and existing:IsA("RemoteEvent") then
 		return existing
 	end
-	if RunService:IsServer() then
-		local ev = Instance.new("RemoteEvent")
-		ev.Name = STATE_REMOTE
-		ev.Parent = folder
-		return ev
-	end
-	local waited = folder:WaitForChild(STATE_REMOTE)
-	assert(waited:IsA("RemoteEvent"), "RoGrid: expected RemoteEvent for " .. STATE_REMOTE)
-	return waited
+	local ev = Instance.new("RemoteEvent")
+	ev.Name = STATE_REMOTE
+	ev.Parent = folder
+	return ev
 end
 
 local function assertServer(methodName: string)
@@ -417,6 +409,22 @@ local function markVisibilityDirty(store: StoreRecord, key: unknown)
 		dirtyVisibility[store] = set
 	end
 	set[key] = true
+end
+
+local function readRow(store: StoreRecord, key: unknown): unknown
+	local value = store.live[key]
+	if value ~= nil and store.thawed[key] then
+		return cloneFrozen(value)
+	end
+	return value
+end
+
+local function readAllRows(store: StoreRecord): Map
+	local snapshot: Map = {}
+	for k, v in store.live do
+		snapshot[k] = if store.thawed[k] then cloneFrozen(v) else v
+	end
+	return table.freeze(snapshot)
 end
 
 local function editRow(store: StoreRecord, key: unknown): unknown
@@ -444,7 +452,7 @@ local function initPlayerRow(store: StoreRecord, player: Player)
 	if store.kind ~= "player" or store.template == nil then
 		return
 	end
-	if store.live[player] == nil then
+	if store.live[player] == nil and player.Parent ~= nil and not removedPlayers[player] then
 		setRow(store, player, cloneFrozen(store.template))
 	end
 end
@@ -471,20 +479,20 @@ local function registerStore(id: string, handle: unknown)
 	end
 end
 
-local function globalImpl(initial: unknown, options: GlobalOptions?): unknown
+local function globalImpl(initial: unknown, options: StateOptions?): unknown
 	assertServer("global")
 	if typeof(initial) ~= "table" then
 		error("RoGrid: `State.global` requires an initial table")
 	end
-	local isPrivate = options ~= nil and options.private == true
-	local viewers = makeViewerSet(not isPrivate)
+	local isPublic = options == nil or options.public ~= false
+	local viewers = makeViewerSet(isPublic)
 	local live: Map = {}
 	live[GLOBAL_KEY] = cloneFrozen(initial)
 
 	local store: StoreRecord = {
 		name = "",
 		kind = "global",
-		public = not isPrivate,
+		public = isPublic,
 		template = nil,
 		live = live,
 		base = {},
@@ -500,7 +508,7 @@ local function globalImpl(initial: unknown, options: GlobalOptions?): unknown
 
 	local handle = {
 		get = function(): unknown
-			return store.live[GLOBAL_KEY]
+			return readRow(store, GLOBAL_KEY)
 		end,
 		edit = function(): unknown
 			return editRow(store, GLOBAL_KEY)
@@ -528,11 +536,11 @@ local function globalImpl(initial: unknown, options: GlobalOptions?): unknown
 	return table.freeze(handle)
 end
 
-local function global<T>(initial: T, options: GlobalOptions?): Global<T>
+local function global<T>(initial: T, options: StateOptions?): Global<T>
 	return (globalImpl(initial, options) :: unknown) :: Global<T>
 end
 
-local function playerImpl(initial: unknown, options: PublicOptions?): unknown
+local function playerImpl(initial: unknown, options: StateOptions?): unknown
 	assertServer("player")
 	local isPublic = options ~= nil and options.public == true
 	local frozenTemplate: unknown = if initial ~= nil then cloneFrozen(initial) else nil
@@ -560,9 +568,11 @@ local function playerImpl(initial: unknown, options: PublicOptions?): unknown
 
 	local handle = {
 		get = function(targetPlayer: Player): unknown
-			return store.live[targetPlayer]
+			initPlayerRow(store, targetPlayer)
+			return readRow(store, targetPlayer)
 		end,
 		edit = function(targetPlayer: Player): unknown
+			initPlayerRow(store, targetPlayer)
 			return editRow(store, targetPlayer)
 		end,
 		set = function(targetPlayer: Player, value: unknown)
@@ -572,7 +582,10 @@ local function playerImpl(initial: unknown, options: PublicOptions?): unknown
 			setRow(store, targetPlayer, cloneFrozen(value))
 		end,
 		all = function(): unknown
-			return table.freeze(table.clone(store.live))
+			for _, existingPlayer in Players:GetPlayers() do
+				initPlayerRow(store, existingPlayer)
+			end
+			return readAllRows(store)
 		end,
 	}
 
@@ -580,11 +593,11 @@ local function playerImpl(initial: unknown, options: PublicOptions?): unknown
 	return table.freeze(handle)
 end
 
-local function player<T>(initial: T, options: PublicOptions?): PlayerState<T>
+local function player<T>(initial: T, options: StateOptions?): PlayerState<T>
 	return (playerImpl(initial, options) :: unknown) :: PlayerState<T>
 end
 
-local function dictImpl(initial: unknown, options: PublicOptions?): unknown
+local function dictImpl(initial: unknown, options: StateOptions?): unknown
 	assertServer("dict")
 	if typeof(initial) ~= "table" then
 		error("RoGrid: `State.dict` requires an initial dictionary table")
@@ -625,7 +638,7 @@ local function dictImpl(initial: unknown, options: PublicOptions?): unknown
 
 	local handle = {
 		get = function(key: unknown): unknown
-			return store.live[key]
+			return readRow(store, key)
 		end,
 		edit = function(key: unknown): unknown
 			return editRow(store, key)
@@ -650,7 +663,7 @@ local function dictImpl(initial: unknown, options: PublicOptions?): unknown
 			end
 		end,
 		all = function(): unknown
-			return table.freeze(table.clone(store.live))
+			return readAllRows(store)
 		end,
 		show = function(key: unknown, target: ViewerTarget)
 			local viewers = keyViewers[key]
@@ -701,7 +714,7 @@ local function dictImpl(initial: unknown, options: PublicOptions?): unknown
 	return table.freeze(handle)
 end
 
-local function dict<K, V>(initial: { [K]: V }, options: PublicOptions?): Dict<K, V>
+local function dict<K, V>(initial: { [K]: V }, options: StateOptions?): Dict<K, V>
 	return (dictImpl(initial, options) :: unknown) :: Dict<K, V>
 end
 
@@ -863,7 +876,40 @@ local function reconcileKeyViewer(
 	end
 end
 
+-- Resets a player's replication tracking state so the next Heartbeat sends a clean full
+-- snapshot (used for automatic recovery if `FireClient` fails mid-delivery).
+local function resetPlayerSyncState(targetPlayer: Player)
+	for _, store in storeByHandle do
+		if store.globalSeen ~= nil then
+			store.globalSeen[targetPlayer] = nil
+		end
+		if store.privateSeen ~= nil then
+			store.privateSeen[targetPlayer] = nil
+		end
+		if store.initializedPlayers ~= nil then
+			store.initializedPlayers[targetPlayer] = nil
+		end
+		if store.seenByKey ~= nil then
+			local emptySeen: { unknown }? = nil
+			for key, seenSet in store.seenByKey do
+				seenSet[targetPlayer] = nil
+				if next(seenSet) == nil then
+					local list = emptySeen or {}
+					emptySeen = list
+					table.insert(list, key)
+				end
+			end
+			if emptySeen ~= nil then
+				for _, key in emptySeen do
+					store.seenByKey[key] = nil
+				end
+			end
+		end
+	end
+end
+
 local function cleanupPlayer(leavingPlayer: Player)
+	removedPlayers[leavingPlayer] = true
 	subscribedPlayers[leavingPlayer] = nil
 	pendingSubscribers[leavingPlayer] = nil
 
@@ -887,32 +933,8 @@ local function cleanupPlayer(leavingPlayer: Player)
 				end
 			end
 		end
-		if store.globalSeen ~= nil then
-			store.globalSeen[leavingPlayer] = nil
-		end
-		if store.privateSeen ~= nil then
-			store.privateSeen[leavingPlayer] = nil
-		end
-		if store.initializedPlayers ~= nil then
-			store.initializedPlayers[leavingPlayer] = nil
-		end
-		if store.seenByKey ~= nil then
-			local emptySeen: { unknown }? = nil
-			for key, seenSet in store.seenByKey do
-				seenSet[leavingPlayer] = nil
-				if next(seenSet) == nil then
-					local list = emptySeen or {}
-					emptySeen = list
-					table.insert(list, key)
-				end
-			end
-			if emptySeen ~= nil then
-				for _, key in emptySeen do
-					store.seenByKey[key] = nil
-				end
-			end
-		end
 	end
+	resetPlayerSyncState(leavingPlayer)
 
 	-- Defer clearing `live[leavingPlayer]` until after synchronous `PlayerRemoving`
 	-- listeners run so DataStore save hooks can read final state via `.get(player)`.
@@ -968,10 +990,10 @@ local function flushReplication(remote: RemoteEvent)
 
 	local outputs: { [Player]: PendingPlayerOutput } = {}
 
-	-- 2a. Snapshot newly subscribed players across all registered stores.
+	-- 2a. Snapshot newly subscribed (or recovering) players across all registered stores.
 	local newSubs: { [Player]: boolean } = {}
 	for targetPlayer in pendingSubscribers do
-		if targetPlayer.Parent ~= nil then
+		if targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
 			subscribedPlayers[targetPlayer] = true
 			newSubs[targetPlayer] = true
 			for _, store in storesByName do
@@ -1152,9 +1174,10 @@ local function flushReplication(remote: RemoteEvent)
 	end
 	table.clear(dirtyVisibility)
 
-	-- 5. Emit one atomic batch per affected client.
+	-- 5. Emit one atomic batch per affected client; if delivery fails for a live client,
+	--    reset their sync state and schedule a full snapshot recovery on the next Heartbeat.
 	for targetPlayer, out in outputs do
-		if targetPlayer.Parent ~= nil then
+		if targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
 			local batch: { Patch } = {}
 			for _, patch in out.stores do
 				table.insert(batch, patch)
@@ -1172,7 +1195,11 @@ local function flushReplication(remote: RemoteEvent)
 				end
 			end
 			if #batch > 0 then
-				remote:FireClient(targetPlayer, batch)
+				local ok = pcall(remote.FireClient, remote, targetPlayer, batch)
+				if not ok and targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
+					resetPlayerSyncState(targetPlayer)
+					pendingSubscribers[targetPlayer] = true
+				end
 			end
 		end
 	end
@@ -1187,6 +1214,7 @@ local function startServer()
 	local remote = ensureStateRemote()
 
 	Players.PlayerAdded:Connect(function(joinedPlayer: Player)
+		removedPlayers[joinedPlayer] = nil
 		for _, store in storeByHandle do
 			initPlayerRow(store, joinedPlayer)
 		end
@@ -1194,6 +1222,7 @@ local function startServer()
 
 	-- Backfill any players who joined while server modules were loading.
 	for _, existingPlayer in Players:GetPlayers() do
+		removedPlayers[existingPlayer] = nil
 		for _, store in storeByHandle do
 			initPlayerRow(store, existingPlayer)
 		end
@@ -1202,7 +1231,12 @@ local function startServer()
 	Players.PlayerRemoving:Connect(cleanupPlayer)
 
 	remote.OnServerEvent:Connect(function(sender: Player)
-		if sender.Parent == nil or subscribedPlayers[sender] or pendingSubscribers[sender] then
+		if
+			sender.Parent == nil
+			or removedPlayers[sender]
+			or subscribedPlayers[sender]
+			or pendingSubscribers[sender]
+		then
 			return
 		end
 		for _, store in storeByHandle do
@@ -1216,276 +1250,8 @@ local function startServer()
 	end)
 end
 
-local function subscribeWatcher(watcher: WatcherRecord, name: string)
-	if not watcher.connected then
-		return
-	end
-	if not watcher.deps[name] then
-		watcher.deps[name] = true
-		local bucket = watchersByStore[name]
-		if bucket == nil then
-			bucket = {}
-			watchersByStore[name] = bucket
-		end
-		bucket[watcher] = true
-	end
-end
-
-local function trackClientRead(name: string)
-	local active = activeWatcherByThread[coroutine.running()]
-	if active == nil then
-		return
-	end
-	if active.watcher.runId ~= active.runId then
-		return
-	end
-	subscribeWatcher(active.watcher, name)
-end
-
-local function clearWatcherDeps(watcher: WatcherRecord)
-	for name in watcher.deps do
-		local bucket = watchersByStore[name]
-		if bucket ~= nil then
-			bucket[watcher] = nil
-			if next(bucket) == nil then
-				watchersByStore[name] = nil
-			end
-		end
-	end
-	table.clear(watcher.deps)
-end
-
-local function invokeCleanupFn(cleanup: () -> (), isolateErrors: boolean)
-	local thread = coroutine.running()
-	local prev = activeWatcherByThread[thread]
-	activeWatcherByThread[thread] = nil
-	local ok, err = pcall(cleanup)
-	activeWatcherByThread[thread] = prev
-
-	if not ok then
-		if isolateErrors then
-			task.spawn(error, err, 0)
-		else
-			error(err, 0)
-		end
-	end
-end
-
-local function runWatcherCleanup(watcher: WatcherRecord, isolateErrors: boolean)
-	local cleanup = watcher.cleanup
-	if cleanup == nil then
-		return
-	end
-	watcher.cleanup = nil
-	invokeCleanupFn(cleanup, isolateErrors)
-end
-
-local function restoreDeps(watcher: WatcherRecord, saved: { string }?)
-	if saved == nil or not watcher.connected then
-		return
-	end
-	for _, name in saved do
-		subscribeWatcher(watcher, name)
-	end
-end
-
-local function runWatcher(watcher: WatcherRecord, isolateErrors: boolean)
-	if not watcher.connected then
-		return
-	end
-	local savedDeps: { string }? = nil
-	if isolateErrors then
-		local list: { string } = {}
-		for name in watcher.deps do
-			table.insert(list, name)
-		end
-		savedDeps = list
-	end
-	clearWatcherDeps(watcher)
-	runWatcherCleanup(watcher, isolateErrors)
-	if not watcher.connected then
-		return
-	end
-
-	watcher.runId += 1
-	local myRunId = watcher.runId
-
-	local thread = coroutine.running()
-	local prev = activeWatcherByThread[thread]
-	activeWatcherByThread[thread] = { watcher = watcher, runId = myRunId }
-	local ok, result = pcall(watcher.effect)
-	activeWatcherByThread[thread] = prev
-
-	-- If the watcher yielded and was superseded by a newer run (or disconnected),
-	-- immediately dispose any stale cleanup returned by this obsolete run.
-	local isStaleRun = watcher.runId ~= myRunId or not watcher.connected
-
-	if not ok then
-		if isStaleRun then
-			if isolateErrors then
-				task.spawn(error, result, 0)
-			else
-				error(result, 0)
-			end
-			return
-		end
-		if isolateErrors then
-			restoreDeps(watcher, savedDeps)
-			task.spawn(error, result, 0)
-			return
-		end
-		clearWatcherDeps(watcher)
-		error(result, 0)
-	end
-
-	if result ~= nil then
-		if typeof(result) ~= "function" then
-			local msg = "RoGrid: `State.watch` callback must return a cleanup function or nil"
-			if isStaleRun then
-				if isolateErrors then
-					task.spawn(error, msg, 0)
-				else
-					error(msg, 0)
-				end
-				return
-			end
-			if isolateErrors then
-				restoreDeps(watcher, savedDeps)
-				task.spawn(error, msg, 0)
-				return
-			end
-			clearWatcherDeps(watcher)
-			error(msg, 0)
-		end
-		local cleanupFn = result :: () -> ()
-		if isStaleRun then
-			invokeCleanupFn(cleanupFn, isolateErrors)
-		else
-			watcher.cleanup = cleanupFn
-		end
-	end
-end
-
-local function notifyStores(changedNames: { [string]: boolean })
-	local toRun: { WatcherRecord } = {}
-	local seen: { [WatcherRecord]: boolean } = {}
-	for name in changedNames do
-		local bucket = watchersByStore[name]
-		if bucket ~= nil then
-			for watcher in bucket do
-				if watcher.connected and not seen[watcher] then
-					seen[watcher] = true
-					table.insert(toRun, watcher)
-				end
-			end
-		end
-	end
-	for _, watcher in toRun do
-		if watcher.connected then
-			task.spawn(runWatcher, watcher, true)
-		end
-	end
-end
-
-local function watch(effect: () -> (() -> ())?): WatchConnection
-	if not RunService:IsClient() then
-		error("RoGrid: `State.watch` can only be called on the client")
-	end
-	if typeof(effect) ~= "function" then
-		error("RoGrid: `State.watch` expects a callback function")
-	end
-
-	local watcher: WatcherRecord = {
-		effect = effect,
-		connected = true,
-		runId = 0,
-		deps = {},
-		cleanup = nil,
-	}
-
-	local conn: { Connected: boolean, Disconnect: (self: unknown) -> () } = {
-		Connected = true,
-		Disconnect = function(self: unknown)
-			if not watcher.connected then
-				return
-			end
-			watcher.connected = false
-			watcher.runId += 1
-			(self :: { Connected: boolean }).Connected = false
-			clearWatcherDeps(watcher)
-			runWatcherCleanup(watcher, false)
-		end,
-	}
-
-	runWatcher(watcher, false)
-	if not watcher.connected then
-		conn.Connected = false
-	end
-	return (conn :: unknown) :: WatchConnection
-end
-
-local function startClient()
-	if clientStarted or not RunService:IsClient() then
-		return
-	end
-	clientStarted = true
-
-	local remote = ensureStateRemote()
-
-	Players.PlayerRemoving:Connect(function(leavingPlayer: Player)
-		local changedNames: { [string]: boolean } = {}
-		for name, current in clientValues do
-			if typeof(current) == "table" then
-				local tbl = current :: Map
-				if tbl[leavingPlayer] ~= nil then
-					local nextTbl = table.clone(tbl)
-					nextTbl[leavingPlayer] = nil
-					clientValues[name] = deepFreeze(nextTbl)
-					changedNames[name] = true
-				end
-			end
-		end
-		if next(changedNames) ~= nil then
-			notifyStores(changedNames)
-		end
-	end)
-
-	remote.OnClientEvent:Connect(function(rawBatch: unknown)
-		if typeof(rawBatch) ~= "table" then
-			return
-		end
-		local changedNames: { [string]: boolean } = {}
-		for _, storePatch in rawBatch :: { Patch } do
-			local name = storePatch[1]
-			if typeof(name) == "string" then
-				clientValues[name] = applyPatch(clientValues[name], storePatch)
-				changedNames[name] = true
-			end
-		end
-		if next(changedNames) ~= nil then
-			notifyStores(changedNames)
-		end
-	end)
-
-	remote:FireServer()
-end
-
-local function makeClientModule(keyToId: { [string]: string }): unknown
-	return setmetatable({}, {
-		__index = function(_self: unknown, key: unknown): unknown
-			if typeof(key) == "string" then
-				local id = keyToId[key]
-				if id ~= nil then
-					trackClientRead(id)
-					return clientValues[id]
-				end
-			end
-			return nil
-		end,
-		__newindex = function()
-			error("RoGrid: client state is read-only")
-		end,
-	})
+local function watch(_effect: () -> (() -> ())?): WatchConnection
+	error("RoGrid: `State.watch` can only be called on the client")
 end
 
 return {
@@ -1495,7 +1261,5 @@ return {
 	watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
 		& ((effect: () -> ()) -> WatchConnection),
 	_rogridRegister = registerStore,
-	_rogridMakeClientModule = makeClientModule,
 	_rogridStartServer = startServer,
-	_rogridStartClient = startClient,
 }

@@ -169,12 +169,12 @@ pub const STATE_METHOD_PLAYER: &str = "player";
 pub const STATE_METHOD_DICT: &str = "dict";
 pub const STATE_METHOD_WATCH: &str = "watch";
 pub const STATE_OPT_PUBLIC: &str = "public";
-pub const STATE_OPT_PRIVATE: &str = "private";
 pub const STATE_INTERNAL_START_SERVER: &str = "_rogridStartServer";
 pub const STATE_INTERNAL_START_CLIENT: &str = "_rogridStartClient";
 pub const STATE_INTERNAL_REGISTER: &str = "_rogridRegister";
 pub const STATE_INTERNAL_MAKE_CLIENT_MODULE: &str = "_rogridMakeClientModule";
-pub const GENERATED_STATE_RUNTIME_MODULE: &str = "_StateRuntime";
+pub const GENERATED_STATE_SERVER_RUNTIME_MODULE: &str = "_StateServer";
+pub const GENERATED_STATE_CLIENT_RUNTIME_MODULE: &str = "_StateClient";
 pub const GENERATED_STATE_DIR: &str = "_State";
 pub const ROBLOX_STATE_REMOTE: &str = "RoGridState";
 

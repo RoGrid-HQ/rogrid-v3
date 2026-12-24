@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -119,6 +120,7 @@ fn register_package_root(
                 scope: Scope::Root,
                 allowed_realms: allowed_realms.clone(),
                 roblox_require: format!("require({expr})"),
+                roblox_require_by_realm: BTreeMap::new(),
             },
         );
     }

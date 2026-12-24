@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use rogrid_luau::{Expr, TableItem};
@@ -54,6 +54,7 @@ pub fn init(project: &mut ProjectIr) {
             scope: Scope::Root,
             allowed_realms: vec![Realm::Server, Realm::Client, Realm::Shared],
             roblox_require: format!("require({runtime_expr})"),
+            roblox_require_by_realm: BTreeMap::new(),
         },
     );
 
@@ -220,6 +221,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
             scope: file.source.scope.clone(),
             allowed_realms,
             roblox_require,
+            roblox_require_by_realm: BTreeMap::new(),
         },
     );
 

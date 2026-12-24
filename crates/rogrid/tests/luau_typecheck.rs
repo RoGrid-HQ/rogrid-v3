@@ -200,7 +200,7 @@ export type Save = { level: number, coins: number }
 export type Score = { points: number }
 
 local match = State.global({ round = 1, map = "Dunes", tags = {} :: { string } })
-local intel = State.global({ code = "alpha" }, { private = true })
+local intel = State.global({ code = "alpha" }, { public = false })
 local wallet = State.player({
 	coins = 100,
 	items = {} :: { string },

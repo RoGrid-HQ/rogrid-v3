@@ -43,10 +43,17 @@ pub fn init(project: &mut ProjectIr) {
         .virtual_alias_prefixes
         .insert(constants::ALIAS_STATE.to_string());
 
-    let runtime_expr = luau::service_instance_expr(
+    let client_runtime_expr = luau::service_instance_expr(
         constants::SERVICE_REPLICATED_STORAGE,
-        &[constants::GENERATED_STATE_RUNTIME_MODULE.to_string()],
+        &[constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE.to_string()],
     );
+    let server_runtime_expr = luau::service_instance_expr(
+        constants::SERVICE_SERVER_SCRIPT_SERVICE,
+        &[constants::GENERATED_STATE_SERVER_RUNTIME_MODULE.to_string()],
+    );
+    let mut by_realm = BTreeMap::new();
+    by_realm.insert(Realm::Server, format!("require({server_runtime_expr})"));
+    by_realm.insert(Realm::Client, format!("require({client_runtime_expr})"));
 
     project.virtual_modules.insert(
         state_spec.to_string(),
@@ -54,7 +61,8 @@ pub fn init(project: &mut ProjectIr) {
             specifier: state_spec.to_string(),
             scope: Scope::Root,
             allowed_realms: vec![Realm::Server, Realm::Client],
-            roblox_require: format!("require({runtime_expr})"),
+            roblox_require: format!("require({client_runtime_expr})"),
+            roblox_require_by_realm: by_realm,
         },
     );
 
@@ -74,7 +82,10 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         state_ir
             .state_importer_scopes
             .insert(file.source.scope.clone());
-        project.add_active_realm(file.source.scope.clone(), Realm::Shared);
+        match file.source.realm {
+            Realm::Server => project.add_active_realm(file.source.scope.clone(), Realm::Server),
+            _ => project.add_active_realm(file.source.scope.clone(), Realm::Shared),
+        }
     }
 
     let mut decls = Vec::new();
@@ -259,6 +270,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
             scope: file.source.scope.clone(),
             allowed_realms: vec![Realm::Client],
             roblox_require,
+            roblox_require_by_realm: BTreeMap::new(),
         },
     );
 
@@ -484,59 +496,36 @@ fn parse_visibility_options(
             continue;
         };
 
-        match (kind, key) {
-            (StateKind::Global, constants::STATE_OPT_PRIVATE) => match item.value.unwrap_group() {
+        match key {
+            constants::STATE_OPT_PUBLIC => match item.value.unwrap_group() {
                 Expr::Bool { value, .. } => {
                     visibility = if *value {
-                        StateVisibility::Private
-                    } else {
                         StateVisibility::Public
+                    } else {
+                        StateVisibility::Private
                     };
                 }
                 _ => diagnostics.error(
                     constants::DIAG_STATE_INVALID_OPTION,
                     format!(
                         "option `{}` must be a boolean literal",
-                        constants::STATE_OPT_PRIVATE
+                        constants::STATE_OPT_PUBLIC
                     ),
                     Some(file_path.to_path_buf()),
                     Some(item.span),
                 ),
             },
-            (StateKind::Player | StateKind::Dict, constants::STATE_OPT_PUBLIC) => {
-                match item.value.unwrap_group() {
-                    Expr::Bool { value, .. } => {
-                        visibility = if *value {
-                            StateVisibility::Public
-                        } else {
-                            StateVisibility::Private
-                        };
-                    }
-                    _ => diagnostics.error(
-                        constants::DIAG_STATE_INVALID_OPTION,
-                        format!(
-                            "option `{}` must be a boolean literal",
-                            constants::STATE_OPT_PUBLIC
-                        ),
-                        Some(file_path.to_path_buf()),
-                        Some(item.span),
-                    ),
-                }
-            }
-            (_, unknown) => {
-                let expected = match kind {
-                    StateKind::Global => constants::STATE_OPT_PRIVATE,
-                    StateKind::Player | StateKind::Dict => constants::STATE_OPT_PUBLIC,
-                };
+            unknown => {
                 diagnostics.error(
                     constants::DIAG_STATE_INVALID_OPTION,
                     format!(
-                        "unknown option `{unknown}` on `State.{}` (supported option: `{expected}`)",
+                        "unknown option `{unknown}` on `State.{}` (supported option: `{}`)",
                         match kind {
                             StateKind::Global => constants::STATE_METHOD_GLOBAL,
                             StateKind::Player => constants::STATE_METHOD_PLAYER,
                             StateKind::Dict => constants::STATE_METHOD_DICT,
-                        }
+                        },
+                        constants::STATE_OPT_PUBLIC
                     ),
                     Some(file_path.to_path_buf()),
                     Some(item.span),

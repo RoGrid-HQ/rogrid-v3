@@ -110,6 +110,15 @@ pub fn runtime_require_line(runtime_module: &str) -> String {
     format!("local Runtime = require({expr})\n\n")
 }
 
+/// Builds `local Runtime = require(game:GetService("ServerScriptService").RoGrid.<module>)\n\n`.
+pub fn server_runtime_require_line(runtime_module: &str) -> String {
+    let expr = service_instance_expr(
+        constants::SERVICE_SERVER_SCRIPT_SERVICE,
+        &[runtime_module.to_string()],
+    );
+    format!("local Runtime = require({expr})\n\n")
+}
+
 /// Builds the Roblox `ServerScriptService` instance path expression for a server module.
 pub fn server_module_instance_expr(module: &ModuleIr, is_multi_place: bool) -> String {
     let subpath = service_subpath(module, is_multi_place);

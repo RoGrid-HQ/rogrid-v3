@@ -267,7 +267,7 @@ local match = State.global({
 
 local intel = State.global({
 	code = "red-secret",
-}, { private = true })
+}, { public = false })
 
 local wallet = State.player({
 	coins = 100,
@@ -684,7 +684,7 @@ aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:Wai
 bobClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
 
 local serverGame = world.server.require(world.services.ServerScriptService.RoGrid.GameState)
-local aliceRuntime = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local aliceRuntime = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateClient)
 local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
 
 -- 1. Client state module proxy is read-only.
@@ -1068,7 +1068,7 @@ local secret = State.global({
 
 local teamIntel = State.global({
 	plan = "push-mid",
-}, { private = true })
+}, { public = false })
 
 return {
 	wallet = wallet,
@@ -1108,7 +1108,7 @@ return {
     run_lune_script(
         dir.path(),
         r#"
-local StateRuntime = world.server.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+local StateRuntime = world.server.require(world.services.ServerScriptService.RoGrid._StateServer)
 StateRuntime._rogridStartServer()
 
 local redTeam = world.makeTeam("Red")
@@ -1166,6 +1166,115 @@ assert(bobEconomy.secret ~= nil and bobEconomy.secret.code == "alpha")
 assert(bobEconomy.teamIntel == nil)
 assert(bobQuests.board ~= nil and bobQuests.board.active == "Find Gems")
 assert(bobQuests.progress ~= nil and bobQuests.progress.done == 0)
+"#,
+    );
+}
+
+#[test]
+fn lune_state_handles_lifo_player_added_frozen_same_frame_get_nested_freeze_and_fireclient_recovery()
+ {
+    let dir = TempDir::new("lune-state-hardening");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"lune-state-hardening\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Wallet.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+
+export type WalletData = {
+	coins: number,
+	meta: { level: number, nested: { tag: string } },
+}
+
+local wallet = State.player({
+	coins = 10,
+	meta = { level = 1, nested = { tag = "init" } },
+} :: WalletData)
+
+return {
+	wallet = wallet,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/main.luau"),
+        r#"--!strict
+local Players = game:GetService("Players")
+local Wallet = require("./Wallet")
+
+-- Registered AFTER _rogridStartServer: under real Roblox LIFO firing order, this
+-- callback runs BEFORE RoGrid's own PlayerAdded listener!
+Players.PlayerAdded:Connect(function(player: Player)
+	Wallet.wallet.edit(player).coins += 40
+end)
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+local serverBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot")
+world.server.require(serverBoot)
+assert(#world.spawnedErrors == 0, "server boot errored: " .. tostring(world.spawnedErrors[1]))
+
+local walletServer = world.server.require(world.services.ServerScriptService.RoGrid.Wallet)
+local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
+
+-- 1. LIFO PlayerAdded: user listener in server/main.luau runs BEFORE RoGrid's listener
+--    and calls `wallet.edit(player).coins += 40` -> must lazy-init to 10 + 40 = 50 without crashing!
+local alice, aliceClient = world.addPlayer("Alice", nil)
+assert(walletServer.wallet.get(alice).coins == 50, "LIFO PlayerAdded edit must work via lazy init")
+
+-- 2. Same-frame `.get()` after `.edit()` returns BOTH the fresh value AND a frozen table.
+walletServer.wallet.edit(alice).coins = 75
+local sameFrameSnap = walletServer.wallet.get(alice)
+assert(sameFrameSnap.coins == 75, "same-frame .get() must reflect latest .edit()")
+local mutateSnapOk = pcall(function()
+	(sameFrameSnap :: any).coins = 999
+end)
+assert(not mutateSnapOk, "same-frame .get() snapshot must be strictly frozen")
+
+local allSnap = walletServer.wallet.all()
+local mutateAllOk = pcall(function()
+	(allSnap[alice] :: any).coins = 999
+end)
+assert(not mutateAllOk, "same-frame .all() snapshot must also freeze edited rows")
+
+-- 3. Inserting a shallow-frozen table with mutable nested table must deeply freeze on commit.
+local inner = { tag = "v2" }
+local shallow = table.freeze({ level = 2, nested = inner })
+walletServer.wallet.edit(alice).meta = shallow
+world.stepHeartbeat()
+local mutateNestedOk = pcall(function()
+	inner.tag = "mutated"
+end)
+assert(not mutateNestedOk, "nested tables inside a shallow-frozen table must be deeply frozen on commit")
+
+-- 4. Simulated FireClient failure must automatically recover on the next Heartbeat.
+aliceClient.require(clientBoot)
+local aliceWallet = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Wallet)
+world.stepHeartbeat()
+assert(aliceWallet.wallet ~= nil and aliceWallet.wallet.coins == 75 and aliceWallet.wallet.meta.nested.tag == "v2")
+
+-- Fail the next FireClient delivery to Alice while mutating `coins`.
+world.failNextFireClient(alice)
+walletServer.wallet.edit(alice).coins = 123
+world.stepHeartbeat()
+assert(aliceWallet.wallet.coins == 75, "failed FireClient should not have delivered 123 yet")
+
+-- On the very next Heartbeat (even with no further edits), recovery sends a full snapshot!
+world.stepHeartbeat()
+assert(aliceWallet.wallet.coins == 123, "automatic FireClient recovery must deliver 123 on next Heartbeat")
 "#,
     );
 }
