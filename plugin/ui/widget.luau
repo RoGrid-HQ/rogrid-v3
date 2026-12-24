@@ -171,7 +171,8 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 
 	local lastState: ViewState? = nil
 
-	local ipField = Primitives.createServerField(
+	local ipField: Primitives.ServerFieldHandle
+	ipField = Primitives.createServerField(
 		serverRow,
 		"IPField",
 		"IP",
@@ -191,7 +192,8 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 	ipFlex.FlexMode = Enum.UIFlexMode.Fill
 	ipFlex.Parent = ipField.frame
 
-	local portField = Primitives.createServerField(
+	local portField: Primitives.ServerFieldHandle
+	portField = Primitives.createServerField(
 		serverRow,
 		"PortField",
 		"Port",

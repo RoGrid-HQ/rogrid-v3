@@ -6,11 +6,21 @@ use std::process::Command;
 use common::{TempDir, write_file};
 use rogrid::compiler::{CompileOptions, compile};
 
-fn lune_available() -> bool {
-    Command::new("lune")
+fn require_lune() -> bool {
+    let available = Command::new("lune")
         .arg("--version")
         .output()
-        .is_ok_and(|out| out.status.success())
+        .is_ok_and(|out| out.status.success());
+    if !available {
+        let required =
+            std::env::var_os("CI").is_some() || std::env::var_os("ROGRID_REQUIRE_LUNE").is_some();
+        assert!(
+            !required,
+            "`lune` binary is required in CI (or when ROGRID_REQUIRE_LUNE is set) but was not found in PATH"
+        );
+        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+    }
+    available
 }
 
 const HARNESS_SOURCE: &str = include_str!("lune/harness.luau");
@@ -46,8 +56,7 @@ fn run_lune_script(project_root: &Path, script_body: &str) {
 
 #[test]
 fn lune_executes_net_remotes_validators_checks_and_s2c() {
-    if !lune_available() {
-        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+    if !require_lune() {
         return;
     }
 
@@ -226,8 +235,7 @@ assert(#bobHud.received == 2 and bobHud.received[1] == "everyone" and bobHud.rec
 
 #[test]
 fn lune_executes_state_replication_visibility_neutral_and_cleanup() {
-    if !lune_available() {
-        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+    if !require_lune() {
         return;
     }
 
@@ -362,8 +370,7 @@ assert(serverGame.wallet[bob] == nil, "wallet cleared after deferred cleanup")
 
 #[test]
 fn lune_executes_unified_net_and_state_boot_end_to_end() {
-    if !lune_available() {
-        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+    if !require_lune() {
         return;
     }
 
@@ -464,8 +471,7 @@ assert(aliceState.wallet.coins == 60)
 
 #[test]
 fn lune_executes_state_watch_atomic_batches_cleanup_disconnect_and_isolation() {
-    if !lune_available() {
-        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+    if !require_lune() {
         return;
     }
 
@@ -616,8 +622,7 @@ assert(hudRuns == 5, "disconnected watcher must never re-run")
 
 #[test]
 fn lune_fails_closed_when_declared_check_is_missing_at_runtime() {
-    if !lune_available() {
-        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+    if !require_lune() {
         return;
     }
 

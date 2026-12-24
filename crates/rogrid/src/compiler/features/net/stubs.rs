@@ -48,9 +48,9 @@ fn rogrid_remote_types_decl() -> String {
         r#"export type Check<A...> = (A...) -> boolean
 
 export type RemoteOptions<A...> = {{
-	{unreliable}: boolean?,
-	{await_opt}: boolean?,
-	{check}: (Check<A...> | {{ Check<A...> }})?,
+	read {unreliable}: boolean?,
+	read {await_opt}: boolean?,
+	read {check}: (Check<A...> | {{ Check<A...> }})?,
 }}
 "#,
         unreliable = constants::NET_OPT_UNRELIABLE,
@@ -151,6 +151,58 @@ fn build_net_module_stub(net_mod: &NetModuleIr) -> String {
     }
 
     out.push_str("return Net\n");
+    out
+}
+
+pub(crate) fn render_net_module_type(net_mod: &NetModuleIr) -> String {
+    let mut out = String::new();
+    let has_s2c = net_mod
+        .endpoints
+        .iter()
+        .any(|ep| ep.direction == EndpointDirection::ServerToClient);
+    if has_s2c {
+        out.push_str("export type PlayerTarget = Player | { Player }\n\n");
+    }
+
+    out.push_str("export type NetModule = {\n");
+    for ep in &net_mod.endpoints {
+        let Some(sig) = &ep.resolved else {
+            continue;
+        };
+        let formatted_params: Vec<String> = sig
+            .payload_params
+            .iter()
+            .map(|(name, ty)| format!("{name}: {}", ty.to_luau_type()))
+            .collect();
+        let key = luau::format_table_type_key(&ep.name);
+
+        match ep.direction {
+            EndpointDirection::ClientToServer => {
+                let ret_str = format_return_type(&sig.return_types);
+                out.push_str(&format!(
+                    "\tread {key}: ({}) -> {ret_str},\n",
+                    formatted_params.join(", ")
+                ));
+            }
+            EndpointDirection::ServerToClient => {
+                let fire_params = if formatted_params.is_empty() {
+                    "target: PlayerTarget".to_string()
+                } else {
+                    format!("target: PlayerTarget, {}", formatted_params.join(", "))
+                };
+                let all_params = formatted_params.join(", ");
+                let except_params = if formatted_params.is_empty() {
+                    "excluded: PlayerTarget".to_string()
+                } else {
+                    format!("excluded: PlayerTarget, {}", formatted_params.join(", "))
+                };
+                out.push_str(&format!(
+                    "\tread {key}: {{\n\t\tread fire: ({fire_params}) -> (),\n\t\tread fireAll: ({all_params}) -> (),\n\t\tread fireExcept: ({except_params}) -> (),\n\t}},\n"
+                ));
+            }
+        }
+    }
+    out.push_str("}\n");
     out
 }
 

@@ -10,9 +10,9 @@ local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 export type Check<A...> = (A...) -> boolean
 
 export type RemoteOptions<A...> = {
-	unreliable: boolean?,
-	await: boolean?,
-	check: (Check<A...> | { Check<A...> })?,
+	read unreliable: boolean?,
+	read await: boolean?,
+	read check: (Check<A...> | { Check<A...> })?,
 }
 
 export type PlayerTarget = Player | { Player }
@@ -257,12 +257,12 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 	return {
 		fire = function(target: PlayerTarget, ...: unknown)
 			local ev = getEvent()
-			if typeof(target) == "Instance" then
-				fireSingle(ev, target, ...)
-			else
+			if typeof(target) == "table" then
 				for _, player in target do
 					fireSingle(ev, player, ...)
 				end
+			else
+				fireSingle(ev, target, ...)
 			end
 		end,
 		fireAll = function(...: unknown)
@@ -276,12 +276,12 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 		fireExcept = function(excluded: PlayerTarget, ...: unknown)
 			local ev = getEvent()
 			local skip: { [Player]: boolean } = {}
-			if typeof(excluded) == "Instance" then
-				skip[excluded] = true
-			else
+			if typeof(excluded) == "table" then
 				for _, player in excluded do
 					skip[player] = true
 				end
+			else
+				skip[excluded] = true
 			end
 			for _, player in Players:GetPlayers() do
 				if not skip[player] then

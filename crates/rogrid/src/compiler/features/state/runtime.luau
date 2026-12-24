@@ -16,11 +16,11 @@ local OP_REPLACE = 2
 local OP_EDIT = 3
 
 export type GlobalOptions = {
-	private: boolean?,
+	read private: boolean?,
 }
 
 export type PublicOptions = {
-	public: boolean?,
+	read public: boolean?,
 }
 
 export type ViewerTarget = Player | { Player } | Team
@@ -65,10 +65,9 @@ type StoreRecord = {
 	rows: { [unknown]: RowEntry }?,
 	globalSeen: { [Player]: boolean }?,
 	privateSeen: { [Player]: boolean }?,
-	keyedSeen: { [Player]: { [unknown]: boolean } }?,
+	keyedSeen: { [Player]: { [unknown]: boolean? } }?,
 }
 
-local State: { [string]: unknown } = {}
 local storesByName: { [string]: StoreRecord } = {}
 local storeByHandle: { [unknown]: StoreRecord } = {}
 local subscribedPlayers: { [Player]: boolean } = {}
@@ -564,10 +563,11 @@ local function scanAllStores()
 			for key, liveVal in backing do
 				local entry = rowMap[key]
 				if entry == nil then
-					entry = { snapshot = nil, patch = nil, fullPatch = nil }
-					rowMap[key] = entry
+					local fresh: RowEntry = { snapshot = nil, patch = nil, fullPatch = nil }
+					rowMap[key] = fresh
+					entry = fresh
 				end
-				updateRowEntry(entry, store.name, liveVal)
+				updateRowEntry(entry :: RowEntry, store.name, liveVal)
 			end
 			for key in rowMap do
 				if backing[key] == nil then
@@ -582,10 +582,11 @@ local function scanAllStores()
 			for key, liveVal in backing do
 				local entry = rowMap[key]
 				if entry == nil then
-					entry = { snapshot = nil, patch = nil, fullPatch = nil }
-					rowMap[key] = entry
+					local fresh: RowEntry = { snapshot = nil, patch = nil, fullPatch = nil }
+					rowMap[key] = fresh
+					entry = fresh
 				end
-				updateRowEntry(entry, key, liveVal)
+				updateRowEntry(entry :: RowEntry, key, liveVal)
 			end
 			for key in rowMap do
 				if backing[key] == nil then
@@ -619,7 +620,7 @@ local function collectPlayerBatch(player: Player): { { unknown } }?
 				end
 			elseif wasVisible then
 				seenMap[player] = nil
-				storePatch = { name, OP_REMOVE }
+				storePatch = { name :: unknown, OP_REMOVE }
 			end
 
 			if storePatch ~= nil then
@@ -646,7 +647,7 @@ local function collectPlayerBatch(player: Player): { { unknown } }?
 				end
 			elseif wasVisible then
 				seenMap[player] = nil
-				storePatch = { name, OP_REMOVE }
+				storePatch = { name :: unknown, OP_REMOVE }
 			end
 
 			if storePatch ~= nil then
@@ -663,7 +664,7 @@ local function collectPlayerBatch(player: Player): { { unknown } }?
 
 			local existingSeen = seenByPlayer[player]
 			local isFirstSync = existingSeen == nil
-			local seen: { [unknown]: boolean }
+			local seen: { [unknown]: boolean? }
 			if existingSeen == nil then
 				seen = {}
 				seenByPlayer[player] = seen
@@ -1097,25 +1098,25 @@ local function makeClientModule(keyToId: { [string]: string }): unknown
 	})
 end
 
-State.global = (global :: unknown) :: (<T>(initial: T) -> T)
-	& (<T>(options: GlobalOptions, initial: T) -> T)
-State.player = (player :: unknown) :: (<T>(initial: T) -> { [Player]: T })
-	& (<T>(options: PublicOptions, initial: T) -> { [Player]: T })
-State.dict = (dict :: unknown) :: (<V>(initial: V) -> { [string]: V })
-	& (<V>(options: PublicOptions, initial: V) -> { [string]: V })
-	& (<V>(initial: V) -> { [number]: V })
-	& (<V>(options: PublicOptions, initial: V) -> { [number]: V })
-	& (<V>(initial: V) -> { [Team]: V })
-	& (<V>(options: PublicOptions, initial: V) -> { [Team]: V })
-State.show = (show :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
-	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
-State.hide = (hide :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
-	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
-State.watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
-	& ((effect: () -> ()) -> WatchConnection)
-State._rogridRegister = registerStore
-State._rogridMakeClientModule = makeClientModule
-State._rogridStartServer = startServer
-State._rogridStartClient = startClient
-
-return State
+return {
+	global = (global :: unknown) :: (<T>(initial: T) -> T)
+		& (<T>(options: GlobalOptions, initial: T) -> T),
+	player = (player :: unknown) :: (<T>(initial: T) -> { [Player]: T })
+		& (<T>(options: PublicOptions, initial: T) -> { [Player]: T }),
+	dict = (dict :: unknown) :: (<V>(initial: V) -> { [string]: V })
+		& (<V>(options: PublicOptions, initial: V) -> { [string]: V })
+		& (<V>(initial: V) -> { [number]: V })
+		& (<V>(options: PublicOptions, initial: V) -> { [number]: V })
+		& (<V>(initial: V) -> { [Team]: V })
+		& (<V>(options: PublicOptions, initial: V) -> { [Team]: V }),
+	show = (show :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
+		& ((store: unknown, key: DictKey, target: ViewerTarget) -> ()),
+	hide = (hide :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
+		& ((store: unknown, key: DictKey, target: ViewerTarget) -> ()),
+	watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
+		& ((effect: () -> ()) -> WatchConnection),
+	_rogridRegister = registerStore,
+	_rogridMakeClientModule = makeClientModule,
+	_rogridStartServer = startServer,
+	_rogridStartClient = startClient,
+}

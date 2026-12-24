@@ -123,8 +123,9 @@ fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
     out.push_str(&luau::runtime_require_line(
         constants::GENERATED_STATE_RUNTIME_MODULE,
     ));
+    out.push_str(&stubs::render_state_module_type(state_mod));
     out.push_str(&format!(
-        "return Runtime.{}({{\n",
+        "\nreturn (Runtime.{}({{\n",
         constants::STATE_INTERNAL_MAKE_CLIENT_MODULE
     ));
 
@@ -134,7 +135,7 @@ fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
         out.push_str(&format!("\t{key} = \"{wire_id}\",\n"));
     }
 
-    out.push_str("})\n");
+    out.push_str("}) :: unknown) :: StateModule\n");
     out
 }
 
