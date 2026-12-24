@@ -3,8 +3,8 @@ use std::ffi::c_void;
 #[repr(C)]
 pub struct RoGridLuauParseResult {
     pub owner: *mut c_void,
-    pub json_ptr: *const u8,
-    pub json_len: usize,
+    pub data_ptr: *const u8,
+    pub data_len: usize,
 }
 
 unsafe extern "C" {

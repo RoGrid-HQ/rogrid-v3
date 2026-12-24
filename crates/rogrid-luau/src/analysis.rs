@@ -81,7 +81,7 @@ pub fn try_extract_require_target(expr: &Expr) -> Option<(&str, Span)> {
     }
 
     match args[0].unwrap_group() {
-        Expr::String { value, span } => Some((value.as_str(), *span)),
+        Expr::String { value, span, .. } => Some((value.as_str(), *span)),
         _ => None,
     }
 }
@@ -372,7 +372,7 @@ impl CallAnalyzer {
                 }
             }
             Stat::Return { values, .. } if values.len() == 1 => {
-                match unwrap_group_and_assertion(&values[0]) {
+                match unwrap_return_export_target(&values[0]) {
                     Expr::Table { items, .. } => {
                         let mut exports = Vec::new();
                         self.collect_table_exports(items, &mut exports);
@@ -519,7 +519,7 @@ impl CallAnalyzer {
             expr: inner, ty, ..
         } = cur
         {
-            assertion_ty = Some(ty.clone());
+            assertion_ty = Some(ty.as_ref().clone());
             cur = inner.unwrap_group();
         }
 
@@ -533,7 +533,10 @@ impl CallAnalyzer {
             return None;
         };
 
-        let func_unwrapped = func.unwrap_group();
+        let func_unwrapped = match func.unwrap_group() {
+            Expr::Instantiate { expr: inner, .. } => inner.unwrap_group(),
+            other => other,
+        };
         let method = if let Some(m) = self.extract_member_method(func_unwrapped) {
             m
         } else if let Expr::Local { id, .. } = func_unwrapped
@@ -662,6 +665,11 @@ impl CallAnalyzer {
                 self.walk_function_nested(func);
             }
             Stat::Assign { vars, values, .. } => {
+                for (lhs, val) in vars.iter().zip(values.iter()) {
+                    if let Expr::Local { id, name, .. } = lhs.unwrap_group() {
+                        self.update_reassigned_local_alias(*id, name, val);
+                    }
+                }
                 for var in vars {
                     self.walk_expr_nested(var);
                 }
@@ -819,6 +827,34 @@ fn unwrap_group_and_assertion(mut expr: &Expr) -> &Expr {
             }
             _ => return expr,
         }
+    }
+}
+
+/// Unwraps groups, type assertions, and `table.freeze(...)` around a returned module value
+/// so `return table.freeze({ ... })` and `return table.freeze(M)` export remotes and states cleanly.
+fn unwrap_return_export_target(mut expr: &Expr) -> &Expr {
+    loop {
+        let unwrapped = unwrap_group_and_assertion(expr);
+        if let Expr::Call {
+            func,
+            args,
+            is_self: false,
+            ..
+        } = unwrapped
+            && args.len() == 1
+            && let Expr::IndexName {
+                expr: target,
+                index,
+                ..
+            } = func.unwrap_group()
+            && index == "freeze"
+            && let Expr::Global { name, .. } = target.unwrap_group()
+            && name == "table"
+        {
+            expr = &args[0];
+            continue;
+        }
+        return unwrapped;
     }
 }
 

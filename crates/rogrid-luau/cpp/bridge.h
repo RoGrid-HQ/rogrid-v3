@@ -13,8 +13,8 @@ extern "C" {
 
 typedef struct RoGridLuauParseResult {
     void* owner;
-    const char* json_ptr;
-    size_t json_len;
+    const uint8_t* data_ptr;
+    size_t data_len;
 } RoGridLuauParseResult;
 
 bool rogrid_luau_set_bool_flag(const char* name_ptr, size_t name_len, bool value);

@@ -1,14 +1,11 @@
-use serde::Deserialize;
-
 use crate::Span;
 
 /// Dense per-file lexical identifier assigned to each distinct `Luau::AstLocal*`.
 /// Two locals with the same name in different/shadowed scopes always have distinct `LocalId`s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalId(pub u32);
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBinding {
     pub id: LocalId,
     pub name: String,
@@ -18,13 +15,13 @@ pub struct LocalBinding {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub body: Vec<Stat>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FunctionExpr {
     pub params: Vec<LocalBinding>,
     pub return_types: Vec<AstType>,
@@ -33,8 +30,7 @@ pub struct FunctionExpr {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stat {
     Local {
         vars: Vec<LocalBinding>,
@@ -131,23 +127,21 @@ pub enum Stat {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Not,
     Minus,
     Len,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TableItemKind {
     List,
     Record,
     General,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableItem {
     pub kind: TableItemKind,
     pub key: Option<Expr>,
@@ -182,8 +176,7 @@ impl TableItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Nil {
         span: Span,
@@ -198,6 +191,7 @@ pub enum Expr {
     },
     String {
         value: String,
+        raw_bytes: Vec<u8>,
         span: Span,
     },
     Local {
@@ -248,7 +242,7 @@ pub enum Expr {
     },
     TypeAssertion {
         expr: Box<Expr>,
-        ty: AstType,
+        ty: Box<AstType>,
         span: Span,
     },
     IfElse {
@@ -264,6 +258,7 @@ pub enum Expr {
     },
     Instantiate {
         expr: Box<Expr>,
+        type_args: Vec<AstType>,
         span: Span,
     },
     Other {
@@ -329,8 +324,7 @@ impl Expr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AstType {
     Nil {
         span: Span,
@@ -368,14 +362,14 @@ pub enum AstType {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstTableProp {
     pub name: String,
     pub ty: AstType,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstTableIndexer {
     pub key: AstType,
     pub value: AstType,
