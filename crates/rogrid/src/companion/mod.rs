@@ -57,7 +57,6 @@ impl std::error::Error for CompanionStartError {}
 
 pub struct CompanionServer {
     port: u16,
-    token: String,
     lockfile_path: PathBuf,
     lockfile: CompanionLockfile,
     state: Arc<CompanionState>,
@@ -93,13 +92,11 @@ impl CompanionServer {
                 CompanionStartError::Other(format!("failed to read bound companion port: {err}"))
             })?
             .port();
-        let token = crypto::generate_session_token().map_err(CompanionStartError::Other)?;
         let state = Arc::new(CompanionState::new(config));
 
         let lockfile = CompanionLockfile {
             protocol_version: constants::COMPANION_PROTOCOL_VERSION,
             port: actual_port,
-            token: token.clone(),
             pid: std::process::id(),
             project: config.project.name.clone(),
             places: config.places.keys().cloned().collect(),
@@ -119,16 +116,14 @@ impl CompanionServer {
 
         let t_state = Arc::clone(&state);
         let t_shutdown = Arc::clone(&shutdown);
-        let t_token = token.clone();
         let t_conns = Arc::clone(&active_conns);
 
         let accept_thread = thread::spawn(move || {
-            accept_loop(listener, actual_port, t_token, t_state, t_shutdown, t_conns);
+            accept_loop(listener, actual_port, t_state, t_shutdown, t_conns);
         });
 
         Ok(Self {
             port: actual_port,
-            token,
             lockfile_path,
             lockfile,
             state,
@@ -139,10 +134,6 @@ impl CompanionServer {
 
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
     }
 
     pub fn state(&self) -> &Arc<CompanionState> {
@@ -188,7 +179,6 @@ fn try_acquire(counter: &AtomicUsize, limit: usize) -> bool {
 fn accept_loop(
     listener: TcpListener,
     port: u16,
-    token: String,
     state: Arc<CompanionState>,
     shutdown: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
@@ -209,11 +199,10 @@ fn accept_loop(
 
                 let guard = ConnGuard(Arc::clone(&active_conns));
                 let state = Arc::clone(&state);
-                let token = token.clone();
                 let shutdown = Arc::clone(&shutdown);
                 thread::spawn(move || {
                     let _guard = guard;
-                    handle_connection(stream, port, &token, &state, &shutdown);
+                    handle_connection(stream, port, &state, &shutdown);
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -254,7 +243,6 @@ enum WsClientMessage {
 fn handle_connection(
     stream: TcpStream,
     port: u16,
-    token: &str,
     state: &Arc<CompanionState>,
     shutdown: &Arc<AtomicBool>,
 ) {
@@ -323,27 +311,9 @@ fn handle_connection(
             http::write_json(reader.get_mut(), 200, "OK", &state.ping_response());
         }
         ("GET", "/v1/status") => {
-            if !http::has_valid_bearer_token(&req, token) {
-                http::write_error(
-                    reader.get_mut(),
-                    401,
-                    "Unauthorized",
-                    "missing or invalid bearer token",
-                );
-                return;
-            }
             http::write_json(reader.get_mut(), 200, "OK", &state.status_response());
         }
         ("GET", "/v1/schema") => {
-            if !http::has_valid_bearer_token(&req, token) {
-                http::write_error(
-                    reader.get_mut(),
-                    401,
-                    "Unauthorized",
-                    "missing or invalid bearer token",
-                );
-                return;
-            }
             let place = req
                 .query
                 .get("place")

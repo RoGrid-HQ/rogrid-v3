@@ -11,7 +11,6 @@ edition = "2024"
 cc = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
-getrandom = "0.3"
 notify = "8"
 rogrid-luau = { path = "crates/rogrid-luau" }
 serde = { version = "1", features = ["derive"] }
