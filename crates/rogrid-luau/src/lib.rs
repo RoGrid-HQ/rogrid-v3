@@ -432,6 +432,37 @@ end
     }
 
     #[test]
+    fn clears_stale_table_exports_when_fields_or_table_are_overwritten() {
+        let overwritten_field = r#"--!strict
+local Net = require("@rogrid/net")
+local M = {}
+M.buy = Net.remote(function(player: Player) end)
+M.sell = Net.remote(function(player: Player) end)
+M.buy = function() end
+M.keep = Net.remote(function(player: Player) end)
+M.sell = nil
+return M
+"#;
+        let out = parse(overwritten_field);
+        assert!(!out.has_errors(), "{:?}", out.errors);
+        assert_eq!(out.exported_calls.len(), 1);
+        assert_eq!(out.exported_calls[0].export_name, "keep");
+        // All 3 `Net.remote` calls are still recorded as member_calls so `net/unexported-remote` catches them!
+        assert_eq!(out.member_calls.len(), 3);
+
+        let overwritten_table = r#"--!strict
+local Net = require("@rogrid/net")
+local M = { buy = Net.remote(function(player: Player) end) }
+M = getSomething()
+return M
+"#;
+        let out2 = parse(overwritten_table);
+        assert!(!out2.has_errors(), "{:?}", out2.errors);
+        assert!(out2.exported_calls.is_empty());
+        assert_eq!(out2.member_calls.len(), 1);
+    }
+
+    #[test]
     fn reports_syntax_errors_with_span() {
         let src = "local x = \n";
         let out = parse(src);

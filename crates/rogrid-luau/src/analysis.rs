@@ -339,7 +339,27 @@ impl CallAnalyzer {
                 self.record_top_level_member_call(expr, None, None);
             }
             Stat::Assign { vars, values, .. } => {
-                for (lhs, val) in vars.iter().zip(values.iter()) {
+                for (i, lhs) in vars.iter().enumerate() {
+                    let Some(val) = values.get(i) else {
+                        match lhs.unwrap_group() {
+                            Expr::Local { id, .. } => {
+                                self.module_locals.remove(id);
+                                self.method_locals.remove(id);
+                                self.local_call_bindings.remove(id);
+                                self.local_table_exports.remove(id);
+                            }
+                            other => {
+                                if let Some((table_id, field_name)) =
+                                    extract_table_field_target(other)
+                                    && let Some(entries) =
+                                        self.local_table_exports.get_mut(&table_id)
+                                {
+                                    entries.retain(|(name, _)| name != &field_name);
+                                }
+                            }
+                        }
+                        continue;
+                    };
                     match lhs.unwrap_group() {
                         Expr::Local { id, name, .. } => {
                             self.update_reassigned_local_alias(*id, name, val);
@@ -354,18 +374,27 @@ impl CallAnalyzer {
                                 for item in items {
                                     self.record_top_level_member_call(&item.value, None, None);
                                 }
+                            } else if let Expr::Local { id: src_id, .. } =
+                                unwrap_group_and_assertion(val)
+                                && let Some(entries) = self.local_table_exports.get(src_id).cloned()
+                            {
+                                self.local_table_exports.insert(*id, entries);
+                            } else {
+                                self.local_table_exports.remove(id);
                             }
                         }
                         other => {
                             self.record_top_level_member_call(val, None, None);
                             if let Some((table_id, field_name)) = extract_table_field_target(other)
                                 && self.local_table_exports.contains_key(&table_id)
-                                && let Some(call) = self.resolve_exportable_call(val)
                             {
-                                self.local_table_exports
-                                    .get_mut(&table_id)
-                                    .unwrap()
-                                    .push((field_name, call));
+                                let resolved = self.resolve_exportable_call(val);
+                                let entries = self.local_table_exports.get_mut(&table_id).unwrap();
+                                if let Some(call) = resolved {
+                                    entries.push((field_name, call));
+                                } else {
+                                    entries.retain(|(name, _)| name != &field_name);
+                                }
                             }
                         }
                     }
