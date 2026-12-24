@@ -50,11 +50,18 @@ pub fn compute_relative_luau_require(from_file: &Path, to_file: &Path) -> String
         &from_dir_parts
     };
 
-    let common = base_parts
+    let mut common = base_parts
         .iter()
         .zip(to_parts.iter())
         .take_while(|(a, b)| a == b)
         .count();
+
+    // Luau require-by-string forbids bare `"."` and `".."` (requiring a `./`, `../`, or `@`
+    // prefix plus a target segment). When a child module requires its own ancestor `init.luau`,
+    // back up one extra segment so we emit `"../<parent>"` or `"../../<parent>"`.
+    if common == to_parts.len() && common > 0 {
+        common -= 1;
+    }
 
     let ups = base_parts.len() - common;
     let remainder = &to_parts[common..];
@@ -102,6 +109,20 @@ mod tests {
                 Path::new("core/Math.luau")
             ),
             "./Math"
+        );
+        assert_eq!(
+            compute_relative_luau_require(
+                Path::new("core/combat/Sword.luau"),
+                Path::new("core/combat/init.luau")
+            ),
+            "../combat"
+        );
+        assert_eq!(
+            compute_relative_luau_require(
+                Path::new("core/combat/sub/Blade.luau"),
+                Path::new("core/combat/init.luau")
+            ),
+            "../../combat"
         );
     }
 }

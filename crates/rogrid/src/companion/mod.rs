@@ -57,6 +57,7 @@ impl std::error::Error for CompanionStartError {}
 
 pub struct CompanionServer {
     port: u16,
+    project_root: PathBuf,
     lockfile_path: PathBuf,
     lockfile: CompanionLockfile,
     state: Arc<CompanionState>,
@@ -92,13 +93,15 @@ impl CompanionServer {
                 CompanionStartError::Other(format!("failed to read bound companion port: {err}"))
             })?
             .port();
-        let state = Arc::new(CompanionState::new(config));
+        let canonical_root = lockfile::canonical_project_root(project_root);
+        let state = Arc::new(CompanionState::new(canonical_root.clone(), config));
 
         let lockfile = CompanionLockfile {
             protocol_version: constants::COMPANION_PROTOCOL_VERSION,
             port: actual_port,
             pid: std::process::id(),
             project: config.project.name.clone(),
+            project_root: canonical_root,
             places: config.places.keys().cloned().collect(),
         };
         let lockfile_path = project_root
@@ -124,12 +127,38 @@ impl CompanionServer {
 
         Ok(Self {
             port: actual_port,
+            project_root: project_root.to_path_buf(),
             lockfile_path,
             lockfile,
             state,
             shutdown,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    pub fn sync_lockfile(&mut self, config: &ProjectConfig) {
+        let new_path = self
+            .project_root
+            .join(config.out_dir_path())
+            .join(constants::COMPANION_LOCKFILE_NAME);
+        let updated = CompanionLockfile {
+            protocol_version: constants::COMPANION_PROTOCOL_VERSION,
+            port: self.port,
+            pid: self.lockfile.pid,
+            project: config.project.name.clone(),
+            project_root: self.lockfile.project_root.clone(),
+            places: config.places.keys().cloned().collect(),
+        };
+        if new_path == self.lockfile_path && updated == self.lockfile {
+            return;
+        }
+        if new_path != self.lockfile_path {
+            self.lockfile.remove_if_owned(&self.lockfile_path);
+        }
+        if updated.write_to(&new_path).is_ok() {
+            self.lockfile_path = new_path;
+            self.lockfile = updated;
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -321,7 +350,10 @@ fn handle_connection(
                 .get("place")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
-            http::write_json(reader.get_mut(), 200, "OK", &state.schema_response(place));
+            match state.schema_response(place) {
+                Ok(resp) => http::write_json(reader.get_mut(), 200, "OK", &resp),
+                Err(msg) => http::write_error(reader.get_mut(), 400, "Bad Request", &msg),
+            }
         }
         _ => {
             http::write_error(reader.get_mut(), 404, "Not Found", "unknown route");

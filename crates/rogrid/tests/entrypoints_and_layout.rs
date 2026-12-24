@@ -108,7 +108,7 @@ end
     assert_eq!(lines[1], "-- Root server entrypoint");
     assert_eq!(lines[2], "");
     assert!(
-        lines[3].starts_with("return function(): () require(game:GetService(\"ReplicatedStorage\").RoGrid.core.Log).push(\"root\")"),
+        lines[3].starts_with("return function(...: unknown): () require(game:GetService(\"ReplicatedStorage\").RoGrid.core.Log).push(\"root\")"),
         "expected thunk prefix before rewritten require on line 4:\n{root_main}"
     );
     assert_eq!(lines.last().copied(), Some("end"));
@@ -121,7 +121,7 @@ end
     )
     .unwrap();
     assert!(
-        alpha_main.ends_with("return function(): () end\n"),
+        alpha_main.ends_with("return function(...: unknown): () end\n"),
         "{alpha_main}"
     );
     assert!(!rogrid_luau::parse(&alpha_main).has_errors());

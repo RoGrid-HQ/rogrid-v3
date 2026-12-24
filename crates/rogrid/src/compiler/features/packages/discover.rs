@@ -142,8 +142,15 @@ fn collect_importable_entries(dir: &Path, prefix: &mut Vec<String>, out: &mut Ve
             continue;
         }
 
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             prefix.push(name);
             if path.join(constants::LUAU_INIT_FILE).is_file()
                 || path.join(constants::LUA_INIT_FILE).is_file()
@@ -152,8 +159,14 @@ fn collect_importable_entries(dir: &Path, prefix: &mut Vec<String>, out: &mut Ve
             }
             collect_importable_entries(&path, prefix, out);
             prefix.pop();
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             if name == constants::LUAU_INIT_FILE || name == constants::LUA_INIT_FILE {
+                continue;
+            }
+            if constants::FORBIDDEN_SCRIPT_SUFFIXES
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            {
                 continue;
             }
             if let Some(stem) = strip_module_extension(&name) {
@@ -204,8 +217,16 @@ fn validate_wally_toml(
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
     };
-    let Ok(table) = toml::from_str::<toml::Table>(&raw) else {
-        return;
+    let table = match toml::from_str::<toml::Table>(&raw) {
+        Ok(table) => table,
+        Err(err) => {
+            errors.push(PackageDiagnostic {
+                code: constants::DIAG_PKG_MOUNT_MISMATCH,
+                message: format!("failed to parse `{}`: {err}", constants::WALLY_CONFIG_FILE),
+                file: Some(rel),
+            });
+            return;
+        }
     };
     let Some(place) = table.get("place").and_then(toml::Value::as_table) else {
         return;
@@ -253,8 +274,16 @@ fn validate_pesde_toml(
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
     };
-    let Ok(table) = toml::from_str::<toml::Table>(&raw) else {
-        return;
+    let table = match toml::from_str::<toml::Table>(&raw) {
+        Ok(table) => table,
+        Err(err) => {
+            errors.push(PackageDiagnostic {
+                code: constants::DIAG_PKG_MOUNT_MISMATCH,
+                message: format!("failed to parse `{}`: {err}", constants::PESDE_CONFIG_FILE),
+                file: Some(rel),
+            });
+            return;
+        }
     };
     let Some(place) = table.get("place").and_then(toml::Value::as_table) else {
         return;

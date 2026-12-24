@@ -137,7 +137,15 @@ fn discover_scope(
                 continue;
             };
 
-            let contents = fs::read_to_string(&full_path)?;
+            let contents = fs::read_to_string(&full_path).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to read `{}`: {err}",
+                        display_forward_slashes(&relative_path)
+                    ),
+                )
+            })?;
 
             sources.push(SourceFile {
                 scope: scope.clone(),

@@ -369,3 +369,43 @@ fn refuses_symlinked_output_dir_or_destination_file() {
         "{\"keep\": true}\n"
     );
 }
+
+#[test]
+fn stale_manifest_never_deletes_non_luaurc_external_files() {
+    let dir = TempDir::new("manifest-only-luaurc");
+    write_minimal_config(dir.path());
+    fs::create_dir_all(dir.path().join("src/server")).unwrap();
+    let user_file = dir.path().join("src/server/KeepMe.luau");
+    fs::write(&user_file, "--!strict\nreturn { ok = true }\n").unwrap();
+
+    let first = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!first.diagnostics.has_errors());
+
+    // Simulate a corrupted/tampered manifest listing a user source file as an external file.
+    let manifest_path = dir
+        .path()
+        .join(".rogrid")
+        .join(constants::OUT_MANIFEST_FILE_NAME);
+    fs::write(
+        &manifest_path,
+        "{\n  \"external_files\": [\"src/server/KeepMe.luau\", \".luaurc\"]\n}\n",
+    )
+    .unwrap();
+
+    let second = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!second.diagnostics.has_errors());
+    assert!(
+        user_file.is_file(),
+        "emit must never delete non-.luaurc files listed in stale manifest"
+    );
+}

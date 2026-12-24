@@ -80,6 +80,8 @@ pub struct StudioSession {
 pub struct PingResponse {
     pub protocol_version: u32,
     pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_root: String,
     pub places: Vec<String>,
     pub compile_status: String,
     pub error_count: usize,
@@ -101,6 +103,8 @@ pub struct PlaceInfo {
 pub struct StatusResponse {
     pub protocol_version: u32,
     pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_root: String,
     pub is_multi_place: bool,
     pub places: Vec<PlaceInfo>,
     pub compile: CompileSnapshot,
@@ -111,6 +115,8 @@ pub struct StatusResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SchemaResponse {
     pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
     pub compile_status: String,
@@ -122,6 +128,7 @@ pub struct SchemaResponse {
 
 struct InnerState {
     project_name: String,
+    project_root: String,
     project_place_ids: Vec<u64>,
     places: BTreeMap<String, (Vec<String>, Vec<u64>)>,
     place_id_to_place: BTreeMap<u64, String>,
@@ -136,7 +143,7 @@ pub struct CompanionState {
 }
 
 impl CompanionState {
-    pub fn new(config: &ProjectConfig) -> Self {
+    pub fn new(project_root: String, config: &ProjectConfig) -> Self {
         let mut places = BTreeMap::new();
         let mut place_id_to_place = BTreeMap::new();
         for (name, cfg) in &config.places {
@@ -148,6 +155,7 @@ impl CompanionState {
         Self {
             inner: RwLock::new(InnerState {
                 project_name: config.project.name.clone(),
+                project_root,
                 project_place_ids: config.project.place_ids.clone(),
                 places,
                 place_id_to_place,
@@ -375,6 +383,7 @@ impl CompanionState {
         PingResponse {
             protocol_version: constants::COMPANION_PROTOCOL_VERSION,
             project: inner.project_name.clone(),
+            project_root: inner.project_root.clone(),
             places: inner.places.keys().cloned().collect(),
             compile_status: inner.compile.status.clone(),
             error_count: inner.compile.error_count,
@@ -412,6 +421,7 @@ impl CompanionState {
         StatusResponse {
             protocol_version: constants::COMPANION_PROTOCOL_VERSION,
             project: inner.project_name.clone(),
+            project_root: inner.project_root.clone(),
             is_multi_place,
             places,
             compile: inner.compile.clone(),
@@ -419,17 +429,32 @@ impl CompanionState {
         }
     }
 
-    pub fn schema_response(&self, place: Option<&str>) -> SchemaResponse {
+    pub fn schema_response(&self, place: Option<&str>) -> Result<SchemaResponse, String> {
         let inner = self.inner.read().expect("companion state lock");
+        if let Some(target_place) = place {
+            if inner.places.is_empty() {
+                return Err(format!(
+                    "project `{}` is single-place and does not declare place `{target_place}`",
+                    inner.project_name
+                ));
+            }
+            if !inner.places.contains_key(target_place) {
+                return Err(format!(
+                    "unknown place `{target_place}` (declared places: {})",
+                    inner.places.keys().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
         let filtered = inner.schema.filtered_for_place(place);
-        SchemaResponse {
+        Ok(SchemaResponse {
             project: inner.project_name.clone(),
+            project_root: inner.project_root.clone(),
             place: place.map(ToString::to_string),
             compile_status: inner.compile.status.clone(),
             stale: inner.compile.error_count > 0,
             error_count: inner.compile.error_count,
             endpoints: filtered.endpoints,
             states: filtered.states,
-        }
+        })
     }
 }

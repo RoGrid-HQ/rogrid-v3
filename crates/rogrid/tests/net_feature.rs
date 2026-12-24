@@ -1331,3 +1331,73 @@ return {
     assert_eq!(net_errors, 4, "{:?}", bad_out.diagnostics);
     assert_eq!(state_errors, 1, "{:?}", bad_out.diagnostics);
 }
+
+#[test]
+fn rejects_empty_check_table_and_disambiguates_s2c_target_and_excluded_params() {
+    let bad = TempDir::new("net-empty-check");
+    write_file(&bad.path().join("rogrid.toml"), "[project]\nname = \"x\"\n");
+    write_file(
+        &bad.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+return {
+	buy = Net.remote({ check = {} }, function(player: Player, id: string)
+		local _ = player
+		local _ = id
+	end),
+}
+"#,
+    );
+    let out = compile(&CompileOptions {
+        root_dir: bad.path().to_path_buf(),
+        out_dir: None,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        out.diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_NET_INVALID_OPTION),
+        "expected empty `check = {{}}` to emit invalid option diagnostic, got: {:?}",
+        out.diagnostics
+    );
+
+    let s2c = TempDir::new("net-s2c-param-clash");
+    write_file(&s2c.path().join("rogrid.toml"), "[project]\nname = \"x\"\n");
+    write_file(
+        &s2c.path().join("src/client/Fx.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+return {
+	spawn = Net.remote(function(target: Vector3, excluded: string)
+		local _ = target
+		local _ = excluded
+	end),
+}
+"#,
+    );
+    let out = compile(&CompileOptions {
+        root_dir: s2c.path().to_path_buf(),
+        out_dir: Some(s2c.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    let stub = fs::read_to_string(s2c.path().join(".rogrid/stubs/net/client/Fx.luau")).unwrap();
+    assert!(
+        stub.contains("fire = function(_target: PlayerTarget, target: Vector3, excluded: string)")
+    );
+    assert!(stub.contains(
+        "fireExcept = function(_excluded: PlayerTarget, target: Vector3, excluded: string)"
+    ));
+    assert!(!rogrid_luau::parse(&stub).has_errors(), "{stub}");
+
+    let proxy = fs::read_to_string(
+        s2c.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/_Net/client/Fx.luau"),
+    )
+    .unwrap();
+    assert!(!rogrid_luau::parse(&proxy).has_errors(), "{proxy}");
+}

@@ -49,11 +49,16 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
         output::print_compile_error(err);
     }
 
+    let mut companion_bind_failed = false;
     let mut companion = if no_companion {
         None
     } else {
         sync_outdated_plugins();
-        start_companion_if_config_ready(&root_dir, port, &initial_compile)
+        let started = start_companion_if_config_ready(&root_dir, port, &initial_compile);
+        if initial_compile.is_ok() && started.is_none() {
+            companion_bind_failed = true;
+        }
+        started
     };
 
     let (tx, rx) = mpsc::channel::<DevEvent>();
@@ -122,15 +127,19 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
         match output::run_dev_compile(&root_dir, false) {
             Ok((out, _)) => {
                 out_dir_rel = out.project.config.out_dir_path();
-                if let Some(ref server) = companion {
+                if let Some(ref mut server) = companion {
+                    server.sync_lockfile(&out.project.config);
                     server.state().update_from_compile(&out);
-                } else if !no_companion {
+                } else if !no_companion && !companion_bind_failed {
                     companion = start_companion_with_config(
                         &root_dir,
                         port,
                         &out.project.config,
                         Some(&out),
                     );
+                    if companion.is_none() {
+                        companion_bind_failed = true;
+                    }
                 }
             }
             Err(err) => {
@@ -275,12 +284,12 @@ fn path_is_relevant(
         return false;
     }
 
-    let is_luau = rel
+    let is_luau_or_lua = rel
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext == constants::LUAU_EXTENSION);
+        .is_some_and(|ext| ext == constants::LUAU_EXTENSION || ext == constants::LUA_EXTENSION);
 
-    if is_luau {
+    if is_luau_or_lua {
         return true;
     }
 

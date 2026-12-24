@@ -383,13 +383,19 @@ fn validate_check_expr(expr: &Expr) -> Option<bool> {
         | Expr::Unary { .. }
         | Expr::Binary { .. }
         | Expr::InterpString { .. } => None,
+        Expr::Table { items, .. } => {
+            if items.is_empty() {
+                None
+            } else {
+                Some(true)
+            }
+        }
         Expr::Function { .. }
         | Expr::Local { .. }
         | Expr::Global { .. }
         | Expr::IndexName { .. }
         | Expr::IndexExpr { .. }
         | Expr::Call { .. }
-        | Expr::Table { .. }
         | Expr::IfElse { .. }
         | Expr::Instantiate { .. }
         | Expr::Other { .. } => Some(true),

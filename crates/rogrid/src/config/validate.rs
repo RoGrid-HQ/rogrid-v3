@@ -24,8 +24,24 @@ pub fn validate(config: &ProjectConfig) -> Result<(), ConfigError> {
     validate_place_ids("`project.place_ids`", &config.project.place_ids)?;
 
     let mut seen_place_ids: BTreeSet<u64> = BTreeSet::new();
-    for (place_name, place_cfg) in &config.places {
+    let mut seen_places_ci: std::collections::BTreeMap<String, &str> =
+        std::collections::BTreeMap::new();
+    for place_name in config.places.keys() {
         validate_scope_name("place", place_name)?;
+        let lower = place_name.to_ascii_lowercase();
+        if let Some(prev) = seen_places_ci.insert(lower, place_name.as_str()) {
+            return Err(ConfigError::Validation {
+                message: format!(
+                    "place `{place_name}` collides case-insensitively with place `{prev}` (Luau aliases and macOS/Windows filesystems are case-insensitive)"
+                ),
+            });
+        }
+    }
+
+    let mut seen_all_groups_ci: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    for (place_name, place_cfg) in &config.places {
         validate_place_ids(
             &format!("`places.{place_name}.place_ids`"),
             &place_cfg.place_ids,
@@ -40,20 +56,34 @@ pub fn validate(config: &ProjectConfig) -> Result<(), ConfigError> {
             }
         }
 
-        let mut seen_groups = BTreeSet::new();
+        let mut seen_groups_ci = BTreeSet::new();
         for group_name in &place_cfg.groups {
             validate_scope_name("group", group_name)?;
 
-            if !seen_groups.insert(group_name.as_str()) {
+            let lower = group_name.to_ascii_lowercase();
+            if !seen_groups_ci.insert(lower.clone()) {
                 return Err(ConfigError::Validation {
                     message: format!("place `{place_name}` lists duplicate group `{group_name}`"),
                 });
             }
 
-            if config.places.contains_key(group_name) {
+            if let Some(prev_group) = seen_all_groups_ci.get(&lower)
+                && prev_group != group_name
+            {
                 return Err(ConfigError::Validation {
                     message: format!(
-                        "group `{group_name}` collides with place `{group_name}` (place and group names share the `@<name>` alias namespace)"
+                        "group `{group_name}` collides case-insensitively with group `{prev_group}`"
+                    ),
+                });
+            }
+            seen_all_groups_ci
+                .entry(lower.clone())
+                .or_insert_with(|| group_name.clone());
+
+            if let Some(colliding_place) = seen_places_ci.get(&lower) {
+                return Err(ConfigError::Validation {
+                    message: format!(
+                        "group `{group_name}` collides with place `{colliding_place}` (place and group names share the case-insensitive `@<name>` alias namespace)"
                     ),
                 });
             }
@@ -154,7 +184,10 @@ fn validate_scope_name(kind: &str, name: &str) -> Result<(), ConfigError> {
         });
     }
 
-    if constants::RESERVED_SCOPE_NAMES.contains(&name) {
+    if constants::RESERVED_SCOPE_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    {
         return Err(ConfigError::Validation {
             message: format!("{kind} name `{name}` is reserved"),
         });

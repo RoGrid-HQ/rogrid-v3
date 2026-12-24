@@ -80,7 +80,7 @@ impl Feature for EntrypointsFeature {
                             begin: first_pos,
                             end: first_pos,
                         },
-                        replacement: "return function(): () ".to_string(),
+                        replacement: "return function(...: unknown): () ".to_string(),
                     },
                 );
                 let suffix = if module.source.ends_with('\n') {
@@ -97,9 +97,9 @@ impl Feature for EntrypointsFeature {
                 );
             } else {
                 let replacement = if module.source.is_empty() || module.source.ends_with('\n') {
-                    "return function(): () end\n"
+                    "return function(...: unknown): () end\n"
                 } else {
-                    "\nreturn function(): () end\n"
+                    "\nreturn function(...: unknown): () end\n"
                 };
                 emit_plan.add_source_edit(
                     module.relative_path.clone(),
