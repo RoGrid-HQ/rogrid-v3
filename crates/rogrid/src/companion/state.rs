@@ -110,6 +110,9 @@ pub struct SchemaResponse {
     pub project: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    pub compile_status: String,
+    pub stale: bool,
+    pub error_count: usize,
     pub endpoints: Vec<EndpointSchema>,
     pub states: Vec<StateSchema>,
 }
@@ -304,6 +307,9 @@ impl CompanionState {
         SchemaResponse {
             project: inner.project_name.clone(),
             place: place.map(ToString::to_string),
+            compile_status: inner.compile.status.clone(),
+            stale: inner.compile.error_count > 0,
+            error_count: inner.compile.error_count,
             endpoints: filtered.endpoints,
             states: filtered.states,
         }
