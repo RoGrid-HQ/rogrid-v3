@@ -58,6 +58,7 @@ local INSTANCE_TAG = newproxy(false)
 
 local function makeInstance(className, name)
 	local children = {}
+	local propSignals = {}
 	local props = {
 		ClassName = className,
 		Name = name or className,
@@ -71,6 +72,15 @@ local function makeInstance(className, name)
 			if key == "IsA" then
 				return function(_s, query)
 					return isA(props.ClassName, query)
+				end
+			elseif key == "GetPropertyChangedSignal" then
+				return function(_s, propName)
+					local sig = propSignals[propName]
+					if sig == nil then
+						sig = createSignal()
+						propSignals[propName] = sig
+					end
+					return sig
 				end
 			elseif key == "FindFirstChild" then
 				return function(_s, childName)
@@ -131,7 +141,14 @@ local function makeInstance(className, name)
 					end
 				end
 			else
+				local prev = props[key]
 				props[key] = value
+				if prev ~= value then
+					local sig = propSignals[key]
+					if sig ~= nil then
+						sig:_fire()
+					end
+				end
 			end
 		end,
 	}

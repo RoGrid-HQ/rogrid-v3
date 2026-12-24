@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use rogrid_luau::{AstType, ExportedCall, Expr, MemberCall, Span, TableItem};
+use rogrid_luau::{ExportedCall, Expr, MemberCall, Span, TableItem};
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{
@@ -77,15 +77,6 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         project.add_active_realm(file.source.scope.clone(), Realm::Shared);
     }
 
-    // Index binding annotations captured on top-level `MemberCall`s (covering both
-    // `local x: T = State.dict(...)` and `State.dict(...) :: T`).
-    let member_annotations: HashMap<Span, &AstType> = file
-        .ast
-        .member_calls
-        .iter()
-        .filter_map(|call| call.binding_annotation.as_ref().map(|ann| (call.span, ann)))
-        .collect();
-
     let mut decls = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut exported_spans = HashSet::new();
@@ -155,11 +146,9 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
             continue;
         }
 
-        let binding_annotation = member_annotations.get(&call.span).copied();
         if let Some(decl) = extract_state_decl(
             call,
             kind,
-            binding_annotation,
             &file.source.relative_path,
             &file.source.scope,
             diagnostics,
@@ -223,16 +212,6 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
                     );
                 }
             }
-            constants::STATE_METHOD_SHOW | constants::STATE_METHOD_HIDE => {
-                validate_visibility_call(
-                    call,
-                    file.source.realm,
-                    &file.source.relative_path,
-                    2,
-                    3,
-                    diagnostics,
-                );
-            }
             constants::STATE_METHOD_WATCH => {
                 validate_watch_call(
                     call,
@@ -289,41 +268,6 @@ fn state_kind_from_method(method: &str) -> Option<StateKind> {
     }
 }
 
-fn validate_visibility_call(
-    call: &MemberCall,
-    realm: Realm,
-    file_path: &Path,
-    min_args: usize,
-    max_args: usize,
-    diagnostics: &mut Diagnostics,
-) {
-    if realm != Realm::Server {
-        diagnostics.error(
-            constants::DIAG_STATE_INVALID_REALM,
-            format!(
-                "`State.{}` can only be called in `server` modules (found in `{realm}`)",
-                call.method
-            ),
-            Some(file_path.to_path_buf()),
-            Some(call.span),
-        );
-        return;
-    }
-
-    if call.args.len() < min_args || call.args.len() > max_args {
-        diagnostics.error(
-            constants::DIAG_STATE_INVALID_CALL,
-            format!(
-                "`State.{}` expects {min_args} or {max_args} arguments, found {}",
-                call.method,
-                call.args.len()
-            ),
-            Some(file_path.to_path_buf()),
-            Some(call.span),
-        );
-    }
-}
-
 fn validate_watch_call(
     call: &MemberCall,
     realm: Realm,
@@ -360,19 +304,18 @@ fn validate_watch_call(
 fn extract_state_decl(
     call: &ExportedCall,
     kind: StateKind,
-    binding_annotation: Option<&AstType>,
     file_path: &Path,
     scope: &Scope,
     diagnostics: &mut Diagnostics,
 ) -> Option<StateDeclIr> {
-    let (opts_arg, initial_arg) = match call.args.as_slice() {
-        [initial_arg] => (None, initial_arg),
-        [opts_arg, initial_arg] => (Some(opts_arg), initial_arg),
+    let (initial_arg, opts_arg) = match call.args.as_slice() {
+        [initial_arg] => (initial_arg, None),
+        [initial_arg, opts_arg] => (initial_arg, Some(opts_arg)),
         _ => {
             diagnostics.error(
                 constants::DIAG_STATE_INVALID_CALL,
                 format!(
-                    "`State.{}` expects `(initial)` or `(options, initial)`",
+                    "`State.{}` expects `(initial)` or `(initial, options)`",
                     call.method
                 ),
                 Some(file_path.to_path_buf()),
@@ -384,7 +327,6 @@ fn extract_state_decl(
 
     let name = call.export_name.clone();
     let visibility = parse_visibility_options(kind, opts_arg, file_path, diagnostics);
-    let binding_annotation = binding_annotation.map(lower_ast_type);
 
     let (nullable, initial_type) = match kind {
         StateKind::Global => {
@@ -397,50 +339,26 @@ fn extract_state_decl(
                 );
                 return None;
             }
-            let ty = if binding_annotation.is_some() {
-                None
-            } else {
-                Some(infer_type_from_expr(
-                    initial_arg,
-                    file_path,
-                    &name,
-                    None,
-                    diagnostics,
-                )?)
-            };
+            let ty = infer_type_from_expr(initial_arg, file_path, &name, None, diagnostics)?;
             (false, ty)
         }
         StateKind::Player => match initial_arg.unwrap_group() {
             Expr::TypeAssertion { expr, ty, .. } if expr.is_nil_literal() => {
-                (true, Some(lower_ast_type(ty)))
+                (true, lower_ast_type(ty))
             }
             Expr::Nil { span } => {
-                if binding_annotation.is_some() {
-                    (true, None)
-                } else {
-                    diagnostics.error(
-                        constants::DIAG_STATE_UNSUPPORTED_TYPE,
-                        format!(
-                            "nullable player state `{name}` must specify a type (for example `nil :: Save?`)"
-                        ),
-                        Some(file_path.to_path_buf()),
-                        Some(*span),
-                    );
-                    return None;
-                }
+                diagnostics.error(
+                    constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                    format!(
+                        "nullable player state `{name}` must specify a type (for example `nil :: Save?`)"
+                    ),
+                    Some(file_path.to_path_buf()),
+                    Some(*span),
+                );
+                return None;
             }
             _ => {
-                let ty = if binding_annotation.is_some() {
-                    None
-                } else {
-                    Some(infer_type_from_expr(
-                        initial_arg,
-                        file_path,
-                        &name,
-                        None,
-                        diagnostics,
-                    )?)
-                };
+                let ty = infer_type_from_expr(initial_arg, file_path, &name, None, diagnostics)?;
                 (false, ty)
             }
         },
@@ -448,24 +366,33 @@ fn extract_state_decl(
             if initial_arg.is_nil_literal() {
                 diagnostics.error(
                     constants::DIAG_STATE_UNSUPPORTED_TYPE,
-                    format!("dict state `{name}` cannot have a `nil` initial template"),
+                    format!(
+                        "dict state `{name}` must start with a typed dictionary (for example `{{}} :: {{ [string]: MyType }}`)"
+                    ),
                     Some(file_path.to_path_buf()),
                     Some(initial_arg.span()),
                 );
                 return None;
             }
-            let ty = if binding_annotation.is_some() {
-                None
-            } else {
-                Some(infer_type_from_expr(
-                    initial_arg,
-                    file_path,
-                    &name,
-                    None,
-                    diagnostics,
-                )?)
-            };
-            (false, ty)
+            match initial_arg.unwrap_group() {
+                Expr::TypeAssertion { ty, .. } => (false, lower_ast_type(ty)),
+                Expr::Table { items, span } if items.is_empty() => {
+                    diagnostics.error(
+                        constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                        format!(
+                            "dict state `{name}` needs a dictionary type assertion (for example `State.dict({{}} :: {{ [string]: MyType }})` or `State.dict({{}} :: {{ [Team]: MyType }})`)"
+                        ),
+                        Some(file_path.to_path_buf()),
+                        Some(*span),
+                    );
+                    return None;
+                }
+                _ => {
+                    let ty =
+                        infer_type_from_expr(initial_arg, file_path, &name, None, diagnostics)?;
+                    (false, ty)
+                }
+            }
         }
     };
 
@@ -474,7 +401,6 @@ fn extract_state_decl(
         kind,
         visibility,
         nullable,
-        binding_annotation,
         initial_type,
         resolved: None,
         source_module: file_path.to_path_buf(),

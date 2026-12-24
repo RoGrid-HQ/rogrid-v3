@@ -245,30 +245,41 @@ fn lune_executes_state_replication_visibility_neutral_and_cleanup() {
         "[project]\nname = \"lune-state\"\n",
     );
     write_file(
+        &dir.path().join("src/server/Rewards.luau"),
+        r#"--!strict
+return {
+	grant = function(items: { string }, item: string)
+		table.insert(items, item)
+	end,
+}
+"#,
+    );
+    write_file(
         &dir.path().join("src/server/GameState.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
+local Rewards = require("./Rewards")
 
 local match = State.global({
 	phase = "lobby",
 	round = 1,
 })
 
-local intel = State.global({ private = true }, {
+local intel = State.global({
 	code = "red-secret",
-})
+}, { private = true })
 
 local wallet = State.player({
 	coins = 100,
+	items = {} :: { string },
 })
 
-local badges = State.player({ public = true }, {
+local badges = State.player({
 	stars = 0,
-})
+}, { public = true })
 
-local plots = State.dict({ public = true }, {
-	owner = "",
-})
+local plots = State.dict({} :: { [string]: { owner: string, level: number } }, { public = true })
+local secretDict = State.dict({} :: { [string]: { note: string } })
 
 return {
 	match = match,
@@ -276,8 +287,10 @@ return {
 	wallet = wallet,
 	badges = badges,
 	plots = plots,
-	show = State.show,
-	hide = State.hide,
+	secretDict = secretDict,
+	grantItem = function(player: Player, item: string)
+		Rewards.grant(wallet.edit(player).items, item)
+	end,
 }
 "#,
     );
@@ -318,52 +331,119 @@ assert(table.isfrozen(aliceState.match), "client state tables must be frozen")
 assert(aliceState.wallet.coins == 100 and bobState.wallet.coins == 100)
 assert(aliceState.intel == nil and bobState.intel == nil, "private global hidden initially")
 
--- 1. Private player state mutation only updates that player.
-serverGame.wallet[alice].coins -= 25
-serverGame.match.round = 2
+-- 1. Reads return frozen real tables; writing outside `.edit()` throws loudly.
+local frozenWallet = serverGame.wallet.get(alice)
+assert(table.isfrozen(frozenWallet), "server .get() must return a frozen table")
+local okBadMut = pcall(function()
+	(frozenWallet :: any).coins = 999
+end)
+assert(not okBadMut, "mutating a frozen .get() table must fail loudly")
+
+-- Private player state mutation & cross-module helper `table.insert` only updates that player.
+local draft = serverGame.wallet.edit(alice)
+draft.coins -= 25
+serverGame.grantItem(alice, "Sword")
+serverGame.match.edit().round = 2
 world.stepHeartbeat()
 
 assert(aliceState.wallet.coins == 75)
+assert(#aliceState.wallet.items == 1 and aliceState.wallet.items[1] == "Sword")
 assert(bobState.wallet.coins == 100)
 assert(aliceState.match.round == 2 and bobState.match.round == 2)
 
--- 2. Team visibility + `player.Neutral` guard.
-serverGame.show(serverGame.intel, redTeam)
-world.stepHeartbeat()
+-- Stale draft held past Heartbeat is frozen and rejects further writes loudly!
+assert(table.isfrozen(draft), "draft must freeze after Heartbeat flush")
+local okStaleMut = pcall(function()
+	draft.coins = 1
+end)
+assert(not okStaleMut, "mutating a stale draft after Heartbeat must fail loudly")
 
+-- Passing a shallow-frozen table to `.set()` and calling `.edit()` same frame thaws nested tables too.
+local frozenNested = table.freeze({ "Shield" })
+serverGame.wallet.set(alice, { coins = 80, items = frozenNested })
+table.insert(serverGame.wallet.edit(alice).items, "Bow")
+world.stepHeartbeat()
+assert(aliceState.wallet.coins == 80 and #aliceState.wallet.items == 2 and aliceState.wallet.items[2] == "Bow")
+
+-- 2. Team visibility + `player.Neutral` guard + explicit player-over-team precedence.
+serverGame.intel.show(redTeam)
+world.stepHeartbeat()
 assert(aliceState.intel ~= nil and aliceState.intel.code == "red-secret")
 assert(bobState.intel == nil)
 
+-- Explicit player hide overrides team show!
+serverGame.intel.hide(alice)
+world.stepHeartbeat()
+assert(aliceState.intel == nil, "explicit player hide must override team show")
+
+-- Explicit player show overrides back, then Neutral revokes team-only visibility.
+serverGame.intel.show(alice)
+world.stepHeartbeat()
+assert(aliceState.intel ~= nil and aliceState.intel.code == "red-secret")
+
+serverGame.intel.hide(alice)
+serverGame.intel.hide(redTeam)
+world.stepHeartbeat()
+serverGame.intel.show(redTeam)
+-- Re-show alice via team only (clear explicit override by showing redTeam on a fresh key or check neutral):
+serverGame.secretDict.set("k1", { note = "team-only" })
+serverGame.secretDict.show("k1", redTeam)
+world.stepHeartbeat()
+assert(aliceState.secretDict["k1"] ~= nil and aliceState.secretDict["k1"].note == "team-only")
+
 -- Flip Alice to Neutral while keeping `alice.Team == redTeam` (Roblox quirk):
--- Alice must immediately lose access to Red's private state.
+-- Alice must immediately lose access to Red's team-only state via GetPropertyChangedSignal.
 alice.Neutral = true
 world.stepHeartbeat()
-assert(aliceState.intel == nil, "neutral player must not see team-private state")
+assert(aliceState.secretDict["k1"] == nil, "neutral player must not see team-private state")
 
--- 3. Dict create, per-key hide, and delete.
-serverGame.plots["p1"] = { owner = "Alice" }
-serverGame.hide(serverGame.plots, "p1", bob)
+-- 3. Dict create, `pairs(dict.all())`, per-key hide, edit, same-frame remove+set ACL reset, and delete.
+serverGame.plots.set("p1", { owner = "Alice", level = 1 })
+serverGame.plots.edit("p1").level = 2
+serverGame.plots.hide("p1", bob)
+local seenPlotCount = 0
+for k, v in pairs(serverGame.plots.all()) do
+	assert(k == "p1" and v.level == 2)
+	seenPlotCount += 1
+end
+assert(seenPlotCount == 1, "pairs(dict.all()) must iterate natively")
 world.stepHeartbeat()
 
-assert(aliceState.plots["p1"] ~= nil and aliceState.plots["p1"].owner == "Alice")
+assert(aliceState.plots["p1"] ~= nil and aliceState.plots["p1"].owner == "Alice" and aliceState.plots["p1"].level == 2)
 assert(bobState.plots["p1"] == nil, "hidden dict key must not replicate to Bob")
 
-serverGame.plots["p1"] = nil
+-- Same-frame remove + set on private dict must NOT leak access to previous viewers!
+serverGame.secretDict.set("k2", { note = "old-secret" })
+serverGame.secretDict.show("k2", alice)
+world.stepHeartbeat()
+assert(aliceState.secretDict["k2"] ~= nil and aliceState.secretDict["k2"].note == "old-secret")
+
+serverGame.secretDict.remove("k2")
+serverGame.secretDict.set("k2", { note = "new-secret" })
+world.stepHeartbeat()
+assert(aliceState.secretDict["k2"] == nil, "same-frame remove+set must revoke previous viewers")
+
+serverGame.plots.remove("p1")
 world.stepHeartbeat()
 assert(aliceState.plots["p1"] == nil)
 
 -- 4. PlayerRemoving keeps server row alive synchronously for DataStore save hooks,
---    clears it on deferred flush, and removes leaving player from other clients' public state.
-serverGame.badges[bob].stars = 7
+--    clears it on deferred flush, ignores late writes for departed players,
+--    and removes leaving player from other clients' public state.
+serverGame.badges.edit(bob).stars = 7
 world.stepHeartbeat()
 assert(aliceState.badges[bob] ~= nil and aliceState.badges[bob].stars == 7)
 
 world.removePlayer(bob)
-assert(serverGame.wallet[bob] ~= nil and serverGame.wallet[bob].coins == 100, "wallet must remain readable during synchronous PlayerRemoving")
+assert(serverGame.wallet.get(bob) ~= nil and serverGame.wallet.get(bob).coins == 100, "wallet must remain readable during synchronous PlayerRemoving")
 assert(aliceState.badges[bob] == nil, "client removes leaving player from public player state")
 
 world.flushDeferred()
-assert(serverGame.wallet[bob] == nil, "wallet cleared after deferred cleanup")
+assert(serverGame.wallet.get(bob) == nil, "wallet cleared after deferred cleanup")
+
+-- Late write to departed player must be ignored (no memory leak).
+serverGame.wallet.set(bob, { coins = 999, items = {} })
+assert(serverGame.wallet.get(bob) == nil, "departed player write must not leak a row")
 "#,
     );
 }
@@ -389,10 +469,10 @@ local Hud = require("@net/client/Hud")
 local wallet = State.player({ coins = 100 })
 
 local buy = Net.remote(function(player: Player, cost: number): boolean
-	if wallet[player].coins < cost then
+	if wallet.get(player).coins < cost then
 		return false
 	end
-	wallet[player].coins -= cost
+	wallet.edit(player).coins -= cost
 	Hud.onBought.fire(player, cost)
 	return true
 end)
@@ -487,7 +567,7 @@ local State = require("@rogrid/state")
 
 local match = State.global({ round = 1 })
 local wallet = State.player({ coins = 100 })
-local badges = State.player({ public = true }, { stars = 0 })
+local badges = State.player({ stars = 0 }, { public = true })
 
 return {
 	match = match,
@@ -554,14 +634,14 @@ assert(cleanups == 1, "expected cleanup before re-run")
 assert(lastText == "R1:100")
 
 -- Mutate BOTH `match` and `wallet` in the same Heartbeat -> still runs ONCE with both new values!
-serverGame.match.round = 2
-serverGame.wallet[alice].coins = 250
+serverGame.match.edit().round = 2
+serverGame.wallet.edit(alice).coins = 250
 world.stepHeartbeat()
 assert(hudRuns == 3, "expected single atomic run on multi-store batch, got " .. tostring(hudRuns))
 assert(lastText == "R2:250")
 
 -- Mutate an UNRELATED store (`badges`) -> `hudConn` must NOT re-run!
-serverGame.badges[bob].stars = 5
+serverGame.badges.edit(bob).stars = 5
 world.stepHeartbeat()
 assert(hudRuns == 3, "unrelated store update must not re-run watcher")
 
@@ -595,14 +675,14 @@ local brokenConn = aliceRuntime.watch(function()
 end)
 
 shouldFail = true
-serverGame.wallet[alice].coins = 300
+serverGame.wallet.edit(alice).coins = 300
 world.stepHeartbeat()
 assert(#world.spawnedErrors == 1, "expected broken watcher error to be reported")
 assert(brokenConn.Connected == true)
 assert(hudRuns == 4 and lastText == "R2:300", "sibling watcher must still update after another watcher errors")
 
 shouldFail = false
-serverGame.wallet[alice].coins = 350
+serverGame.wallet.edit(alice).coins = 350
 world.stepHeartbeat()
 assert(recoveredCoins == 350, "watcher must keep subscriptions and recover after a transient error")
 assert(hudRuns == 5 and lastText == "R2:350")
@@ -613,7 +693,7 @@ hudConn:Disconnect()
 assert(hudConn.Connected == false)
 assert(cleanups == 5, "Disconnect must run final cleanup")
 
-serverGame.wallet[alice].coins = 999
+serverGame.wallet.edit(alice).coins = 999
 world.stepHeartbeat()
 assert(hudRuns == 5, "disconnected watcher must never re-run")
 "#,
@@ -726,8 +806,8 @@ return {
         r#"--!strict
 local Trace = require("@shared/Trace")
 local Game = require("./Game")
-Trace.push("main:root:round=" .. tostring(Game.match.round))
-Game.match.round = 2
+Trace.push("main:root:round=" .. tostring(Game.match.get().round))
+Game.match.edit().round = 2
 "#,
     );
     write_file(
@@ -754,7 +834,7 @@ error("isolated alpha boom")
         r#"--!strict
 local Trace = require("@shared/Trace")
 local Game = require("@server/Game")
-Trace.push("main:arena:round=" .. tostring(Game.match.round))
+Trace.push("main:arena:round=" .. tostring(Game.match.get().round))
 "#,
     );
     write_file(

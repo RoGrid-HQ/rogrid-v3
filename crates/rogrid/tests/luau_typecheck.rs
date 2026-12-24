@@ -179,21 +179,56 @@ return {}
 "#,
     );
     write_file(
+        &dir.path().join("src/server/Rewards.luau"),
+        r#"--!strict
+local function grant(items: { string }, item: string)
+	table.insert(items, item)
+end
+
+return {
+	grant = grant,
+}
+"#,
+    );
+    write_file(
         &dir.path().join("src/server/Match.luau"),
         r#"--!strict
 local State = require("@rogrid/state")
+local Rewards = require("./Rewards")
 
-local match = State.global({ round = 1, map = "Dunes" })
-local intel = State.global({ private = true }, { code = "alpha" })
-local wallet = State.player({ coins = 100 })
-local badges = State.player({ public = true }, { stars = 0 })
+export type Save = { level: number, coins: number }
+export type Score = { points: number }
 
-local function nextRound(player: Player)
-	match.round += 1
-	wallet[player].coins += 10
-	badges[player].stars += 1
-	State.show(intel, player)
-	State.hide(intel, player)
+local match = State.global({ round = 1, map = "Dunes", tags = {} :: { string } })
+local intel = State.global({ code = "alpha" }, { private = true })
+local wallet = State.player({ coins = 100, items = {} :: { string } })
+local badges = State.player({ stars = 0 }, { public = true })
+local save = State.player(nil :: Save?)
+local scores = State.dict({} :: { [Team]: Score }, { public = true })
+local plots = State.dict({} :: { [string]: { level: number } })
+local slots = State.dict({} :: { [number]: { item: string } })
+
+local function nextRound(player: Player, team: Team?)
+	match.edit().round += 1
+	wallet.edit(player).coins += 10
+	Rewards.grant(wallet.edit(player).items, "Medal")
+	badges.edit(player).stars += 1
+	save.set(player, { level = 2, coins = wallet.get(player).coins })
+	intel.show(player)
+	intel.hide(player)
+	plots.set("A", { level = 1 })
+	plots.edit("A").level += 1
+	plots.show("A", player)
+	plots.remove("A")
+	slots.set(1, { item = "Sword" })
+	if team then
+		scores.set(team, { points = 1 })
+		scores.edit(team).points += 1
+		for k, s in scores.all() do
+			local _name: string = k.Name
+			local _pts: number = s.points
+		end
+	end
 end
 
 return {
@@ -201,6 +236,10 @@ return {
 	intel = intel,
 	wallet = wallet,
 	badges = badges,
+	save = save,
+	scores = scores,
+	plots = plots,
+	slots = slots,
 	nextRound = nextRound,
 }
 "#,
@@ -222,10 +261,10 @@ local function underCap(_player: Player, order: Types.Order): boolean
 end
 
 local buy = Net.remote({ check = isPositive }, function(player: Player, order: Types.Order): boolean
-	if Match.wallet[player].coins < order.qty then
+	if Match.wallet.get(player).coins < order.qty then
 		return false
 	end
-	Match.wallet[player].coins -= order.qty
+	Match.wallet.edit(player).coins -= order.qty
 	Hud.onBought.fire(player, order.item, order.qty)
 	Hud.onBought.fireAll(order.item, order.qty)
 	Hud.onBought.fireExcept(player, order.item, order.qty)
@@ -235,7 +274,7 @@ end)
 local bulkBuy = Net.remote(
 	{ check = { isPositive, underCap } },
 	function(player: Player, order: Types.Order): boolean
-		Match.wallet[player].coins -= order.qty
+		Match.wallet.edit(player).coins -= order.qty
 		return true
 	end
 )
@@ -283,6 +322,13 @@ local function mount(): State.WatchConnection
 		if Match.match and Match.wallet then
 			local _round: number = Match.match.round
 			local _coins: number = Match.wallet.coins
+			local _hasTag = table.find(Match.match.tags, "vip")
+			if Match.scores then
+				for team, score in pairs(Match.scores) do
+					local _t: Team = team
+					local _p: number = score.points
+				end
+			end
 			local _ok: boolean = Shop.buy({ item = "Potion", qty = 1 })
 			local _bulk: boolean = Shop.bulkBuy({ item = "Arrow", qty = 5 })
 			Shop.ping(Vector3.new(1, 2, 3))
@@ -314,7 +360,7 @@ local Players = game:GetService("Players")
 local Match = require("./Match")
 
 local function onPlayer(player: Player)
-	Match.nextRound(player)
+	Match.nextRound(player, player.Team)
 end
 
 if #Players:GetPlayers() < 0 then
