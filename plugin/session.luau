@@ -105,18 +105,18 @@ function Session.create(options: SessionOptions): SessionHandle
 		end
 
 		local created, err = Transport.connectWebSocket(state.host, state.port, {
-			onOpen = function()
+			onOpen = function(socket: Transport.SocketHandle)
 				if not alive or connectionGen ~= gen then
+					socket.close()
 					return
 				end
+				activeSocket = socket
 				connectingInFlight = false
 				state.status = "connected"
 				state.identity = Studio.readIdentity()
 				state.lastError = nil
 				Settings.setActive(plugin, true)
-				if activeSocket then
-					activeSocket.send(Transport.buildIdentityPayload("hello", state.identity))
-				end
+				socket.send(Transport.buildIdentityPayload("hello", state.identity))
 				notify()
 			end,
 			onMessage = function(msg: Transport.ServerMessage)
@@ -198,10 +198,21 @@ function Session.create(options: SessionOptions): SessionHandle
 				end
 				local nextIdentity = Studio.readIdentity()
 				local socket = activeSocket
-				if socket and identityChanged(state.identity, nextIdentity) then
-					state.identity = nextIdentity
-					socket.send(Transport.buildIdentityPayload("identity", nextIdentity))
-					notify()
+				if socket then
+					local sent: boolean
+					if identityChanged(state.identity, nextIdentity) then
+						state.identity = nextIdentity
+						sent = socket.send(Transport.buildIdentityPayload("identity", nextIdentity))
+						notify()
+					else
+						sent = socket.send({ type = "ping" })
+					end
+					if not sent and activeSocket == socket then
+						closeSocket()
+						state.status = "disconnected"
+						state.server = nil
+						notify()
+					end
 				end
 			elseif
 				shouldAutoReconnect()
