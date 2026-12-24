@@ -1,32 +1,4 @@
-use std::fmt::Write as _;
-
-use crate::constants;
-
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
-/// Generates a cryptographically random hex session token using the OS CSPRNG.
-pub fn generate_session_token() -> Result<String, String> {
-    let mut bytes = [0u8; constants::COMPANION_TOKEN_BYTES];
-    getrandom::fill(&mut bytes).map_err(|err| format!("failed to read OS randomness: {err}"))?;
-
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(hex, "{b:02x}");
-    }
-    Ok(hex)
-}
-
-/// Constant-time byte slice comparison for bearer tokens.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` header value for a client `Sec-WebSocket-Key`.
 pub fn ws_accept_key(client_key: &str) -> String {
@@ -130,14 +102,5 @@ mod tests {
             ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
-    }
-
-    #[test]
-    fn generates_unique_hex_tokens() {
-        let a = generate_session_token().unwrap();
-        let b = generate_session_token().unwrap();
-        assert_eq!(a.len(), constants::COMPANION_TOKEN_BYTES * 2);
-        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
     }
 }

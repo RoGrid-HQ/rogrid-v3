@@ -11,7 +11,6 @@ use crate::constants;
 pub struct CompanionLockfile {
     pub protocol_version: u32,
     pub port: u16,
-    pub token: String,
     pub pid: u32,
     pub project: String,
     pub places: Vec<String>,
@@ -42,11 +41,11 @@ impl CompanionLockfile {
         serde_json::from_str(&raw).ok()
     }
 
-    /// Removes `path` only if its contents still belong to this exact `(pid, token)` server.
+    /// Removes `path` only if its contents still belong to this exact `(pid, port)` server.
     pub fn remove_if_owned(&self, path: &Path) {
         if let Some(existing) = Self::read_from(path)
             && existing.pid == self.pid
-            && existing.token == self.token
+            && existing.port == self.port
         {
             let _ = fs::remove_file(path);
         }

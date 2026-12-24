@@ -17,7 +17,6 @@ pub enum CompanionClientError {
 
 pub struct CompanionClient {
     port: u16,
-    token: String,
 }
 
 impl CompanionClient {
@@ -25,10 +24,7 @@ impl CompanionClient {
         let lock_path = CompanionLockfile::path_for_project(project_root);
         let lock =
             CompanionLockfile::read_from(&lock_path).ok_or(CompanionClientError::NotRunning)?;
-        Ok(Self {
-            port: lock.port,
-            token: lock.token,
-        })
+        Ok(Self { port: lock.port })
     }
 
     pub fn fetch_status(&self) -> Result<StatusResponse, CompanionClientError> {
@@ -57,9 +53,8 @@ impl CompanionClient {
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: 127.0.0.1:{}\r\n\
-             Authorization: Bearer {}\r\n\
              Connection: close\r\n\r\n",
-            self.port, self.token
+            self.port
         );
         stream
             .write_all(req.as_bytes())
