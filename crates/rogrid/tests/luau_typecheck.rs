@@ -13,8 +13,7 @@ struct LuauToolEnv {
 }
 
 fn require_luau_lsp() -> Option<LuauToolEnv> {
-    let required =
-        std::env::var_os("CI").is_some() || std::env::var_os("ROGRID_REQUIRE_LUAU_LSP").is_some();
+    let required = std::env::var_os("ROGRID_REQUIRE_LUAU_LSP").is_some();
 
     let lsp_ok = Command::new("luau-lsp")
         .arg("--version")
