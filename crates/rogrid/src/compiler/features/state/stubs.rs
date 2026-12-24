@@ -58,10 +58,14 @@ fn rogrid_state_types_decl() -> String {
 			end
 			return types.unionof(table.unpack(comps))
 		end
-		if not t:is("table") or t:indexer() ~= nil then
+		if not t:is("table") then
 			return t
 		end
 		local out = types.newtable()
+		local idx = t:indexer()
+		if idx ~= nil then
+			out:setindexer(idx.index, ro(idx.readresult))
+		end
 		for key, prop in t:properties() do
 			if prop.read then
 				out:setreadproperty(key, ro(prop.read))
@@ -96,7 +100,7 @@ export type PublicOptions = {{
 	read {public}: boolean?,
 }}
 
-export type ViewerTarget = Player | {{ Player }} | Team
+export type ViewerTarget = Player | {{ Player }}
 export type DictKey = string | number | Team
 
 export type Global<T> = {{
@@ -105,6 +109,7 @@ export type Global<T> = {{
 	read set: (value: T) -> (),
 	read show: (target: ViewerTarget) -> (),
 	read hide: (target: ViewerTarget) -> (),
+	read viewers: () -> {{ Player }},
 }}
 
 export type PlayerState<T> = {{
@@ -123,6 +128,7 @@ export type Dict<K, V> = {{
 	read all: () -> {{ [K]: ReadOnly<V> }},
 	read show: (key: K, target: ViewerTarget) -> (),
 	read hide: (key: K, target: ViewerTarget) -> (),
+	read viewers: (key: K) -> {{ Player }},
 }}
 
 export type WatchConnection = {{

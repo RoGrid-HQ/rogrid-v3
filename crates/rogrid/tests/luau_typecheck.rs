@@ -201,7 +201,11 @@ export type Score = { points: number }
 
 local match = State.global({ round = 1, map = "Dunes", tags = {} :: { string } })
 local intel = State.global({ code = "alpha" }, { private = true })
-local wallet = State.player({ coins = 100, items = {} :: { string } })
+local wallet = State.player({
+	coins = 100,
+	items = {} :: { string },
+	bag = {} :: { { name: string, qty: number } },
+})
 local badges = State.player({ stars = 0 }, { public = true })
 local save = State.player(nil :: Save?)
 local scores = State.dict({} :: { [Team]: Score }, { public = true })
@@ -212,16 +216,27 @@ local function nextRound(player: Player, team: Team?)
 	match.edit().round += 1
 	wallet.edit(player).coins += 10
 	Rewards.grant(wallet.edit(player).items, "Medal")
+	for _, entry in wallet.get(player).bag do
+		local _itemName: string = entry.name
+		local _itemQty: number = entry.qty
+	end
 	badges.edit(player).stars += 1
 	save.set(player, { level = 2, coins = wallet.get(player).coins })
 	intel.show(player)
 	intel.hide(player)
+	local _intelViewers: { Player } = intel.viewers()
 	plots.set("A", { level = 1 })
 	plots.edit("A").level += 1
 	plots.show("A", player)
+	local _plotViewers: { Player } = plots.viewers("A")
 	plots.remove("A")
 	slots.set(1, { item = "Sword" })
 	if team then
+		intel.show(team:GetPlayers())
+		local _c1 = team.PlayerAdded:Connect(intel.show)
+		local _c2 = team.PlayerRemoved:Connect(intel.hide)
+		_c1:Disconnect()
+		_c2:Disconnect()
 		scores.set(team, { points = 1 })
 		scores.edit(team).points += 1
 		for k, s in scores.all() do
@@ -442,4 +457,34 @@ local _color: Color3 = Theme.accent
     write_file(&sm_path, &serde_json::to_string_pretty(&sourcemap).unwrap());
 
     run_luau_analyze(dir.path(), &env.defs_none, Some(&sm_path), &[".rogrid/out"]);
+
+    // 3. Negative check: ReadOnly<T> must reject mutating record fields nested inside arrays/maps.
+    write_file(
+        &dir.path().join("src/server/_BadMutation.luau"),
+        r#"--!strict
+local Match = require("./Match")
+local function bad(player: Player)
+	Match.wallet.get(player).bag[1].name = "hack"
+end
+return { bad = bad }
+"#,
+    );
+    let neg_out = Command::new("luau-lsp")
+        .current_dir(dir.path())
+        .arg("analyze")
+        .arg("--flag:LuauSolverV2=true")
+        .arg("--base-luaurc=.luaurc")
+        .arg(format!("--definitions={}", env.defs_none.display()))
+        .arg("src/server/_BadMutation.luau")
+        .output()
+        .expect("failed to execute luau-lsp for negative ReadOnly check");
+    assert!(
+        !neg_out.status.success(),
+        "expected luau-lsp to reject mutating record inside ReadOnly array"
+    );
+    let neg_stderr = String::from_utf8_lossy(&neg_out.stderr);
+    assert!(
+        neg_stderr.contains("read-only") || neg_stderr.contains("TypeError"),
+        "expected read-only type error, got:\n{neg_stderr}"
+    );
 }

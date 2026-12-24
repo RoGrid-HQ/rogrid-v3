@@ -515,7 +515,33 @@ function Harness.new(outDir)
 
 	function world.makeTeam(name)
 		local team = makeInstance("Team", name)
+		team.PlayerAdded = createSignal()
+		team.PlayerRemoved = createSignal()
+		team.GetPlayers = function(_self)
+			local list = {}
+			for _, p in playersList do
+				if not p.Neutral and p.Team == team then
+					table.insert(list, p)
+				end
+			end
+			return list
+		end
 		return team
+	end
+
+	function world.setPlayerTeam(player, newTeam)
+		local oldTeam = if player.Neutral then nil else player.Team
+		if oldTeam == newTeam then
+			return
+		end
+		player.Team = newTeam
+		player.Neutral = (newTeam == nil)
+		if oldTeam ~= nil and oldTeam.PlayerRemoved ~= nil then
+			oldTeam.PlayerRemoved:_fire(player)
+		end
+		if newTeam ~= nil and newTeam.PlayerAdded ~= nil then
+			newTeam.PlayerAdded:_fire(player)
+		end
 	end
 
 	function world.addPlayer(name, team)
