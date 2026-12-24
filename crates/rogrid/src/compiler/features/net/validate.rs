@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
-    EndpointDirection, EndpointIr, EndpointKind, NetIr, ParamIr, ResolvedSignature,
+    EndpointDirection, EndpointIr, NetIr, ParamIr, ResolvedSignature,
 };
 use crate::compiler::ir::{ModuleIr, ProjectIr};
 use crate::compiler::types::{LuauType, resolve_type};
@@ -105,7 +105,19 @@ fn validate_endpoint(
             // Validate return types.
             for ret in &ep.return_types {
                 match resolve_type(ret, module, project) {
-                    Ok(ty) => return_types.push(ty),
+                    Ok(ty) => {
+                        if let Err(reason) = ty.validate_wire_safe() {
+                            valid = false;
+                            diagnostics.error(
+                                constants::DIAG_NET_UNSUPPORTED_TYPE,
+                                format!("remote `{}` return type error: {reason}", ep.name),
+                                Some(module.relative_path.clone()),
+                                Some(ret.span()),
+                            );
+                        } else {
+                            return_types.push(ty);
+                        }
+                    }
                     Err(reason) => {
                         valid = false;
                         diagnostics.error(
@@ -118,8 +130,11 @@ fn validate_endpoint(
                 }
             }
 
+            let has_non_void_return =
+                !return_types.is_empty() && !matches!(return_types.as_slice(), [LuauType::Nil]);
+
             // Unreliable endpoints cannot yield / return values.
-            if ep.options.unreliable && ep.kind() == EndpointKind::Request {
+            if ep.options.unreliable && (has_non_void_return || ep.options.await_void) {
                 valid = false;
                 diagnostics.error(
                     constants::DIAG_NET_UNRELIABLE_REQUEST,
@@ -147,7 +162,19 @@ fn validate_endpoint(
                 );
             }
 
-            if ep.has_non_void_return() || ep.options.await_void {
+            let mut resolved_client_returns = Vec::new();
+            let mut client_return_failed = false;
+            for ret in &ep.return_types {
+                match resolve_type(ret, module, project) {
+                    Ok(ty) => resolved_client_returns.push(ty),
+                    Err(_) => client_return_failed = true,
+                }
+            }
+            let has_non_void_return = client_return_failed
+                || (!resolved_client_returns.is_empty()
+                    && !matches!(resolved_client_returns.as_slice(), [LuauType::Nil]));
+
+            if has_non_void_return || ep.options.await_void {
                 valid = false;
                 diagnostics.error(
                     constants::DIAG_NET_CLIENT_REQUEST_FORBIDDEN,
@@ -196,7 +223,18 @@ fn validate_param(
     };
 
     match resolve_type(ty_expr, module, project) {
-        Ok(ty) => Some(ty),
+        Ok(ty) => match ty.validate_wire_safe() {
+            Ok(()) => Some(ty),
+            Err(reason) => {
+                diagnostics.error(
+                    constants::DIAG_NET_UNSUPPORTED_TYPE,
+                    format!("parameter `{}` on remote `{ep_name}`: {reason}", param.name),
+                    Some(module.relative_path.clone()),
+                    Some(ty_expr.span()),
+                );
+                None
+            }
+        },
         Err(reason) => {
             diagnostics.error(
                 constants::DIAG_NET_UNSUPPORTED_TYPE,

@@ -68,6 +68,13 @@ fn resolve_state_schema(
             })?;
             match &resolved {
                 LuauType::Record(_) | LuauType::Map { .. } | LuauType::Array(_) => {
+                    resolved
+                        .validate_wire_safe()
+                        .map_err(|reason| SchemaError {
+                            code: constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                            message: format!("state `{}` value type error: {reason}", decl.name),
+                            span: expr.span(),
+                        })?;
                     Ok(ResolvedStateSchema {
                         value_type: resolved,
                         dict_key: None,
@@ -118,22 +125,31 @@ fn resolve_state_schema(
                 })?
             };
 
+            let value_span = decl
+                .binding_annotation
+                .as_ref()
+                .or(decl.initial_type.as_ref())
+                .map(|e| e.span())
+                .unwrap_or(decl.span);
+
             if decl.nullable && value_type == LuauType::Nil {
-                let span = decl
-                    .binding_annotation
-                    .as_ref()
-                    .or(decl.initial_type.as_ref())
-                    .map(|e| e.span())
-                    .unwrap_or(decl.span);
                 return Err(SchemaError {
                     code: constants::DIAG_STATE_UNSUPPORTED_TYPE,
                     message: format!(
                         "nullable player state `{}` must resolve to an optional data type (not bare `nil`)",
                         decl.name
                     ),
-                    span,
+                    span: value_span,
                 });
             }
+
+            value_type
+                .validate_wire_safe()
+                .map_err(|reason| SchemaError {
+                    code: constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                    message: format!("state `{}` value type error: {reason}", decl.name),
+                    span: value_span,
+                })?;
 
             Ok(ResolvedStateSchema {
                 value_type,
@@ -149,12 +165,30 @@ fn resolve_state_schema(
                         span: ann.span(),
                     })?;
                 match resolved {
-                    LuauType::Array(elem) => Ok(ResolvedStateSchema {
-                        value_type: *elem,
-                        dict_key: Some(LuauType::Number),
-                    }),
+                    LuauType::Array(elem) => {
+                        elem.validate_wire_safe().map_err(|reason| SchemaError {
+                            code: constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                            message: format!(
+                                "dict state `{}` value type error: {reason}",
+                                decl.name
+                            ),
+                            span: ann.span(),
+                        })?;
+                        Ok(ResolvedStateSchema {
+                            value_type: *elem,
+                            dict_key: Some(LuauType::Number),
+                        })
+                    }
                     LuauType::Map { key, value } => {
                         if matches!(*key, LuauType::String | LuauType::Number) || key.is_team() {
+                            value.validate_wire_safe().map_err(|reason| SchemaError {
+                                code: constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                                message: format!(
+                                    "dict state `{}` value type error: {reason}",
+                                    decl.name
+                                ),
+                                span: ann.span(),
+                            })?;
                             Ok(ResolvedStateSchema {
                                 value_type: *value,
                                 dict_key: Some(*key),
@@ -190,6 +224,13 @@ fn resolve_state_schema(
                     resolve_type(expr, module, project).map_err(|reason| SchemaError {
                         code: constants::DIAG_STATE_UNSUPPORTED_TYPE,
                         message: format!("state `{}` value type error: {reason}", decl.name),
+                        span: expr.span(),
+                    })?;
+                value_type
+                    .validate_wire_safe()
+                    .map_err(|reason| SchemaError {
+                        code: constants::DIAG_STATE_UNSUPPORTED_TYPE,
+                        message: format!("dict state `{}` value type error: {reason}", decl.name),
                         span: expr.span(),
                     })?;
                 Ok(ResolvedStateSchema {

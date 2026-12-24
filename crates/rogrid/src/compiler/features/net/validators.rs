@@ -213,6 +213,35 @@ impl ValidatorRegistry {
                 out.push_str("\tend\n");
                 out.push_str("\treturn true\n");
             }
+            LuauType::Roblox(RobloxType::DataType("NumberSequence")) => {
+                self.needs_finite_helper = true;
+                out.push_str("\tif typeof(v) ~= \"NumberSequence\" then return false end\n");
+                out.push_str("\tfor _, kp in (v :: NumberSequence).Keypoints do\n");
+                out.push_str(
+                    "\t\tif not (_isFinite(kp.Time) and _isFinite(kp.Value) and _isFinite(kp.Envelope)) then return false end\n",
+                );
+                out.push_str("\tend\n");
+                out.push_str("\treturn true\n");
+            }
+            LuauType::Roblox(RobloxType::DataType("ColorSequence")) => {
+                self.needs_finite_helper = true;
+                out.push_str("\tif typeof(v) ~= \"ColorSequence\" then return false end\n");
+                out.push_str("\tfor _, kp in (v :: ColorSequence).Keypoints do\n");
+                out.push_str("\t\tlocal c = kp.Value\n");
+                out.push_str(
+                    "\t\tif not (_isFinite(kp.Time) and _isFinite(c.R) and _isFinite(c.G) and _isFinite(c.B)) then return false end\n",
+                );
+                out.push_str("\tend\n");
+                out.push_str("\treturn true\n");
+            }
+            LuauType::Roblox(RobloxType::DataType("PhysicalProperties")) => {
+                self.needs_finite_helper = true;
+                out.push_str("\tif typeof(v) ~= \"PhysicalProperties\" then return false end\n");
+                out.push_str("\tlocal x = v :: PhysicalProperties\n");
+                out.push_str(
+                    "\treturn _isFinite(x.Density) and _isFinite(x.Friction) and _isFinite(x.Elasticity) and _isFinite(x.FrictionWeight) and _isFinite(x.ElasticityWeight)\n",
+                );
+            }
             LuauType::Array(elem) => {
                 self.needs_finite_helper = true;
                 out.push_str("\tif typeof(v) ~= \"table\" then return false end\n");
@@ -291,6 +320,9 @@ fn needs_finite_datatype_helper(dt: &str) -> bool {
             | "Rect"
             | "Ray"
             | "NumberRange"
+            | "NumberSequence"
+            | "ColorSequence"
+            | "PhysicalProperties"
             | "Region3"
     )
 }

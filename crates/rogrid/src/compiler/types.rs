@@ -140,6 +140,54 @@ impl LuauType {
         }
     }
 
+    /// Returns `true` if this type can serve as a dictionary key over Roblox remotes.
+    /// Roblox `RemoteEvent`/`RemoteFunction` serialization only preserves string keys
+    /// in dictionary tables (dense arrays `{ T }` are represented as `LuauType::Array`).
+    pub fn is_wire_safe_map_key(&self) -> bool {
+        match self {
+            Self::String | Self::LiteralString(_) => true,
+            Self::Union(items) => !items.is_empty() && items.iter().all(Self::is_wire_safe_map_key),
+            _ => false,
+        }
+    }
+
+    /// Validates that a resolved type can be faithfully round-tripped over Roblox remotes
+    /// without silent key stringification or key loss.
+    pub fn validate_wire_safe(&self) -> Result<(), String> {
+        match self {
+            Self::String
+            | Self::Number
+            | Self::Boolean
+            | Self::Nil
+            | Self::Roblox(_)
+            | Self::LiteralString(_)
+            | Self::LiteralBool(_) => Ok(()),
+            Self::Optional(inner) | Self::Array(inner) => inner.validate_wire_safe(),
+            Self::Union(items) => {
+                for item in items {
+                    item.validate_wire_safe()?;
+                }
+                Ok(())
+            }
+            Self::Record(fields) => {
+                for (_, ty) in fields {
+                    ty.validate_wire_safe()?;
+                }
+                Ok(())
+            }
+            Self::Map { key, value } => {
+                if !key.is_wire_safe_map_key() {
+                    let k = key.to_luau_type();
+                    let v = value.to_luau_type();
+                    return Err(format!(
+                        "map key type `{k}` cannot be sent over Roblox remotes (Roblox only preserves string keys in dictionary tables; use `{{ [string]: {v} }}` or a list of `{{ key: {k}, value: {v} }}` entries instead)"
+                    ));
+                }
+                value.validate_wire_safe()
+            }
+        }
+    }
+
     /// Renders a valid `--!strict` Luau type expression.
     pub fn to_luau_type(&self) -> String {
         self.render_luau_type(false)

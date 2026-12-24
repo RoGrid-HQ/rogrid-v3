@@ -55,6 +55,10 @@ pub struct EndpointIr {
 
 impl EndpointIr {
     pub fn has_non_void_return(&self) -> bool {
+        if let Some(sig) = &self.resolved {
+            return !sig.return_types.is_empty()
+                && !matches!(sig.return_types.as_slice(), [LuauType::Nil]);
+        }
         !self.return_types.is_empty()
             && !matches!(self.return_types.as_slice(), [TypeExpr::Nil { .. }])
     }
