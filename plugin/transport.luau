@@ -11,6 +11,7 @@ export type StudioIdentity = Types.StudioIdentity
 export type ServerMessage = {
 	type: string,
 	server: ServerInfo?,
+	message: string?,
 }
 
 export type SocketCallbacks = {
@@ -119,6 +120,7 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 			callbacks.onMessage({
 				type = tbl.type,
 				server = parseServerInfo(tbl.server),
+				message = if type(tbl.message) == "string" then tbl.message else nil,
 			})
 		end)
 	)

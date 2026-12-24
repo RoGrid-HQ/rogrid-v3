@@ -126,6 +126,13 @@ function Session.create(options: SessionOptions): SessionHandle
 				if (msg.type == "welcome" or msg.type == "compile_status") and msg.server then
 					state.server = msg.server
 					notify()
+				elseif msg.type == "error" then
+					connectingInFlight = false
+					closeSocket()
+					state.status = "error"
+					state.server = nil
+					state.lastError = msg.message or "Rejected by rogrid dev"
+					notify()
 				end
 			end,
 			onClosed = function(reason: string?)
