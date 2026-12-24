@@ -113,6 +113,14 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
                     diagnostics,
                 );
             }
+            constants::STATE_METHOD_WATCH => {
+                validate_watch_call(
+                    call,
+                    file.source.realm,
+                    &file.source.relative_path,
+                    diagnostics,
+                );
+            }
             _ => {}
         }
     }
@@ -158,6 +166,39 @@ fn validate_visibility_call(
             constants::DIAG_STATE_INVALID_CALL,
             format!(
                 "`State.{}` expects {min_args} or {max_args} arguments, found {}",
+                call.method,
+                call.args.len()
+            ),
+            Some(file_path.to_path_buf()),
+            Some(call.span),
+        );
+    }
+}
+
+fn validate_watch_call(
+    call: &MemberCall,
+    realm: Realm,
+    file_path: &Path,
+    diagnostics: &mut Diagnostics,
+) {
+    if realm != Realm::Client {
+        diagnostics.error(
+            constants::DIAG_STATE_INVALID_REALM,
+            format!(
+                "`State.{}` can only be called in `client` modules (found in `{realm}`)",
+                call.method
+            ),
+            Some(file_path.to_path_buf()),
+            Some(call.span),
+        );
+        return;
+    }
+
+    if call.args.len() != 1 {
+        diagnostics.error(
+            constants::DIAG_STATE_INVALID_CALL,
+            format!(
+                "`State.{}` expects 1 argument (a callback function), found {}",
                 call.method,
                 call.args.len()
             ),

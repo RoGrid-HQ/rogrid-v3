@@ -460,3 +460,143 @@ assert(aliceState.wallet.coins == 60)
 "#,
     );
 }
+
+#[test]
+fn lune_executes_state_watch_atomic_batches_cleanup_disconnect_and_isolation() {
+    if !lune_available() {
+        eprintln!("skipping Lune runtime test: `lune` binary not found in PATH");
+        return;
+    }
+
+    let dir = TempDir::new("lune-state-watch");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"lune-watch\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/GameState.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+
+local match = State.global("match", { round = 1 })
+local wallet = State.player("wallet", { coins = 100 })
+local badges = State.player("badges", { public = true }, { stars = 0 })
+
+return {
+	match = match,
+	wallet = wallet,
+	badges = badges,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+world.server.require(world.services.ServerScriptService.RoGrid:WaitForChild("_Boot"))
+
+local alice, aliceClient = world.addPlayer("Alice", nil)
+local bob, bobClient = world.addPlayer("Bob", nil)
+
+aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
+bobClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
+
+local serverGame = world.server.require(world.services.ServerScriptService.RoGrid.GameState)
+local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateRuntime)
+
+-- 1. Client state is read-only.
+local okWrite = pcall(function()
+	aliceState.match = { round = 999 }
+end)
+assert(not okWrite, "client state must reject direct writes")
+
+-- 2. Single watcher reading both `match` and `wallet` runs immediately (before sync)
+--    and tracks conditional dependencies cleanly.
+local hudRuns = 0
+local cleanups = 0
+local lastText = ""
+
+local hudConn = aliceState.watch(function()
+	hudRuns += 1
+	if aliceState.match and aliceState.wallet then
+		lastText = "R" .. tostring(aliceState.match.round) .. ":" .. tostring(aliceState.wallet.coins)
+	else
+		lastText = "loading"
+	end
+	return function()
+		cleanups += 1
+	end
+end)
+
+assert(hudConn.Connected == true)
+assert(hudRuns == 1 and lastText == "loading" and cleanups == 0)
+
+-- Initial Heartbeat delivers both `match` and `wallet` in one batch -> runs ONCE atomically!
+world.stepHeartbeat()
+assert(hudRuns == 2, "expected single atomic run on initial batch, got " .. tostring(hudRuns))
+assert(cleanups == 1, "expected cleanup before re-run")
+assert(lastText == "R1:100")
+
+-- Mutate BOTH `match` and `wallet` in the same Heartbeat -> still runs ONCE with both new values!
+serverGame.match.round = 2
+serverGame.wallet[alice].coins = 250
+world.stepHeartbeat()
+assert(hudRuns == 3, "expected single atomic run on multi-store batch, got " .. tostring(hudRuns))
+assert(lastText == "R2:250")
+
+-- Mutate an UNRELATED store (`badges`) -> `hudConn` must NOT re-run!
+serverGame.badges[bob].stars = 5
+world.stepHeartbeat()
+assert(hudRuns == 3, "unrelated store update must not re-run watcher")
+
+-- 3. Public player store watcher updates immediately when a player leaves.
+local badgeCount = 0
+local badgeConn = aliceState.watch(function()
+	badgeCount = 0
+	if aliceState.badges then
+		for _ in aliceState.badges do
+			badgeCount += 1
+		end
+	end
+end)
+assert(badgeCount == 2)
+
+world.removePlayer(bob)
+assert(badgeCount == 1, "PlayerRemoving must notify watchers of public player stores")
+badgeConn:Disconnect()
+
+-- 4. Fault isolation: a buggy watcher logs an error without stopping sibling watchers.
+local shouldFail = false
+local brokenConn = aliceState.watch(function()
+	local _ = aliceState.wallet
+	if shouldFail then
+		error("boom in broken widget")
+	end
+end)
+
+shouldFail = true
+serverGame.wallet[alice].coins = 300
+world.stepHeartbeat()
+assert(#world.spawnedErrors == 1, "expected broken watcher error to be reported")
+assert(hudRuns == 4 and lastText == "R2:300", "sibling watcher must still update after another watcher errors")
+brokenConn:Disconnect()
+
+-- 5. Disconnect runs final cleanup, flips Connected = false, and stops future runs.
+hudConn:Disconnect()
+assert(hudConn.Connected == false)
+assert(cleanups == 4, "Disconnect must run final cleanup")
+
+serverGame.wallet[alice].coins = 999
+world.stepHeartbeat()
+assert(hudRuns == 4, "disconnected watcher must never re-run")
+"#,
+    );
+}
