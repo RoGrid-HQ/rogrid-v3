@@ -26,6 +26,18 @@ export type PublicOptions = {
 export type ViewerTarget = Player | { Player } | Team
 export type DictKey = string | number | Team
 
+export type WatchConnection = {
+	read Connected: boolean,
+	Disconnect: (self: WatchConnection) -> (),
+}
+
+type WatcherRecord = {
+	effect: () -> (() -> ())?,
+	connected: boolean,
+	deps: { [string]: boolean },
+	cleanup: (() -> ())?,
+}
+
 type ViewerSet = {
 	defaultPublic: boolean,
 	players: { [Player]: boolean },
@@ -60,6 +72,9 @@ local State: { [string]: unknown } = {}
 local storesByName: { [string]: StoreRecord } = {}
 local storeByHandle: { [unknown]: StoreRecord } = {}
 local subscribedPlayers: { [Player]: boolean } = {}
+local clientValues: { [string]: unknown } = {}
+local watchersByStore: { [string]: { [WatcherRecord]: boolean } } = {}
+local activeWatcherByThread: { [thread]: WatcherRecord } = {}
 local serverStarted = false
 local clientStarted = false
 
@@ -826,6 +841,158 @@ local function startServer()
 	end)
 end
 
+local function trackClientRead(name: string)
+	local watcher = activeWatcherByThread[coroutine.running()]
+	if watcher == nil or not watcher.connected then
+		return
+	end
+	if not watcher.deps[name] then
+		watcher.deps[name] = true
+		local bucket = watchersByStore[name]
+		if bucket == nil then
+			bucket = {}
+			watchersByStore[name] = bucket
+		end
+		bucket[watcher] = true
+	end
+end
+
+local function clearWatcherDeps(watcher: WatcherRecord)
+	for name in watcher.deps do
+		local bucket = watchersByStore[name]
+		if bucket ~= nil then
+			bucket[watcher] = nil
+			if next(bucket) == nil then
+				watchersByStore[name] = nil
+			end
+		end
+	end
+	table.clear(watcher.deps)
+end
+
+local function runWatcherCleanup(watcher: WatcherRecord, isolateErrors: boolean)
+	local cleanup = watcher.cleanup
+	if cleanup == nil then
+		return
+	end
+	watcher.cleanup = nil
+
+	local thread = coroutine.running()
+	local prev = activeWatcherByThread[thread]
+	activeWatcherByThread[thread] = nil
+	local ok, err = pcall(cleanup)
+	activeWatcherByThread[thread] = prev
+
+	if not ok then
+		if isolateErrors then
+			task.spawn(error, err, 0)
+		else
+			error(err, 0)
+		end
+	end
+end
+
+local function runWatcher(watcher: WatcherRecord, isolateErrors: boolean)
+	if not watcher.connected then
+		return
+	end
+	clearWatcherDeps(watcher)
+	runWatcherCleanup(watcher, isolateErrors)
+	if not watcher.connected then
+		return
+	end
+
+	local thread = coroutine.running()
+	local prev = activeWatcherByThread[thread]
+	activeWatcherByThread[thread] = watcher
+	local ok, result = pcall(watcher.effect)
+	activeWatcherByThread[thread] = prev
+
+	if not ok then
+		clearWatcherDeps(watcher)
+		if isolateErrors then
+			task.spawn(error, result, 0)
+			return
+		end
+		error(result, 0)
+	end
+
+	if result ~= nil then
+		if typeof(result) ~= "function" then
+			clearWatcherDeps(watcher)
+			local msg = "RoGrid: `State.watch` callback must return a cleanup function or nil"
+			if isolateErrors then
+				task.spawn(error, msg, 0)
+				return
+			end
+			error(msg, 0)
+		end
+		local cleanupFn = result :: () -> ()
+		if watcher.connected then
+			watcher.cleanup = cleanupFn
+		else
+			watcher.cleanup = cleanupFn
+			runWatcherCleanup(watcher, isolateErrors)
+		end
+	end
+end
+
+local function notifyStores(changedNames: { [string]: boolean })
+	local toRun: { WatcherRecord } = {}
+	local seen: { [WatcherRecord]: boolean } = {}
+	for name in changedNames do
+		local bucket = watchersByStore[name]
+		if bucket ~= nil then
+			for watcher in bucket do
+				if watcher.connected and not seen[watcher] then
+					seen[watcher] = true
+					table.insert(toRun, watcher)
+				end
+			end
+		end
+	end
+	for _, watcher in toRun do
+		if watcher.connected then
+			runWatcher(watcher, true)
+		end
+	end
+end
+
+local function watch(effect: () -> (() -> ())?): WatchConnection
+	if not RunService:IsClient() then
+		error("RoGrid: `State.watch` can only be called on the client")
+	end
+	if typeof(effect) ~= "function" then
+		error("RoGrid: `State.watch` expects a callback function")
+	end
+
+	local watcher: WatcherRecord = {
+		effect = effect,
+		connected = true,
+		deps = {},
+		cleanup = nil,
+	}
+
+	local conn: { Connected: boolean, Disconnect: (self: unknown) -> () } = {
+		Connected = true,
+		Disconnect = function(self: unknown)
+			if not watcher.connected then
+				return
+			end
+			watcher.connected = false
+			(self :: { Connected: boolean }).Connected = false
+			clearWatcherDeps(watcher)
+			runWatcherCleanup(watcher, false)
+		end,
+	}
+
+	runWatcher(watcher, false)
+	if not watcher.connected then
+		conn.Connected = false
+	end
+	return (conn :: unknown) :: WatchConnection
+end
+
 local function startClient()
 	if clientStarted or not RunService:IsClient() then
 		return
@@ -835,7 +1002,8 @@ local function startClient()
 	local remote = ensureStateRemote()
 
 	Players.PlayerRemoving:Connect(function(leavingPlayer: Player)
-		for name, current in State do
+		local changedNames: { [string]: boolean } = {}
+		for name, current in clientValues do
 			if typeof(current) == "table" then
 				local tbl = current :: { [unknown]: unknown }
 				if tbl[leavingPlayer] ~= nil then
@@ -845,9 +1013,13 @@ local function startClient()
 							nextTbl[k] = v
 						end
 					end
-					State[name] = deepFreeze(nextTbl)
+					clientValues[name] = deepFreeze(nextTbl)
+					changedNames[name] = true
 				end
 			end
+		end
+		if next(changedNames) ~= nil then
+			notifyStores(changedNames)
 		end
 	end)
 
@@ -855,11 +1027,16 @@ local function startClient()
 		if typeof(rawBatch) ~= "table" then
 			return
 		end
+		local changedNames: { [string]: boolean } = {}
 		for _, storePatch in rawBatch :: { { unknown } } do
 			local name = storePatch[1]
 			if typeof(name) == "string" then
-				State[name] = applyPatch(State[name], storePatch)
+				clientValues[name] = applyPatch(clientValues[name], storePatch)
+				changedNames[name] = true
 			end
+		end
+		if next(changedNames) ~= nil then
+			notifyStores(changedNames)
 		end
 	end)
 
@@ -880,7 +1057,24 @@ State.show = (show :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
 	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
 State.hide = (hide :: unknown) :: ((store: unknown, target: ViewerTarget) -> ())
 	& ((store: unknown, key: DictKey, target: ViewerTarget) -> ())
+State.watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
+	& ((effect: () -> ()) -> WatchConnection)
 State._rogridStartServer = startServer
 State._rogridStartClient = startClient
+
+if not RunService:IsServer() then
+	setmetatable(State, {
+		__index = function(_self: unknown, key: unknown): unknown
+			if typeof(key) == "string" then
+				trackClientRead(key)
+				return clientValues[key]
+			end
+			return nil
+		end,
+		__newindex = function()
+			error("RoGrid: client state is read-only")
+		end,
+	})
+end
 
 return State

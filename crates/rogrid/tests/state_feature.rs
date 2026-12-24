@@ -197,6 +197,10 @@ end
         fs::read_to_string(dir.path().join(".rogrid/stubs/client/rogrid/state.luau")).unwrap();
     assert!(!client_stub.contains("local function global"));
     assert!(!client_stub.contains("local function show"));
+    assert!(client_stub.contains("export type WatchConnection = {"));
+    assert!(client_stub.contains("read Connected: boolean,"));
+    assert!(client_stub.contains("Disconnect: (self: WatchConnection) -> (),"));
+    assert!(client_stub.contains("read watch: ((effect: () -> (() -> ())?) -> WatchConnection)"));
     assert!(client_stub.contains("read match: { read arena: string, read timeLeft: number }?"));
     assert!(client_stub.contains("read admin: { read logs: { read [number]: string } }?"));
     assert!(client_stub.contains("read wallet: { read coins: number }?"));
@@ -643,5 +647,60 @@ end
         !dir.path()
             .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/_StateBoot.client.luau")
             .exists()
+    );
+}
+
+#[test]
+fn validates_state_watch_realm_args_and_reserved_name() {
+    let dir = TempDir::new("state-watch-validation");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"watch-val\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Bad.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+local reservedWatch = State.global("watch", { ok = true })
+local _ = reservedWatch
+State.watch(function() end)
+return {}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/client/Hud.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+local conn = State.watch(function() end)
+conn:Disconnect()
+State.watch()
+return {}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: None,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(out.diagnostics.has_errors());
+    let codes: Vec<&str> = out
+        .diagnostics
+        .items()
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert!(
+        codes.contains(&constants::DIAG_STATE_RESERVED_NAME),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&constants::DIAG_STATE_INVALID_REALM),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&constants::DIAG_STATE_INVALID_CALL),
+        "{codes:?}"
     );
 }

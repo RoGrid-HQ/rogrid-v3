@@ -175,6 +175,7 @@ local function mountDirectory(dirPath, parentInst)
 			if fs.isFile(initFile) then
 				node = makeInstance("ModuleScript", entry)
 				node._sourcePath = initFile
+				node._source = fs.readFile(initFile)
 			else
 				node = makeInstance("Folder", entry)
 			end
@@ -185,6 +186,7 @@ local function mountDirectory(dirPath, parentInst)
 			if instName ~= nil then
 				local node = makeInstance(className, instName)
 				node._sourcePath = full
+				node._source = fs.readFile(full)
 				node.Parent = parentInst
 			end
 		end
@@ -215,6 +217,7 @@ function Harness.new(outDir)
 	local serverHeartbeat = createSignal()
 	local clientEnvs = {}
 	local deferredQueue = {}
+	local spawnedErrors = {}
 
 	local function createRemoteInstance(className)
 		local inst = makeInstance(className, className)
@@ -412,7 +415,11 @@ function Harness.new(outDir)
 				end)
 			end,
 			spawn = function(fn, ...)
-				fn(...)
+				local co = coroutine.create(fn)
+				local ok, err = coroutine.resume(co, ...)
+				if not ok then
+					table.insert(spawnedErrors, err)
+				end
 			end,
 		}
 
@@ -448,8 +455,8 @@ function Harness.new(outDir)
 			if moduleCache[inst] ~= nil then
 				return moduleCache[inst].value
 			end
-			assert(inst._sourcePath ~= nil, "Instance has no Luau source: " .. tostring(inst.Name))
-			local source = fs.readFile(inst._sourcePath)
+			assert(inst._source ~= nil, "Instance has no Luau source: " .. tostring(inst.Name))
+			local source = inst._source
 
 			local env = setmetatable({
 				game = mockGame,
@@ -486,6 +493,7 @@ function Harness.new(outDir)
 	local world = {
 		server = server,
 		services = services,
+		spawnedErrors = spawnedErrors,
 	}
 
 	function world.makeTeam(name)

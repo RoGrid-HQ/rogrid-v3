@@ -141,13 +141,15 @@ return {{
 
 fn build_client_stub(decls: &[&StateDeclIr]) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
-
-    if decls.is_empty() {
-        out.push_str("return {}\n");
-        return out;
-    }
+    out.push_str(
+        "export type WatchConnection = {\n\tread Connected: boolean,\n\tDisconnect: (self: WatchConnection) -> (),\n}\n\n",
+    );
 
     out.push_str("export type ClientState = {\n");
+    out.push_str(&format!(
+        "\tread {}: ((effect: () -> (() -> ())?) -> WatchConnection) & ((effect: () -> ()) -> WatchConnection),\n",
+        constants::STATE_METHOD_WATCH
+    ));
     for decl in decls {
         let Some(client_ty) = render_state_type(decl, true) else {
             continue;

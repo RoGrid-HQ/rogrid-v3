@@ -137,6 +137,7 @@ pub const STATE_METHOD_PLAYER: &str = "player";
 pub const STATE_METHOD_DICT: &str = "dict";
 pub const STATE_METHOD_SHOW: &str = "show";
 pub const STATE_METHOD_HIDE: &str = "hide";
+pub const STATE_METHOD_WATCH: &str = "watch";
 pub const STATE_OPT_PUBLIC: &str = "public";
 pub const STATE_OPT_PRIVATE: &str = "private";
 pub const STATE_RESERVED_NAMES: &[&str] = &[
@@ -145,6 +146,7 @@ pub const STATE_RESERVED_NAMES: &[&str] = &[
     STATE_METHOD_DICT,
     STATE_METHOD_SHOW,
     STATE_METHOD_HIDE,
+    STATE_METHOD_WATCH,
     STATE_INTERNAL_START_SERVER,
     STATE_INTERNAL_START_CLIENT,
 ];
