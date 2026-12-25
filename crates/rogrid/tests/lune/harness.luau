@@ -438,12 +438,18 @@ function Harness.new(outDir)
 					fn(table.unpack(args, 1, args.n))
 				end)
 			end,
-			spawn = function(fn, ...)
-				local co = coroutine.create(fn)
+			spawn = function(fnOrThread, ...)
+				local co = if type(fnOrThread) == "thread"
+					then fnOrThread
+					else coroutine.create(fnOrThread)
 				local ok, err = coroutine.resume(co, ...)
 				if not ok then
 					table.insert(spawnedErrors, err)
 				end
+				return co
+			end,
+			cancel = function(co)
+				pcall(coroutine.close, co)
 			end,
 		}
 

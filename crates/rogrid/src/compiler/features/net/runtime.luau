@@ -5,6 +5,8 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
+local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
+
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 
 export type Check<A...> = (A...) -> boolean
@@ -21,8 +23,122 @@ type RuntimeCheckFn = (...unknown) -> boolean
 type ErasedServerEventHandler = (Player, ...unknown) -> ()
 type ErasedServerRequestHandler = (Player, ...unknown) -> ...unknown
 type ErasedClientEventHandler = (...unknown) -> ()
+type PackedArgs = { [number]: unknown, n: number }
+
+type QueuedReliable =
+	| {
+		kind: "event",
+		ev: RemoteEvent,
+		players: { Player },
+		args: PackedArgs,
+	}
+	| {
+		kind: "reply",
+		id: string,
+		ev: RemoteEvent,
+		player: Player,
+		reqId: number,
+		ok: boolean,
+		args: PackedArgs,
+	}
 
 local handlerChecks: { [unknown]: { RuntimeCheckFn } } = {}
+local reliableQueue: { QueuedReliable } = {}
+local flushHookInstalled = false
+
+local function deepCopyInner(value: unknown, seen: { [{ [unknown]: unknown }]: { [unknown]: unknown } }): unknown
+	if typeof(value) ~= "table" then
+		return value
+	end
+	local tbl = value :: { [unknown]: unknown }
+	local existing = seen[tbl]
+	if existing ~= nil then
+		return existing
+	end
+	local copy: { [unknown]: unknown } = {}
+	seen[tbl] = copy
+	for k, v in tbl do
+		copy[k] = if typeof(v) == "table" then deepCopyInner(v, seen) else v
+	end
+	return copy
+end
+
+local function deepCopyPacked(packed: PackedArgs): PackedArgs
+	local copy: { [number]: unknown, n: number } = { n = packed.n }
+	local seen: { [{ [unknown]: unknown }]: { [unknown]: unknown } }? = nil
+	for i = 1, packed.n do
+		local v = packed[i]
+		if typeof(v) == "table" then
+			local map = seen or {}
+			seen = map
+			copy[i] = deepCopyInner(v, map)
+		else
+			copy[i] = v
+		end
+	end
+	return copy
+end
+
+local function shouldQueueReliable(): boolean
+	return #reliableQueue > 0 or Flush.hasPendingState()
+end
+
+local function sendReplyNow(
+	id: string,
+	ev: RemoteEvent,
+	player: Player,
+	reqId: number,
+	ok: boolean,
+	args: PackedArgs
+)
+	if player.Parent == nil then
+		return
+	end
+	if ok then
+		local sentOk = pcall(ev.FireClient, ev, player, reqId, true, args.n, table.unpack(args, 1, args.n))
+		if not sentOk and player.Parent ~= nil then
+			pcall(
+				ev.FireClient,
+				ev,
+				player,
+				reqId,
+				false,
+				1,
+				"RoGrid: failed to send response for " .. id
+			)
+		end
+	else
+		pcall(ev.FireClient, ev, player, reqId, false, args.n, table.unpack(args, 1, args.n))
+	end
+end
+
+local function flushReliableQueue()
+	if #reliableQueue == 0 then
+		return
+	end
+	local batch = reliableQueue
+	reliableQueue = {}
+	for _, item in batch do
+		if item.kind == "event" then
+			local args = item.args
+			for _, player in item.players do
+				if player.Parent ~= nil then
+					pcall(item.ev.FireClient, item.ev, player, table.unpack(args, 1, args.n))
+				end
+			end
+		else
+			sendReplyNow(item.id, item.ev, item.player, item.reqId, item.ok, item.args)
+		end
+	end
+end
+
+local function ensureFlushHook()
+	if flushHookInstalled or not RunService:IsServer() then
+		return
+	end
+	flushHookInstalled = true
+	Flush.onAfterStateFlush(flushReliableQueue)
+end
 
 local function normalizeChecks(checkOpt: unknown): { RuntimeCheckFn }?
 	if typeof(checkOpt) == "function" then
@@ -95,21 +211,10 @@ local function ensureEvent(id: string, unreliable: boolean): BaseRemoteEvent
 	return waited
 end
 
-local function ensureFunction(id: string): RemoteFunction
-	local folder = getRemotesFolder()
-	local existing = folder:FindFirstChild(id)
-	if existing and existing:IsA("RemoteFunction") then
-		return existing
-	end
-	if RunService:IsServer() then
-		local inst = Instance.new("RemoteFunction")
-		inst.Name = id
-		inst.Parent = folder
-		return inst
-	end
-	local waited = folder:WaitForChild(id)
-	assert(waited:IsA("RemoteFunction"), "RoGrid: expected RemoteFunction for " .. id)
-	return waited
+local function ensureRequest(id: string): RemoteEvent
+	local ev = ensureEvent(id, false)
+	assert(ev:IsA("RemoteEvent"), "RoGrid: expected RemoteEvent for request " .. id)
+	return ev
 end
 
 local function remote<A..., R...>(
@@ -125,6 +230,34 @@ local function remote<A..., R...>(
 		return second
 	end
 	return first :: (A...) -> R...
+end
+
+local function dispatchReply(
+	id: string,
+	ev: RemoteEvent,
+	player: Player,
+	reqId: number,
+	ok: boolean,
+	args: PackedArgs
+)
+	if player.Parent == nil then
+		return
+	end
+	ensureFlushHook()
+	if shouldQueueReliable() then
+		local entry: QueuedReliable = {
+			kind = "reply",
+			id = id,
+			ev = ev,
+			player = player,
+			reqId = reqId,
+			ok = ok,
+			args = deepCopyPacked(args),
+		}
+		table.insert(reliableQueue, entry)
+	else
+		sendReplyNow(id, ev, player, reqId, ok, args)
+	end
 end
 
 local function registerServerEvent<A...>(
@@ -166,7 +299,8 @@ local function registerServerRequest<A..., R...>(
 	validator: (...unknown) -> boolean,
 	handler: (Player, A...) -> R...
 )
-	local fn = ensureFunction(id)
+	ensureFlushHook()
+	local ev = ensureRequest(id)
 	local checks = handlerChecks[handler]
 	if requireCheck and (checks == nil or #checks == 0) then
 		error(
@@ -176,15 +310,38 @@ local function registerServerRequest<A..., R...>(
 		)
 	end
 	local erasedHandler = (handler :: unknown) :: ErasedServerRequestHandler
-	fn.OnServerInvoke = function(player: Player, ...: unknown): ...unknown
+	ev.OnServerEvent:Connect(function(player: Player, rawReqId: unknown, ...: unknown)
+		if
+			typeof(rawReqId) ~= "number"
+			or rawReqId ~= rawReqId
+			or math.abs(rawReqId) == math.huge
+			or rawReqId < 1
+			or math.floor(rawReqId) ~= rawReqId
+		then
+			return
+		end
+		local reqId = rawReqId :: number
+
 		if not validator(...) then
-			error("RoGrid: invalid arguments for " .. id)
+			dispatchReply(id, ev, player, reqId, false, { "RoGrid: invalid arguments for " .. id, n = 1 })
+			return
 		end
 		if not runChecks(checks, player, ...) then
-			error("RoGrid: check failed for " .. id)
+			dispatchReply(id, ev, player, reqId, false, { "RoGrid: check failed for " .. id, n = 1 })
+			return
 		end
-		return erasedHandler(player, ...)
-	end
+
+		local callOk, resultOrErr = pcall(function(...: unknown): PackedArgs
+			return table.pack(erasedHandler(player, ...))
+		end, ...)
+
+		if not callOk then
+			dispatchReply(id, ev, player, reqId, false, { tostring(resultOrErr), n = 1 })
+			return
+		end
+
+		dispatchReply(id, ev, player, reqId, true, resultOrErr :: PackedArgs)
+	end)
 end
 
 local function registerClientEvent<A...>(
@@ -222,17 +379,62 @@ local function makeServerEventCaller(id: string, unreliable: boolean): (...unkno
 end
 
 local function makeServerRequestCaller(id: string): (...unknown) -> ...unknown
-	local cached: RemoteFunction? = nil
-	local function getFunction(): RemoteFunction
+	local cached: RemoteEvent? = nil
+	local nextReqId = 0
+	local pending: { [number]: thread } = {}
+	local completed: { [number]: PackedArgs } = {}
+
+	local function getRequestEvent(): RemoteEvent
 		if cached ~= nil then
 			return cached
 		end
-		local fn = ensureFunction(id)
-		cached = fn
-		return fn
+		local ev = ensureRequest(id)
+		cached = ev
+		ev.OnClientEvent:Connect(function(rawReqId: unknown, rawOk: unknown, rawCount: unknown, ...: unknown)
+			if typeof(rawReqId) ~= "number" then
+				return
+			end
+			local co = pending[rawReqId]
+			if co == nil then
+				return
+			end
+			pending[rawReqId] = nil
+			local res: PackedArgs =
+				table.pack(rawOk == true, if typeof(rawCount) == "number" then rawCount else 0, ...)
+			local status = coroutine.status(co)
+			if status == "suspended" then
+				task.spawn(co, res)
+			elseif status == "running" then
+				completed[rawReqId] = res
+			end
+		end)
+		return ev
 	end
+
 	return function(...: unknown): ...unknown
-		return getFunction():InvokeServer(...)
+		local ev = getRequestEvent()
+		nextReqId += 1
+		local reqId = nextReqId
+		local co = coroutine.running()
+		pending[reqId] = co
+		ev:FireServer(reqId, ...)
+		local response: PackedArgs
+		local syncResponse = completed[reqId]
+		if syncResponse ~= nil then
+			completed[reqId] = nil
+			response = syncResponse
+		else
+			response = coroutine.yield() :: PackedArgs
+		end
+		local ok = response[1] == true
+		local count = if typeof(response[2]) == "number" then response[2] :: number else 0
+		if not ok then
+			error(tostring(response[3] or ("RoGrid: request failed for " .. id)), 2)
+		end
+		if count <= 0 then
+			return
+		end
+		return table.unpack(response, 3, 2 + count)
 	end
 end
 
@@ -242,6 +444,19 @@ local function fireSingle(ev: BaseRemoteEvent, player: Player, ...: unknown)
 	elseif ev:IsA("RemoteEvent") then
 		ev:FireClient(player, ...)
 	end
+end
+
+local function enqueueReliableEvent(ev: RemoteEvent, players: { Player }, ...: unknown)
+	if #players == 0 then
+		return
+	end
+	local entry: QueuedReliable = {
+		kind = "event",
+		ev = ev,
+		players = players,
+		args = deepCopyPacked(table.pack(...)),
+	}
+	table.insert(reliableQueue, entry)
 end
 
 local function makeClientEventProxy(id: string, unreliable: boolean)
@@ -257,6 +472,21 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 	return {
 		fire = function(target: PlayerTarget, ...: unknown)
 			local ev = getEvent()
+			if not unreliable and ev:IsA("RemoteEvent") then
+				ensureFlushHook()
+				if shouldQueueReliable() then
+					local recipients: { Player } = {}
+					if typeof(target) == "table" then
+						for _, player in target do
+							table.insert(recipients, player)
+						end
+					else
+						table.insert(recipients, target)
+					end
+					enqueueReliableEvent(ev, recipients, ...)
+					return
+				end
+			end
 			if typeof(target) == "table" then
 				for _, player in target do
 					fireSingle(ev, player, ...)
@@ -267,6 +497,13 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 		end,
 		fireAll = function(...: unknown)
 			local ev = getEvent()
+			if not unreliable and ev:IsA("RemoteEvent") then
+				ensureFlushHook()
+				if shouldQueueReliable() then
+					enqueueReliableEvent(ev, Players:GetPlayers(), ...)
+					return
+				end
+			end
 			if ev:IsA("UnreliableRemoteEvent") then
 				ev:FireAllClients(...)
 			elseif ev:IsA("RemoteEvent") then
@@ -283,6 +520,19 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 			else
 				skip[excluded] = true
 			end
+			if not unreliable and ev:IsA("RemoteEvent") then
+				ensureFlushHook()
+				if shouldQueueReliable() then
+					local recipients: { Player } = {}
+					for _, player in Players:GetPlayers() do
+						if not skip[player] then
+							table.insert(recipients, player)
+						end
+					end
+					enqueueReliableEvent(ev, recipients, ...)
+					return
+				end
+			end
 			for _, player in Players:GetPlayers() do
 				if not skip[player] then
 					fireSingle(ev, player, ...)
@@ -296,7 +546,7 @@ return {
 	remote = remote :: (<A..., R...>(handler: (A...) -> R...) -> (A...) -> R...)
 		& (<A..., R...>(options: RemoteOptions<A...>, handler: (A...) -> R...) -> (A...) -> R...),
 	ensureEvent = ensureEvent,
-	ensureFunction = ensureFunction,
+	ensureRequest = ensureRequest,
 	registerServerEvent = registerServerEvent,
 	registerServerRequest = registerServerRequest,
 	registerClientEvent = registerClientEvent,

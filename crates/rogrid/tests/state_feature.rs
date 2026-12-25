@@ -687,7 +687,7 @@ return { buyItem = buyItem }
             .join(".rogrid/out/ServerScriptService/RoGrid/_Boot.server.luau"),
     )
     .unwrap();
-    assert!(unified_server_boot.contains("Runtime.ensureFunction("));
+    assert!(unified_server_boot.contains("Runtime.ensureRequest("));
     assert!(unified_server_boot.contains(constants::STATE_INTERNAL_START_SERVER));
     assert!(unified_server_boot.contains("Runtime.registerServerRequest("));
     assert!(unified_server_boot.contains(&format!(

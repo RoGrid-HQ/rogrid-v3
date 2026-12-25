@@ -146,6 +146,7 @@ pub const NET_OPT_UNRELIABLE: &str = "unreliable";
 pub const NET_OPT_AWAIT: &str = "await";
 pub const NET_OPT_CHECK: &str = "check";
 pub const GENERATED_RUNTIME_MODULE: &str = "_Runtime";
+pub const GENERATED_FLUSH_MODULE: &str = "_Flush";
 pub const GENERATED_NET_DIR: &str = "_Net";
 
 pub const DIAG_NET_INVALID_REMOTE: &str = "net/invalid-remote";

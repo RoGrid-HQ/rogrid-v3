@@ -61,8 +61,15 @@ fn emit_place_state_runtime(
         return;
     }
 
-    // 1. Emit split server & client runtimes so server replication/diffing/viewer code
-    //    stays in ServerScriptService and is never replicated to clients.
+    // 1. Emit shared `_Flush.luau` coordinator plus split server & client runtimes so server
+    //    replication/diffing/viewer code stays in ServerScriptService and is never replicated.
+    let flush_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
+        "{}.{}",
+        constants::GENERATED_FLUSH_MODULE,
+        constants::LUAU_EXTENSION
+    ));
+    emit_plan.insert(flush_path, luau::FLUSH_RUNTIME_SOURCE);
+
     let server_runtime_path = realm_rogrid_dir(&out_dir, Realm::Server).join(format!(
         "{}.{}",
         constants::GENERATED_STATE_SERVER_RUNTIME_MODULE,
