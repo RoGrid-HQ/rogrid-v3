@@ -31,7 +31,7 @@ impl CompanionClient {
             return Err(CompanionClientError::NotRunning);
         }
         let expected_project_root = canonical_project_root(project_root);
-        if !lock.project_root.is_empty() && lock.project_root != expected_project_root {
+        if lock.project_root.is_empty() || lock.project_root != expected_project_root {
             return Err(CompanionClientError::NotRunning);
         }
         Ok(Self {
@@ -45,7 +45,7 @@ impl CompanionClient {
         if status.protocol_version != constants::COMPANION_PROTOCOL_VERSION {
             return Err(CompanionClientError::NotRunning);
         }
-        if !status.project_root.is_empty() && status.project_root != self.expected_project_root {
+        if status.project_root.is_empty() || status.project_root != self.expected_project_root {
             return Err(CompanionClientError::NotRunning);
         }
         Ok(status)
@@ -60,7 +60,7 @@ impl CompanionClient {
             _ => "/v1/schema".to_string(),
         };
         let schema: SchemaResponse = self.get_json(&path)?;
-        if !schema.project_root.is_empty() && schema.project_root != self.expected_project_root {
+        if schema.project_root.is_empty() || schema.project_root != self.expected_project_root {
             return Err(CompanionClientError::NotRunning);
         }
         Ok(schema)

@@ -8,6 +8,7 @@ local RunService = game:GetService("RunService")
 local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
 
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
+local MAX_RELIABLE_QUEUE_LEN = assert(tonumber("__ROGRID_MAX_RELIABLE_QUEUE_LEN__"))
 
 export type Check<A...> = (A...) -> boolean
 
@@ -169,7 +170,12 @@ local function runChecks(checks: { RuntimeCheckFn }?, player: Player, ...: unkno
 		return true
 	end
 	for _, checkFn in checks do
-		if not checkFn(player, ...) then
+		local ok, allowed = pcall(checkFn, player, ...)
+		if not ok then
+			warn("RoGrid: remote check threw an error: " .. tostring(allowed))
+			return false
+		end
+		if not allowed then
 			return false
 		end
 	end
@@ -245,6 +251,11 @@ local function dispatchReply(
 	end
 	ensureFlushHook()
 	if shouldQueueReliable() then
+		if #reliableQueue >= MAX_RELIABLE_QUEUE_LEN then
+			warn("RoGrid: reliable outbox reached capacity; sending reply for `" .. id .. "` immediately")
+			sendReplyNow(id, ev, player, reqId, ok, args)
+			return
+		end
 		local entry: QueuedReliable = {
 			kind = "reply",
 			id = id,
@@ -448,6 +459,10 @@ end
 
 local function enqueueReliableEvent(ev: RemoteEvent, players: { Player }, ...: unknown)
 	if #players == 0 then
+		return
+	end
+	if #reliableQueue >= MAX_RELIABLE_QUEUE_LEN then
+		warn("RoGrid: reliable outbox reached capacity; dropping event `" .. ev.Name .. "`")
 		return
 	end
 	local entry: QueuedReliable = {

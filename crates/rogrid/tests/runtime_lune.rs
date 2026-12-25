@@ -1475,3 +1475,133 @@ assert(aliceShopState.wallet.coins == 78, "server state edit from buy(5) still r
 "#,
     );
 }
+
+#[test]
+fn lune_hardening_poison_pill_bad_viewer_list_hide_recovery_and_throwing_check() {
+    let dir = TempDir::new("lune-security-hardening");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"hardening\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Game.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local State = require("@rogrid/state")
+
+local secret = State.global({ code = "alpha" })
+local healthy = State.global({ tick = 1 })
+local fragile = State.global({ payload = { count = 0 } })
+
+local function throwingCheck(_player: Player, _x: number): boolean
+	error("check exploded")
+end
+
+local reqWithThrowingCheck = Net.remote({ check = throwingCheck }, function(_player: Player, x: number): number
+	return x + 1
+end)
+
+local evWithThrowingCheck = Net.remote({ check = throwingCheck }, function(_player: Player, _x: number)
+	healthy.edit().tick = 999
+end)
+
+local ping = Net.remote(function(_player: Player): number
+	return healthy.get().tick
+end)
+
+return {
+	secret = secret,
+	healthy = healthy,
+	fragile = fragile,
+	reqWithThrowingCheck = reqWithThrowingCheck,
+	evWithThrowingCheck = evWithThrowingCheck,
+	ping = ping,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+local serverBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot")
+world.server.require(serverBoot)
+assert(#world.spawnedErrors == 0, "server boot errored: " .. tostring(world.spawnedErrors[1]))
+
+local gameServer = world.server.require(world.services.ServerScriptService.RoGrid.Game)
+local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
+
+local alice, aliceClient = world.addPlayer("Alice", nil)
+local bob, bobClient = world.addPlayer("Bob", nil)
+aliceClient.require(clientBoot)
+bobClient.require(clientBoot)
+
+local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Game)
+local bobState = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Game)
+local aliceNet = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Game)
+
+world.stepHeartbeat()
+assert(aliceState.secret.code == "alpha" and bobState.secret.code == "alpha")
+assert(aliceState.healthy.tick == 1)
+
+-- 1. Throwing `check` on a request must reply with an error (never hang) and fail closed on events.
+local reqOk, reqErr = pcall(function()
+	return aliceNet.reqWithThrowingCheck(5)
+end)
+assert(not reqOk and string.find(tostring(reqErr), "check failed", 1, true) ~= nil, "expected check failure error, got: " .. tostring(reqErr))
+aliceNet.evWithThrowingCheck(5)
+world.stepHeartbeat()
+assert(aliceState.healthy.tick == 1, "throwing event check must fail closed")
+
+-- 2. Partial bad list on `hide` must not partially mutate earlier valid players.
+local badListOk = pcall(function()
+	(gameServer.secret.hide :: any)({ alice, "not-a-player" })
+end)
+assert(not badListOk, "expected bad viewer list to error")
+gameServer.secret.edit().code = "beta"
+world.stepHeartbeat()
+assert(aliceState.secret ~= nil and aliceState.secret.code == "beta", "alice must remain visible after failed hide() call")
+
+-- 3. Failed FireClient delivery right after `hide()` must remove the hidden store on recovery!
+world.failNextFireClient(alice)
+gameServer.secret.hide(alice)
+world.stepHeartbeat()
+assert(aliceState.secret ~= nil and aliceState.secret.code == "beta", "failed hide delivery should not have reached alice yet")
+world.stepHeartbeat()
+assert(aliceState.secret == nil, "recovery snapshot must remove hidden global store from alice")
+assert(bobState.secret ~= nil and bobState.secret.code == "beta", "bob still sees global store")
+
+-- 4. Poison pill (locked metatable table in `.edit()`) must NOT freeze other stores or RPC replies!
+local locked = setmetatable({ bad = true }, { __metatable = "locked" })
+local fragileDraft: any = gameServer.fragile.edit()
+fragileDraft.payload = locked
+gameServer.healthy.edit().tick = 42
+
+local pingResult: number? = nil
+local pingCo = coroutine.create(function()
+	pingResult = aliceNet.ping()
+end)
+assert(coroutine.resume(pingCo))
+world.stepHeartbeat()
+
+assert(aliceState.healthy.tick == 42, "healthy store must keep replicating despite locked-metatable poison pill")
+assert(pingResult == 42, "RPC replies must still flush despite poison pill, got: " .. tostring(pingResult))
+
+-- 5. Cyclic table inserted via `.edit()` must be quarantined without breaking subsequent frames.
+local cyc: { [string]: unknown } = {}
+cyc.self = cyc
+local fragileDraft2: any = gameServer.fragile.edit()
+fragileDraft2.payload = cyc
+gameServer.healthy.edit().tick = 43
+world.stepHeartbeat()
+assert(aliceState.healthy.tick == 43, "healthy store must replicate even if another store inserts a cyclic table")
+"#,
+    );
+}

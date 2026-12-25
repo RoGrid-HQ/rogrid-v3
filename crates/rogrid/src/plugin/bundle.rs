@@ -349,6 +349,10 @@ mod tests {
             "DEFAULT_PORT = {},",
             constants::DEFAULT_COMPANION_PORT
         )));
+        assert!(config_src.contains(&format!(
+            "HANDSHAKE_TIMEOUT_SEC = {},",
+            constants::COMPANION_HANDSHAKE_TIMEOUT_SECS
+        )));
         assert!(config_src.contains(&format!("WS_PATH = {:?},", constants::COMPANION_WS_PATH)));
         assert!(config_src.contains(&format!(
             "ROGRID_FOLDER_NAME = {:?},",

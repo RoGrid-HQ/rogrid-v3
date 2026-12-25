@@ -346,12 +346,16 @@ fn build_client_boot_block(
 const NET_RUNTIME_TEMPLATE: &str = include_str!("runtime.luau");
 
 fn runtime_module_source() -> String {
+    let max_queue = constants::NET_MAX_RELIABLE_QUEUE_LEN.to_string();
     luau::render_template(
         NET_RUNTIME_TEMPLATE,
-        &[(
-            "__ROGRID_REMOTES_FOLDER__",
-            constants::ROBLOX_REMOTES_FOLDER,
-        )],
+        &[
+            (
+                "__ROGRID_REMOTES_FOLDER__",
+                constants::ROBLOX_REMOTES_FOLDER,
+            ),
+            ("__ROGRID_MAX_RELIABLE_QUEUE_LEN__", max_queue.as_str()),
+        ],
     )
 }
 

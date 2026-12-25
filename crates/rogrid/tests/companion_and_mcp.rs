@@ -443,3 +443,175 @@ return Combat
     drop(arena_ws);
     server.shutdown();
 }
+
+#[test]
+fn companion_hardening_rejects_origins_bad_fields_duplicate_sockets_and_slow_shutdown() {
+    let dir = TempDir::new("companion-hardening");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"single-game\"\n",
+    );
+    let cfg = rogrid::config::load(dir.path()).unwrap();
+    let mut server = CompanionServer::start(dir.path(), &cfg, 0).unwrap();
+    let port = server.port();
+
+    // 1. Any browser `Origin` (including localhost on another port) is rejected with 403.
+    let mut origin_req = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    origin_req
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    origin_req
+        .write_all(
+            format!(
+                "GET /v1/status HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://localhost:3000\r\n\
+                 Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let n = origin_req.read(&mut buf).unwrap();
+    assert!(
+        String::from_utf8_lossy(&buf[..n]).contains("403 Forbidden"),
+        "expected 403 for localhost Origin, got: {}",
+        String::from_utf8_lossy(&buf[..n])
+    );
+
+    // 2. Invalid mode, oversized instanceId, control chars, and place on single-place project are rejected.
+    let oversized_id = "x".repeat(constants::COMPANION_MAX_SESSION_FIELD_BYTES + 10);
+    for bad_hello in [
+        json!({
+            "type": "hello",
+            "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+            "instanceId": "bad-mode",
+            "mode": "arbitrary-text"
+        }),
+        json!({
+            "type": "hello",
+            "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+            "instanceId": oversized_id,
+            "mode": "edit"
+        }),
+        json!({
+            "type": "hello",
+            "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+            "instanceId": "bad\nctrl",
+            "mode": "edit"
+        }),
+        json!({
+            "type": "hello",
+            "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+            "instanceId": "single-with-place",
+            "mode": "edit",
+            "place": "lobby"
+        }),
+    ] {
+        let mut ws = open_ws(port);
+        ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ws.write_all(&build_masked_text_frame(&bad_hello.to_string()))
+            .unwrap();
+        let n = ws.read(&mut buf).unwrap();
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            reply.contains("\"type\":\"rejected\"") && reply.contains("\"retryable\":false"),
+            "expected permanent rejection for {bad_hello}, got: {reply}"
+        );
+    }
+
+    // 3. Reusing an `instanceId` closes the previous socket instead of leaking it open.
+    let mut first_ws = open_ws(port);
+    first_ws
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let hello_same = json!({
+        "type": "hello",
+        "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
+        "instanceId": "dup-studio",
+        "mode": "edit"
+    })
+    .to_string();
+    first_ws
+        .write_all(&build_masked_text_frame(&hello_same))
+        .unwrap();
+    let _ = first_ws.read(&mut buf).unwrap();
+
+    let mut second_ws = open_ws(port);
+    second_ws
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    second_ws
+        .write_all(&build_masked_text_frame(&hello_same))
+        .unwrap();
+    let _ = second_ws.read(&mut buf).unwrap();
+
+    // First socket should receive Close / EOF promptly.
+    let mut closed_old = false;
+    for _ in 0..4 {
+        match first_ws.read(&mut buf) {
+            Ok(0) => {
+                closed_old = true;
+                break;
+            }
+            Ok(n) if buf[..n].contains(&0x88) => {
+                closed_old = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        closed_old,
+        "expected superseded socket to be closed by server"
+    );
+    drop(second_ws);
+
+    // 4. A half-sent HTTP request must NOT block `shutdown()` or leave `companion.json` behind.
+    let mut slow_client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow_client.write_all(b"GET /v1/ping HTTP/1.1\r\n").unwrap();
+    let start = std::time::Instant::now();
+    server.shutdown();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(constants::COMPANION_SHUTDOWN_TIMEOUT_SECS + 3),
+        "shutdown hung for {elapsed:?} with a half-open HTTP request"
+    );
+    assert!(
+        !dir.path()
+            .join(".rogrid")
+            .join(constants::COMPANION_LOCKFILE_NAME)
+            .exists(),
+        "companion.json must be removed on shutdown even with slow clients"
+    );
+    drop(slow_client);
+}
+
+#[cfg(unix)]
+#[test]
+fn companion_lockfile_refuses_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("companion-lockfile-symlink");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"sym-game\"\n",
+    );
+    let victim = dir.path().join("outside.txt");
+    write_file(dir.path(), "outside.txt", "untouched");
+
+    let rogrid_dir = dir.path().join(".rogrid");
+    fs::create_dir_all(&rogrid_dir).unwrap();
+    symlink(&victim, rogrid_dir.join(constants::COMPANION_LOCKFILE_NAME)).unwrap();
+
+    let cfg = rogrid::config::load(dir.path()).unwrap();
+    let err = CompanionServer::start(dir.path(), &cfg, 0);
+    assert!(
+        err.is_err(),
+        "expected companion start to refuse symlinked lockfile"
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+}

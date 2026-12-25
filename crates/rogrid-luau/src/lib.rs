@@ -87,21 +87,68 @@ pub fn parse(source: &str) -> ParseOutput {
 }
 
 pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
+    if source.len() >= constants::PARSER_LARGE_STACK_THRESHOLD_BYTES
+        && let Ok(output) = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("rogrid-luau-parse".to_string())
+                .stack_size(constants::PARSER_THREAD_STACK_BYTES)
+                .spawn_scoped(s, || parse_on_current_thread(source, options))
+                .and_then(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| std::io::Error::other("parser thread panicked"))
+                })
+        })
+    {
+        return output;
+    }
+
+    parse_on_current_thread(source, options)
+}
+
+fn parse_error_output(source: &str, message: String) -> ParseOutput {
+    let zero = Span {
+        begin: Position { line: 0, column: 0 },
+        end: Position { line: 0, column: 0 },
+    };
+    ParseOutput {
+        lines: source.lines().count(),
+        hot_comments: Vec::new(),
+        errors: vec![SyntaxError {
+            message,
+            span: zero,
+        }],
+        root: Block {
+            body: Vec::new(),
+            span: zero,
+        },
+    }
+}
+
+fn parse_on_current_thread(source: &str, options: &ParseOptions) -> ParseOutput {
     ensure_default_flags_initialized();
 
     // SAFETY: `source` is a valid UTF-8 buffer of `source.len()` bytes; `ParseResultGuard`
     // frees the returned C++ buffer unconditionally even if decoding unwinds.
     let raw =
         unsafe { ffi::rogrid_luau_parse(source.as_ptr(), source.len(), options.capture_comments) };
-    assert!(!raw.is_null(), "rogrid_luau_parse returned null");
+    if raw.is_null() {
+        return parse_error_output(
+            source,
+            "Luau parser failed internally (exception or out of memory)".to_string(),
+        );
+    }
     let guard = ParseResultGuard(raw);
 
     let decoded = unsafe {
         let res = &*guard.0;
-        assert!(
-            !res.data_ptr.is_null(),
-            "rogrid_luau_parse returned null binary AST buffer"
-        );
+        if res.data_ptr.is_null() || res.data_len == 0 {
+            drop(guard);
+            return parse_error_output(
+                source,
+                "rogrid_luau_parse returned empty AST buffer".to_string(),
+            );
+        }
         let bytes = slice::from_raw_parts(res.data_ptr, res.data_len);
         decode::decode_parse_result(bytes)
     };
@@ -114,24 +161,7 @@ pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
             errors: payload.errors,
             root: payload.root,
         },
-        Err(err) => {
-            let zero = Span {
-                begin: Position { line: 0, column: 0 },
-                end: Position { line: 0, column: 0 },
-            };
-            ParseOutput {
-                lines: source.lines().count(),
-                hot_comments: Vec::new(),
-                errors: vec![SyntaxError {
-                    message: format!("failed to decode Luau AST: {err}"),
-                    span: zero,
-                }],
-                root: Block {
-                    body: Vec::new(),
-                    span: zero,
-                },
-            }
-        }
+        Err(err) => parse_error_output(source, format!("failed to decode Luau AST: {err}")),
     }
 }
 
@@ -207,11 +237,17 @@ return {
         let mut if_chain = String::from(
             "--!strict\nlocal function f(x: number): number\n\tif x == 0 then return 0\n",
         );
-        for i in 1..=150 {
+        for i in 1..=950 {
             if_chain.push_str(&format!("\telseif x == {i} then return {i}\n"));
         }
         if_chain.push_str("\telse return -1 end\nend\nreturn f\n");
-        let if_out = parse(&if_chain);
+        // Verify 950-branch elseif chains do not overflow even when called from a 1 MiB stack thread.
+        let if_out = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || parse(&if_chain))
+            .unwrap()
+            .join()
+            .unwrap();
         assert!(!if_out.has_errors(), "{:?}", if_out.errors);
 
         let mut concat = String::from("--!strict\nlocal s = \"0\"");

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use rogrid_luau::{AstType, Span};
@@ -202,6 +202,23 @@ impl LuauType {
         }
     }
 
+    /// Counts total AST nodes in this resolved type for alias-expansion complexity budgeting.
+    fn node_count(&self) -> usize {
+        match self {
+            Self::String
+            | Self::Number
+            | Self::Boolean
+            | Self::Nil
+            | Self::Roblox(_)
+            | Self::LiteralString(_)
+            | Self::LiteralBool(_) => 1,
+            Self::Optional(inner) | Self::Array(inner) => 1 + inner.node_count(),
+            Self::Union(items) => 1 + items.iter().map(Self::node_count).sum::<usize>(),
+            Self::Map { key, value } => 1 + key.node_count() + value.node_count(),
+            Self::Record(fields) => 1 + fields.iter().map(|(_, v)| v.node_count()).sum::<usize>(),
+        }
+    }
+
     /// Renders a valid `--!strict` Luau type expression.
     pub fn to_luau_type(&self) -> String {
         self.render_luau_type(false)
@@ -350,25 +367,53 @@ pub fn lower_ast_type(ty: &AstType, scope_requires: &BTreeMap<String, String>) -
     }
 }
 
+struct ResolveCtx {
+    visiting: BTreeSet<(PathBuf, String)>,
+    memo: HashMap<(PathBuf, String), LuauType>,
+    remaining_nodes: usize,
+}
+
+impl ResolveCtx {
+    fn new() -> Self {
+        Self {
+            visiting: BTreeSet::new(),
+            memo: HashMap::new(),
+            remaining_nodes: constants::MAX_TYPE_RESOLUTION_NODES,
+        }
+    }
+
+    fn consume_nodes(&mut self, count: usize) -> Result<(), String> {
+        if count > self.remaining_nodes {
+            return Err(format!(
+                "boundary type expansion exceeds maximum complexity ({} nodes)",
+                constants::MAX_TYPE_RESOLUTION_NODES
+            ));
+        }
+        self.remaining_nodes -= count;
+        Ok(())
+    }
+}
+
 pub fn resolve_type(
     expr: &TypeExpr,
     module: &ModuleIr,
     project: &ProjectIr,
 ) -> Result<LuauType, String> {
-    let mut visiting = BTreeSet::new();
-    resolve_inner(expr, module, project, &mut visiting, 0)
+    let mut ctx = ResolveCtx::new();
+    resolve_inner(expr, module, project, &mut ctx, 0)
 }
 
 fn resolve_inner(
     expr: &TypeExpr,
     module: &ModuleIr,
     project: &ProjectIr,
-    visiting: &mut BTreeSet<(PathBuf, String)>,
+    ctx: &mut ResolveCtx,
     depth: usize,
 ) -> Result<LuauType, String> {
     if depth > constants::MAX_TYPE_RESOLUTION_DEPTH {
         return Err("type alias nesting exceeds maximum depth".to_string());
     }
+    ctx.consume_nodes(1)?;
 
     match expr {
         TypeExpr::Nil { .. } => Ok(LuauType::Nil),
@@ -388,7 +433,7 @@ fn resolve_inner(
             name,
             module,
             project,
-            visiting,
+            ctx,
             depth,
         ),
         TypeExpr::Union { types, .. } => {
@@ -396,7 +441,7 @@ fn resolve_inner(
             let mut has_nil = false;
 
             for ty in types {
-                let item = resolve_inner(ty, module, project, visiting, depth + 1)?;
+                let item = resolve_inner(ty, module, project, ctx, depth + 1)?;
                 push_union_item(item, &mut resolved, &mut has_nil);
             }
 
@@ -419,7 +464,7 @@ fn resolve_inner(
         TypeExpr::Intersection { types, .. } => {
             let mut merged_fields: Vec<(String, LuauType)> = Vec::new();
             for ty in types {
-                let item = resolve_inner(ty, module, project, visiting, depth + 1)?;
+                let item = resolve_inner(ty, module, project, ctx, depth + 1)?;
                 match item {
                     LuauType::Record(fields) => {
                         for (k, v) in fields {
@@ -453,8 +498,8 @@ fn resolve_inner(
                 && let Some(idx) = indexer
             {
                 let (key_expr, val_expr) = idx.as_ref();
-                let key = resolve_inner(key_expr, module, project, visiting, depth + 1)?;
-                let value = resolve_inner(val_expr, module, project, visiting, depth + 1)?;
+                let key = resolve_inner(key_expr, module, project, ctx, depth + 1)?;
+                let value = resolve_inner(val_expr, module, project, ctx, depth + 1)?;
                 if key == LuauType::Number {
                     return Ok(LuauType::Array(Box::new(value)));
                 }
@@ -473,7 +518,7 @@ fn resolve_inner(
 
             let mut fields = Vec::with_capacity(props.len());
             for (name, prop_expr) in props {
-                let prop_ty = resolve_inner(prop_expr, module, project, visiting, depth + 1)?;
+                let prop_ty = resolve_inner(prop_expr, module, project, ctx, depth + 1)?;
                 fields.push((name.clone(), prop_ty));
             }
             Ok(LuauType::Record(fields))
@@ -503,7 +548,7 @@ fn resolve_reference(
     name: &str,
     module: &ModuleIr,
     project: &ProjectIr,
-    visiting: &mut BTreeSet<(PathBuf, String)>,
+    ctx: &mut ResolveCtx,
     depth: usize,
 ) -> Result<LuauType, String> {
     if let Some(module_binding) = prefix {
@@ -554,7 +599,7 @@ fn resolve_reference(
             alias,
             target_mod,
             project,
-            visiting,
+            ctx,
             depth,
         );
     }
@@ -581,7 +626,7 @@ fn resolve_reference(
             alias,
             module,
             project,
-            visiting,
+            ctx,
             depth,
         );
     }
@@ -599,7 +644,7 @@ fn expand_alias(
     alias: &TypeAliasIr,
     owner_module: &ModuleIr,
     project: &ProjectIr,
-    visiting: &mut BTreeSet<(PathBuf, String)>,
+    ctx: &mut ResolveCtx,
     depth: usize,
 ) -> Result<LuauType, String> {
     if alias.has_generics {
@@ -608,13 +653,20 @@ fn expand_alias(
         ));
     }
     let key = (owner_path.to_path_buf(), name.to_string());
-    if !visiting.insert(key.clone()) {
+    if let Some(cached) = ctx.memo.get(&key).cloned() {
+        ctx.consume_nodes(cached.node_count())?;
+        return Ok(cached);
+    }
+    if !ctx.visiting.insert(key.clone()) {
         return Err(format!(
             "cyclic type alias `{name}` is not supported on RoGrid boundaries"
         ));
     }
-    let result = resolve_inner(&alias.ty, owner_module, project, visiting, depth + 1);
-    visiting.remove(&key);
+    let result = resolve_inner(&alias.ty, owner_module, project, ctx, depth + 1);
+    ctx.visiting.remove(&key);
+    if let Ok(ref resolved) = result {
+        ctx.memo.insert(key, resolved.clone());
+    }
     result
 }
 

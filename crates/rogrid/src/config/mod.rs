@@ -1,5 +1,7 @@
 mod validate;
 
+pub use validate::validate_scope_name;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;

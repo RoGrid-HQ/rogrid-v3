@@ -1,7 +1,7 @@
 use std::env;
-use std::fs;
-use std::io::{self, IsTerminal};
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::Args;
@@ -88,6 +88,7 @@ fn resolve_plan_noninteractive(cwd: &Path, args: InitArgs) -> Result<InitPlan, S
     };
 
     let places = parse_places_list(args.places.unwrap_or_default());
+    validate_place_names(&places)?;
 
     let toml_preview = render_rogrid_toml(&name, &places);
     config::parse_str(&toml_preview).map_err(|err| err.to_string())?;
@@ -184,6 +185,7 @@ fn resolve_plan_interactive(cwd: &Path, args: InitArgs) -> Result<Option<InitPla
                         if parsed.is_empty() {
                             return Err("Enter at least one place name".to_string());
                         }
+                        validate_place_names(&parsed)?;
                         let preview = render_rogrid_toml(&name_for_check, &parsed);
                         config::parse_str(&preview)
                             .map(|_| ())
@@ -204,6 +206,7 @@ fn resolve_plan_interactive(cwd: &Path, args: InitArgs) -> Result<Option<InitPla
         }
     };
 
+    validate_place_names(&places)?;
     let toml_preview = render_rogrid_toml(&name, &places);
     config::parse_str(&toml_preview).map_err(|err| err.to_string())?;
 
@@ -253,15 +256,34 @@ fn resolve_plan_interactive(cwd: &Path, args: InitArgs) -> Result<Option<InitPla
 }
 
 fn execute_plan(plan: &InitPlan, interactive: bool) -> Result<(), String> {
-    if plan.target_dir.exists() && !plan.target_dir.is_dir() {
-        return Err(format!(
-            "`{}` exists and is not a directory",
-            plan.target_dir.display()
-        ));
+    validate_place_names(&plan.places)?;
+
+    match fs::symlink_metadata(&plan.target_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to initialize into symlink `{}`",
+                    plan.target_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "`{}` exists and is not a directory",
+                    plan.target_dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect `{}`: {err}",
+                plan.target_dir.display()
+            ));
+        }
     }
 
     let config_path = plan.target_dir.join(constants::CONFIG_FILE_NAME);
-    if config_path.exists() {
+    if path_entry_exists(&config_path)? {
         return Err(format!(
             "`{}` already exists in `{}`",
             constants::CONFIG_FILE_NAME,
@@ -269,10 +291,25 @@ fn execute_plan(plan: &InitPlan, interactive: bool) -> Result<(), String> {
         ));
     }
 
+    let planned_dirs = build_planned_dirs(plan);
+    for dir_rel in &planned_dirs {
+        reject_symlinks_under(&plan.target_dir, dir_rel)?;
+        let dir_path = plan.target_dir.join(dir_rel);
+        if let Ok(meta) = fs::symlink_metadata(&dir_path)
+            && !meta.is_dir()
+        {
+            return Err(format!(
+                "`{}` exists and is not a directory",
+                dir_path.display()
+            ));
+        }
+    }
+
     let planned_files = build_planned_files(plan);
     for (rel, _) in &planned_files {
+        reject_symlinks_under(&plan.target_dir, rel)?;
         let dest = plan.target_dir.join(rel);
-        if dest.exists() {
+        if path_entry_exists(&dest)? {
             return Err(format!(
                 "refusing to overwrite existing file `{}`",
                 dest.display()
@@ -280,22 +317,30 @@ fn execute_plan(plan: &InitPlan, interactive: bool) -> Result<(), String> {
         }
     }
 
+    reject_symlinks_under(&plan.target_dir, Path::new(".gitignore"))?;
+
     fs::create_dir_all(&plan.target_dir)
         .map_err(|err| format!("failed to create `{}`: {err}", plan.target_dir.display()))?;
 
-    for dir_rel in build_planned_dirs(plan) {
-        let dir_path = plan.target_dir.join(&dir_rel);
+    for dir_rel in &planned_dirs {
+        let dir_path = plan.target_dir.join(dir_rel);
         fs::create_dir_all(&dir_path)
             .map_err(|err| format!("failed to create `{}`: {err}", dir_path.display()))?;
     }
 
     for (rel, contents) in &planned_files {
+        reject_symlinks_under(&plan.target_dir, rel)?;
         let dest = plan.target_dir.join(rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
         }
-        fs::write(&dest, contents)
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|err| format!("failed to create `{}`: {err}", dest.display()))?;
+        file.write_all(contents.as_bytes())
             .map_err(|err| format!("failed to write `{}`: {err}", dest.display()))?;
     }
 
@@ -421,10 +466,26 @@ fn render_rogrid_toml(name: &str, places: &[String]) -> String {
 fn ensure_gitignore(target_dir: &Path) -> Result<(), String> {
     let gitignore_path = target_dir.join(".gitignore");
     let ignore_entry = format!("{}/", constants::DEFAULT_OUT_DIR);
-    if !gitignore_path.exists() {
-        fs::write(&gitignore_path, format!("{ignore_entry}\n"))
-            .map_err(|err| format!("failed to write `.gitignore`: {err}"))?;
-        return Ok(());
+    match fs::symlink_metadata(&gitignore_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&gitignore_path)
+                .map_err(|err| format!("failed to write `.gitignore`: {err}"))?;
+            file.write_all(format!("{ignore_entry}\n").as_bytes())
+                .map_err(|err| format!("failed to write `.gitignore`: {err}"))?;
+            return Ok(());
+        }
+        Err(err) => return Err(format!("failed to inspect `.gitignore`: {err}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to follow symlink at `.gitignore`".to_string());
+            }
+            if !meta.is_file() {
+                return Err("`.gitignore` exists and is not a regular file".to_string());
+            }
+        }
     }
 
     let existing = fs::read_to_string(&gitignore_path)
@@ -442,6 +503,58 @@ fn ensure_gitignore(target_dir: &Path) -> Result<(), String> {
         updated.push('\n');
         fs::write(&gitignore_path, updated)
             .map_err(|err| format!("failed to update `.gitignore`: {err}"))?;
+    }
+    Ok(())
+}
+
+fn validate_place_names(places: &[String]) -> Result<(), String> {
+    for place in places {
+        config::validate_scope_name("place", place).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn path_entry_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to inspect `{}`: {err}", path.display())),
+    }
+}
+
+fn reject_symlinks_under(base_dir: &Path, relative_path: &Path) -> Result<(), String> {
+    let mut cur = base_dir.to_path_buf();
+    let mut has_normal = false;
+    for component in relative_path.components() {
+        match component {
+            Component::Normal(part) => {
+                has_normal = true;
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing to follow symlink at `{}`",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(format!("failed to inspect `{}`: {err}", cur.display()));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "refusing to write unsafe path `{}` outside the project directory",
+                    relative_path.display()
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err("refusing to write empty relative path".to_string());
     }
     Ok(())
 }

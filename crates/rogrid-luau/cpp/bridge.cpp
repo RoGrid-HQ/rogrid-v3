@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace
@@ -24,48 +25,69 @@ struct OwnedParseResult
 
 extern "C" bool rogrid_luau_set_bool_flag(const char* name_ptr, size_t name_len, bool value)
 {
-    if (!name_ptr || name_len == 0)
-        return false;
-
-    for (Luau::FValue<bool>* flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+    try
     {
-        if (std::strlen(flag->name) == name_len && std::memcmp(flag->name, name_ptr, name_len) == 0)
-        {
-            flag->value = value;
-            return true;
-        }
-    }
+        if (!name_ptr || name_len == 0)
+            return false;
 
-    return false;
+        for (Luau::FValue<bool>* flag = Luau::FValue<bool>::list; flag; flag = flag->next)
+        {
+            if (std::strlen(flag->name) == name_len && std::memcmp(flag->name, name_ptr, name_len) == 0)
+            {
+                flag->value = value;
+                return true;
+            }
+        }
+
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 extern "C" RoGridLuauParseResult* rogrid_luau_parse(const char* source_ptr, size_t source_len, bool capture_comments)
 {
-    auto* owned = new OwnedParseResult();
-    owned->ffi.owner = owned;
+    try
+    {
+        auto owned = std::make_unique<OwnedParseResult>();
+        owned->ffi.owner = owned.get();
 
-    const char* safePtr = source_ptr ? source_ptr : "";
-    Luau::Allocator allocator;
-    Luau::AstNameTable names(allocator);
+        const char* safePtr = source_ptr ? source_ptr : "";
+        Luau::Allocator allocator;
+        Luau::AstNameTable names(allocator);
 
-    Luau::ParseOptions options;
-    options.captureComments = capture_comments;
-    options.storeCstData = false;
+        Luau::ParseOptions options;
+        options.captureComments = capture_comments;
+        options.storeCstData = false;
 
-    Luau::ParseResult result = Luau::Parser::parse(safePtr, source_len, names, allocator, options);
+        Luau::ParseResult result = Luau::Parser::parse(safePtr, source_len, names, allocator, options);
 
-    owned->data = rogrid_luau::serializeParseResultBin(result);
-    owned->ffi.data_ptr = owned->data.empty() ? nullptr : owned->data.data();
-    owned->ffi.data_len = owned->data.size();
+        owned->data = rogrid_luau::serializeParseResultBin(result);
+        owned->ffi.data_ptr = owned->data.empty() ? nullptr : owned->data.data();
+        owned->ffi.data_len = owned->data.size();
 
-    return &owned->ffi;
+        return &owned.release()->ffi;
+    }
+    catch (...)
+    {
+        return nullptr;
+    }
 }
 
 extern "C" void rogrid_luau_parse_result_free(RoGridLuauParseResult* result)
 {
-    if (!result)
-        return;
+    try
+    {
+        if (!result)
+            return;
 
-    auto* owned = static_cast<OwnedParseResult*>(result->owner);
-    delete owned;
+        auto* owned = static_cast<OwnedParseResult*>(result->owner);
+        delete owned;
+    }
+    catch (...)
+    {
+        // Never allow C++ exceptions to unwind across the extern "C" boundary.
+    }
 }

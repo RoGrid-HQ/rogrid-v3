@@ -18,15 +18,20 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::config::ProjectConfig;
 use crate::constants;
 use lockfile::CompanionLockfile;
-use state::{CompanionState, OutboundCommand, StudioSession};
+use state::{CompanionState, OutboundCommand, SessionReject, StudioSession};
 
 #[derive(Debug)]
 pub enum CompanionStartError {
@@ -65,7 +70,7 @@ impl std::error::Error for CompanionStartError {}
 struct AppContext {
     port: u16,
     state: Arc<CompanionState>,
-    conn_limit: Arc<Semaphore>,
+    ws_limit: Arc<Semaphore>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -122,12 +127,14 @@ impl CompanionServer {
         let lockfile_path = project_root
             .join(config.out_dir_path())
             .join(constants::COMPANION_LOCKFILE_NAME);
-        lockfile.write_to(&lockfile_path).map_err(|err| {
-            CompanionStartError::Other(format!(
-                "failed to write `{}`: {err}",
-                lockfile_path.display()
-            ))
-        })?;
+        lockfile
+            .write_to(project_root, &lockfile_path)
+            .map_err(|err| {
+                CompanionStartError::Other(format!(
+                    "failed to write `{}`: {err}",
+                    lockfile_path.display()
+                ))
+            })?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -140,10 +147,11 @@ impl CompanionServer {
             })?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let http_limit = Arc::new(Semaphore::new(constants::COMPANION_MAX_CONNECTIONS));
         let ctx = AppContext {
             port: actual_port,
             state: Arc::clone(&state),
-            conn_limit: Arc::new(Semaphore::new(constants::COMPANION_MAX_CONNECTIONS)),
+            ws_limit: Arc::new(Semaphore::new(constants::COMPANION_MAX_CONNECTIONS)),
             shutdown_rx: shutdown_rx.clone(),
         };
 
@@ -153,14 +161,70 @@ impl CompanionServer {
                     return;
                 };
                 let app = build_router(ctx);
-                let mut wait_shutdown = shutdown_rx;
-                let _ = axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = wait_shutdown.wait_for(|&v| v).await;
-                    })
-                    .await;
+                let mut wait_shutdown = shutdown_rx.clone();
+                let mut conn_tasks: JoinSet<()> = JoinSet::new();
+
+                loop {
+                    while conn_tasks.try_join_next().is_some() {}
+
+                    let accepted = tokio::select! {
+                        _ = wait_shutdown.wait_for(|&v| v) => break,
+                        res = listener.accept() => res,
+                    };
+
+                    let Ok((stream, _addr)) = accepted else {
+                        continue;
+                    };
+
+                    let Ok(http_permit) = Arc::clone(&http_limit).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+
+                    let service = TowerToHyperService::new(app.clone());
+                    let mut conn_shutdown = shutdown_rx.clone();
+
+                    conn_tasks.spawn(async move {
+                        let _permit = http_permit;
+                        let io = TokioIo::new(stream);
+                        let mut builder = http1::Builder::new();
+                        builder
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(
+                                constants::COMPANION_HEADER_READ_TIMEOUT_SECS,
+                            ))
+                            .max_buf_size(constants::COMPANION_MAX_HEADER_BYTES);
+                        let conn = builder.serve_connection(io, service).with_upgrades();
+                        tokio::pin!(conn);
+
+                        tokio::select! {
+                            _ = &mut conn => {}
+                            _ = wait_for_shutdown(&mut conn_shutdown) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(constants::COMPANION_SHUTDOWN_TIMEOUT_SECS),
+                                    &mut conn,
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                }
+
+                let drain = async { while conn_tasks.join_next().await.is_some() {} };
+                if tokio::time::timeout(
+                    Duration::from_secs(constants::COMPANION_SHUTDOWN_TIMEOUT_SECS),
+                    drain,
+                )
+                .await
+                .is_err()
+                {
+                    conn_tasks.abort_all();
+                }
             });
-            runtime.shutdown_timeout(Duration::from_secs(1));
+            runtime.shutdown_timeout(Duration::from_secs(
+                constants::COMPANION_SHUTDOWN_TIMEOUT_SECS,
+            ));
         });
 
         Ok(Self {
@@ -193,7 +257,7 @@ impl CompanionServer {
         if new_path != self.lockfile_path {
             self.lockfile.remove_if_owned(&self.lockfile_path);
         }
-        if updated.write_to(&new_path).is_ok() {
+        if updated.write_to(&self.project_root, &new_path).is_ok() {
             self.lockfile_path = new_path;
             self.lockfile = updated;
         }
@@ -208,11 +272,11 @@ impl CompanionServer {
     }
 
     pub fn shutdown(&mut self) {
+        self.lockfile.remove_if_owned(&self.lockfile_path);
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.server_thread.take() {
             let _ = handle.join();
         }
-        self.lockfile.remove_if_owned(&self.lockfile_path);
     }
 }
 
@@ -243,10 +307,6 @@ async fn loopback_guard(State(ctx): State<AppContext>, req: Request, next: Next)
         return json_error(StatusCode::FORBIDDEN, "disallowed Origin");
     }
 
-    let Ok(_permit) = Arc::clone(&ctx.conn_limit).try_acquire_owned() else {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "companion server is busy");
-    };
-
     next.run(req).await
 }
 
@@ -265,18 +325,9 @@ pub(crate) fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
 }
 
 fn has_disallowed_browser_origin(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let lower = origin.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
-        return true;
-    };
-    if rest.contains('/') || rest.contains('@') {
-        return true;
-    }
-    let host_only = rest.split(':').next().unwrap_or("");
-    !(host_only == "127.0.0.1" || host_only == "localhost")
+    // Companion serves only native Studio plugin and local CLI/MCP clients (never browser pages),
+    // so any request carrying a browser `Origin` header is rejected to prevent cross-port CSWSH.
+    headers.contains_key(header::ORIGIN)
 }
 
 async fn ping_route(State(ctx): State<AppContext>) -> impl IntoResponse {
@@ -301,7 +352,7 @@ async fn schema_route(State(ctx): State<AppContext>, Query(query): Query<SchemaQ
 }
 
 async fn ws_route(ws: WebSocketUpgrade, State(ctx): State<AppContext>) -> Response {
-    let Ok(permit) = Arc::clone(&ctx.conn_limit).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&ctx.ws_limit).try_acquire_owned() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "companion server is busy");
     };
     ws.max_message_size(constants::COMPANION_MAX_WS_FRAME_BYTES)
@@ -365,6 +416,48 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&v| v).await;
 }
 
+fn validate_session_field(label: &str, value: &str) -> Result<(), SessionReject> {
+    if value.len() > constants::COMPANION_MAX_SESSION_FIELD_BYTES {
+        return Err(SessionReject {
+            reason: format!(
+                "invalid hello: `{label}` exceeds maximum length of {} bytes",
+                constants::COMPANION_MAX_SESSION_FIELD_BYTES
+            ),
+            retryable: false,
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(SessionReject {
+            reason: format!("invalid hello: `{label}` contains control characters"),
+            retryable: false,
+        });
+    }
+    Ok(())
+}
+
+fn validate_hello_payload(payload: &StudioHelloPayload) -> Result<(), SessionReject> {
+    if payload.instance_id.trim().is_empty() {
+        return Err(SessionReject {
+            reason: "invalid hello: missing `instanceId`".to_string(),
+            retryable: false,
+        });
+    }
+    validate_session_field("instanceId", &payload.instance_id)?;
+    if !constants::COMPANION_ALLOWED_MODES.contains(&payload.mode.as_str()) {
+        return Err(SessionReject {
+            reason: format!("invalid hello: unsupported Studio mode `{}`", payload.mode),
+            retryable: false,
+        });
+    }
+    if let Some(proj) = payload.project.as_deref() {
+        validate_session_field("project", proj)?;
+    }
+    if let Some(place) = payload.place.as_deref() {
+        validate_session_field("place", place)?;
+    }
+    Ok(())
+}
+
 async fn handle_studio_websocket(
     socket: WebSocket,
     state: Arc<CompanionState>,
@@ -375,15 +468,17 @@ async fn handle_studio_websocket(
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<OutboundCommand>();
     let mut compile_rx = state.subscribe_compile_updates();
 
-    // Step 1: Strict handshake — wait for a valid `hello` before accepting or broadcasting.
-    let handshake_deadline = Duration::from_secs(constants::COMPANION_HANDSHAKE_TIMEOUT_SECS);
+    // Step 1: Strict handshake — wait for a valid `hello` within one absolute deadline
+    // so repeated Ping/Pong frames cannot extend the handshake window indefinitely.
+    let handshake_deadline =
+        Instant::now() + Duration::from_secs(constants::COMPANION_HANDSHAKE_TIMEOUT_SECS);
     let first_text = loop {
         let next_msg = tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 let _ = ws_tx.send(Message::Close(None)).await;
                 return;
             }
-            res = tokio::time::timeout(handshake_deadline, ws_rx.next()) => res,
+            res = tokio::time::timeout_at(handshake_deadline, ws_rx.next()) => res,
         };
         match next_msg {
             Err(_) => {
@@ -431,9 +526,9 @@ async fn handle_studio_websocket(
         }
     };
 
-    if hello_payload.instance_id.trim().is_empty() {
+    if let Err(reject) = validate_hello_payload(&hello_payload) {
         let _ = ws_tx
-            .send(rejected_frame("invalid hello: missing `instanceId`", false))
+            .send(rejected_frame(&reject.reason, reject.retryable))
             .await;
         let _ = ws_tx.send(Message::Close(None)).await;
         return;
@@ -487,10 +582,17 @@ async fn handle_studio_websocket(
         return;
     }
 
-    // Step 2: Event-driven session loop (zero polling).
+    // Step 2: Event-driven session loop (zero polling) with idle timeout.
+    let idle_duration = Duration::from_secs(constants::COMPANION_IDLE_TIMEOUT_SECS);
+    let idle_sleep = tokio::time::sleep(idle_duration);
+    tokio::pin!(idle_sleep);
+
     loop {
         tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => {
+                break;
+            }
+            _ = &mut idle_sleep => {
                 break;
             }
             cmd = outbound_rx.recv() => {
@@ -504,7 +606,7 @@ async fn handle_studio_websocket(
                         let _ = ws_tx.send(rejected_frame(&reason, retryable)).await;
                         break;
                     }
-                    None => break,
+                    Some(OutboundCommand::Close) | None => break,
                 }
             }
             update = compile_rx.recv() => {
@@ -533,11 +635,18 @@ async fn handle_studio_websocket(
                 }
             }
             inbound = ws_rx.next() => {
+                idle_sleep.as_mut().reset(Instant::now() + idle_duration);
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<WsClientMessage>(&text) {
                             Ok(WsClientMessage::Hello(payload))
                             | Ok(WsClientMessage::Identity(payload)) => {
+                                if let Err(reject) = validate_hello_payload(&payload) {
+                                    let _ = ws_tx
+                                        .send(rejected_frame(&reject.reason, reject.retryable))
+                                        .await;
+                                    break;
+                                }
                                 let (res_proj, res_place) = match state.validate_and_resolve_session(
                                     payload.protocol_version,
                                     payload.project.as_deref(),
