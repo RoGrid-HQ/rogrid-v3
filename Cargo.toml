@@ -11,6 +11,7 @@ edition = "2024"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 cc = "1"
 clap = { version = "4", features = ["derive"] }
+cliclack = "0.3"
 ctrlc = "3"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 notify = "8"
