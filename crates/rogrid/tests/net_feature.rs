@@ -1502,6 +1502,50 @@ end
 return M
 "#,
         ),
+        (
+            "nested-local-reassign",
+            r#"--!strict
+local Net = require("@rogrid/net")
+local buy = Net.remote(function(player: Player, x: string) local _ = player local _ = x end)
+if math.random() > 0.5 then
+	buy = function(_player: Player, _x: string) end
+end
+return { buy = buy }
+"#,
+        ),
+        (
+            "function-local-overwrite",
+            r#"--!strict
+local Net = require("@rogrid/net")
+local buy = Net.remote(function(player: Player, x: string) local _ = player local _ = x end)
+function buy(_player: Player, _x: string) end
+return { buy = buy }
+"#,
+        ),
+        (
+            "dynamic-key-overwrite-top-level",
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M: { [string]: unknown } = {}
+M.buy = Net.remote(function(player: Player, x: string) local _ = player local _ = x end)
+local k = "buy"
+M[k] = function() end
+return M
+"#,
+        ),
+        (
+            "dynamic-key-overwrite-nested",
+            r#"--!strict
+local Net = require("@rogrid/net")
+local M: { [string]: unknown } = {}
+M.buy = Net.remote(function(player: Player, x: string) local _ = player local _ = x end)
+local function swap(k: string)
+	M[k] = function() end
+end
+swap("buy")
+return M
+"#,
+        ),
     ] {
         let dir = TempDir::new(label);
         write_file(&dir.path().join("rogrid.toml"), "[project]\nname = \"x\"\n");
@@ -1521,4 +1565,59 @@ return M
             res.diagnostics
         );
     }
+}
+
+#[test]
+fn rejects_exponential_type_alias_blowup_quickly() {
+    let dir = TempDir::new("net-exp-type-alias");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"exp\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Bomb.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+type T0 = { a: number, b: number }
+type T1 = { a: T0, b: T0, c: T0 }
+type T2 = { a: T1, b: T1, c: T1 }
+type T3 = { a: T2, b: T2, c: T2 }
+type T4 = { a: T3, b: T3, c: T3 }
+type T5 = { a: T4, b: T4, c: T4 }
+type T6 = { a: T5, b: T5, c: T5 }
+type T7 = { a: T6, b: T6, c: T6 }
+type T8 = { a: T7, b: T7, c: T7 }
+type T9 = { a: T8, b: T8, c: T8 }
+type T10 = { a: T9, b: T9, c: T9 }
+type T11 = { a: T10, b: T10, c: T10 }
+type T12 = { a: T11, b: T11, c: T11 }
+
+return {
+	send = Net.remote(function(_p: Player, _x: T12) end),
+}
+"#,
+    );
+
+    let start = std::time::Instant::now();
+    let res = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: None,
+        ..Default::default()
+    })
+    .unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "exponential alias took too long: {elapsed:?}"
+    );
+    assert!(
+        res.diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == constants::DIAG_NET_UNSUPPORTED_TYPE
+                && d.message.contains("maximum complexity")),
+        "expected complexity diagnostic, got: {:?}",
+        res.diagnostics
+    );
 }

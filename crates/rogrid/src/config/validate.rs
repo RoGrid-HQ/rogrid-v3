@@ -169,7 +169,7 @@ fn validate_place_ids(field: &str, ids: &[u64]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_scope_name(kind: &str, name: &str) -> Result<(), ConfigError> {
+pub fn validate_scope_name(kind: &str, name: &str) -> Result<(), ConfigError> {
     if name.is_empty() {
         return Err(ConfigError::Validation {
             message: format!("{kind} name must not be empty"),

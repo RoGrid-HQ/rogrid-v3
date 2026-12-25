@@ -223,6 +223,7 @@ fn build_client_prepare_block() -> String {
 }
 
 fn state_server_runtime_source() -> String {
+    let max_recovery_retries = constants::STATE_MAX_RECOVERY_RETRIES.to_string();
     luau::render_template(
         STATE_SERVER_RUNTIME_TEMPLATE,
         &[
@@ -231,6 +232,10 @@ fn state_server_runtime_source() -> String {
                 constants::ROBLOX_REMOTES_FOLDER,
             ),
             ("__ROGRID_STATE_REMOTE__", constants::ROBLOX_STATE_REMOTE),
+            (
+                "__ROGRID_STATE_MAX_RECOVERY_RETRIES__",
+                max_recovery_retries.as_str(),
+            ),
         ],
     )
 }

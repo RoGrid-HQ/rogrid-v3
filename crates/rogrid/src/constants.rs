@@ -109,6 +109,10 @@ pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 100;
 /// Maximum nested alias expansion depth when resolving Luau boundary types.
 pub const MAX_TYPE_RESOLUTION_DEPTH: usize = 32;
 
+/// Maximum total type nodes expanded during a single boundary type resolution,
+/// guarding against exponential type-alias blowup.
+pub const MAX_TYPE_RESOLUTION_NODES: usize = 4096;
+
 /// Diagnostic codes emitted by the base compiler stages and features.
 pub const DIAG_SYNTAX_ERROR: &str = "syntax/parse-error";
 pub const DIAG_LAYOUT_AMBIGUOUS_SRC: &str = "layout/ambiguous-src";
@@ -149,6 +153,9 @@ pub const GENERATED_RUNTIME_MODULE: &str = "_Runtime";
 pub const GENERATED_FLUSH_MODULE: &str = "_Flush";
 pub const GENERATED_NET_DIR: &str = "_Net";
 
+/// Safety cap on queued reliable S2C events / RPC replies buffered between Heartbeats.
+pub const NET_MAX_RELIABLE_QUEUE_LEN: usize = 4096;
+
 pub const DIAG_NET_INVALID_REMOTE: &str = "net/invalid-remote";
 pub const DIAG_NET_INVALID_OPTION: &str = "net/invalid-option";
 pub const DIAG_NET_MISSING_PLAYER_PARAM: &str = "net/missing-player-param";
@@ -178,6 +185,10 @@ pub const GENERATED_STATE_SERVER_RUNTIME_MODULE: &str = "_StateServer";
 pub const GENERATED_STATE_CLIENT_RUNTIME_MODULE: &str = "_StateClient";
 pub const GENERATED_STATE_DIR: &str = "_State";
 pub const ROBLOX_STATE_REMOTE: &str = "RoGridState";
+
+/// Maximum consecutive failed `FireClient` recovery snapshots per player before pausing
+/// automatic retries until the next state mutation.
+pub const STATE_MAX_RECOVERY_RETRIES: usize = 3;
 
 pub const DIAG_STATE_INVALID_REALM: &str = "state/invalid-realm";
 pub const DIAG_STATE_ENTRYPOINT_FORBIDDEN: &str = "state/entrypoint-forbidden";
@@ -238,8 +249,13 @@ pub const COMPANION_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const COMPANION_MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const COMPANION_MAX_CONNECTIONS: usize = 32;
 pub const COMPANION_MAX_SESSIONS: usize = 64;
+pub const COMPANION_MAX_SESSION_FIELD_BYTES: usize = 256;
 pub const COMPANION_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+pub const COMPANION_HEADER_READ_TIMEOUT_SECS: u64 = 5;
+pub const COMPANION_IDLE_TIMEOUT_SECS: u64 = 60;
+pub const COMPANION_SHUTDOWN_TIMEOUT_SECS: u64 = 2;
 pub const COMPANION_BROADCAST_CAPACITY: usize = 64;
+pub const COMPANION_ALLOWED_MODES: &[&str] = &["edit", "play_server", "play_client"];
 
 /// Stdio MCP server constants.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";

@@ -31,7 +31,10 @@ end
 
 local function notifyStateFlushed()
 	for _, fn in afterStateFlush do
-		fn()
+		local ok, err = pcall(fn)
+		if not ok then
+			warn("RoGrid: after-state-flush hook failed: " .. tostring(err))
+		end
 	end
 end
 

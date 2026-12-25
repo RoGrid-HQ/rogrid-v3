@@ -24,6 +24,7 @@ pub fn now_unix_ms() -> u64 {
 pub enum OutboundCommand {
     Text(String),
     Reject { reason: String, retryable: bool },
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,25 +332,37 @@ impl CompanionState {
         mut session: StudioSession,
     ) -> bool {
         let now = now_unix_ms();
-        let mut inner = self.inner.write().expect("companion state lock");
+        let replaced_outbound = {
+            let mut inner = self.inner.write().expect("companion state lock");
 
-        if let Some(existing) = inner.sessions.get(&session.instance_id) {
-            session.connected_at_ms = existing.session.connected_at_ms;
-        } else {
-            if inner.sessions.len() >= constants::COMPANION_MAX_SESSIONS {
-                return false;
-            }
-            session.connected_at_ms = now;
+            let replaced = if let Some(existing) = inner.sessions.get(&session.instance_id) {
+                session.connected_at_ms = existing.session.connected_at_ms;
+                if existing.connection_id != connection_id {
+                    Some(existing.outbound.clone())
+                } else {
+                    None
+                }
+            } else {
+                if inner.sessions.len() >= constants::COMPANION_MAX_SESSIONS {
+                    return false;
+                }
+                session.connected_at_ms = now;
+                None
+            };
+            session.last_seen_ms = now;
+            inner.sessions.insert(
+                session.instance_id.clone(),
+                SessionEntry {
+                    connection_id,
+                    outbound,
+                    session,
+                },
+            );
+            replaced
+        };
+        if let Some(old_tx) = replaced_outbound {
+            let _ = old_tx.send(OutboundCommand::Close);
         }
-        session.last_seen_ms = now;
-        inner.sessions.insert(
-            session.instance_id.clone(),
-            SessionEntry {
-                connection_id,
-                outbound,
-                session,
-            },
-        );
         true
     }
 
@@ -545,6 +558,16 @@ fn validate_session_inner(
             });
         }
         return Ok((Some(inner.project_name.clone()), None));
+    }
+
+    if !is_multi_place && let Some(p) = synced_place {
+        return Err(SessionReject {
+            reason: format!(
+                "project `{}` is single-place and does not declare place `{p}`",
+                inner.project_name
+            ),
+            retryable: false,
+        });
     }
 
     if is_multi_place

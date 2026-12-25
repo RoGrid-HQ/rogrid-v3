@@ -244,4 +244,63 @@ fn cli_init_scaffolds_single_and_multi_place_projects_noninteractively_and_refus
         .expect("run bad rogrid init");
     assert!(!bad.status.success());
     assert!(!dir.path().join("bad-game").exists());
+
+    // 4. Rejects path-traversal and TOML-injection payloads in `--places`.
+    for evil_places in ["../escaped", "lobby] \n [places.\"../escaped\""] {
+        let evil = Command::new(rogrid_bin())
+            .args([
+                "init",
+                "evil-game",
+                "--places",
+                evil_places,
+                "--no-git",
+                "--yes",
+            ])
+            .current_dir(dir.path())
+            .output()
+            .expect("run evil places init");
+        assert!(
+            !evil.status.success(),
+            "expected `--places {evil_places}` to fail"
+        );
+        assert!(!dir.path().join("evil-game").exists());
+        assert!(!dir.path().join("escaped").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_init_refuses_dangling_and_gitignore_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("init-symlinks");
+    let victim = dir.path().join("outside-victim.txt");
+    write_file(&victim, "keep-me");
+
+    // 1. Dangling symlink at `rogrid.toml` must be refused without creating the target.
+    let proj1 = dir.path().join("proj-dangling");
+    let dangling_target = dir.path().join("should-not-exist.toml");
+    std::fs::create_dir_all(&proj1).unwrap();
+    symlink(&dangling_target, proj1.join("rogrid.toml")).unwrap();
+
+    let out1 = Command::new(rogrid_bin())
+        .args(["init", "--yes", "--no-git"])
+        .current_dir(&proj1)
+        .output()
+        .expect("run init with dangling symlink");
+    assert!(!out1.status.success());
+    assert!(!dangling_target.exists());
+
+    // 2. Symlinked `.gitignore` must be refused without overwriting the victim file.
+    let proj2 = dir.path().join("proj-gitignore");
+    std::fs::create_dir_all(&proj2).unwrap();
+    symlink(&victim, proj2.join(".gitignore")).unwrap();
+
+    let out2 = Command::new(rogrid_bin())
+        .args(["init", "--yes", "--no-git"])
+        .current_dir(&proj2)
+        .output()
+        .expect("run init with symlinked gitignore");
+    assert!(!out2.status.success());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
 }

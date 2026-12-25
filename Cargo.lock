@@ -909,6 +909,8 @@ dependencies = [
  "cliclack",
  "ctrlc",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "notify",
  "rogrid-luau",
  "serde",

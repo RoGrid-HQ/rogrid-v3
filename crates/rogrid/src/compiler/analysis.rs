@@ -71,8 +71,12 @@ struct TableState {
     /// Exported calls stored on fields of this table in declaration order.
     /// Multiple entries for the same field name are preserved so duplicate diagnostics fire.
     fields: Vec<(String, TrackedCall)>,
-    /// Fields written inside conditional/nested blocks since their last unconditional write.
+    /// Fields written inside conditional/nested blocks (or via dynamic index writes)
+    /// since their last unconditional write.
     conditional_writes: HashMap<String, Span>,
+    /// Set if a dynamic key write (`M[k] = ...`) occurred on this table inside a nested
+    /// block or function, making any field of this table potentially modified at runtime.
+    dynamic_nested_write: Option<Span>,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +316,8 @@ struct ModuleAnalyzer {
     method_locals: HashMap<LocalId, MethodAlias>,
     /// Maps a top-level local's `LocalId` to a tracked call value (`local buy = Net.remote(...)`).
     local_call_bindings: HashMap<LocalId, TrackedCall>,
+    /// Locals reassigned inside a conditional/nested block since their last unconditional write.
+    conditional_local_writes: HashMap<LocalId, Span>,
     /// Shared heap of tracked table literals so aliases (`local A = M`) share identity.
     tables: Vec<TableState>,
     /// Maps a local's `LocalId` to a tracked table identity.
@@ -331,6 +337,7 @@ impl ModuleAnalyzer {
             module_locals: HashMap::new(),
             method_locals: HashMap::new(),
             local_call_bindings: HashMap::new(),
+            conditional_local_writes: HashMap::new(),
             tables: Vec::new(),
             local_tables: HashMap::new(),
             seen_member_calls: HashSet::new(),
@@ -375,6 +382,7 @@ impl ModuleAnalyzer {
         self.tables.push(TableState {
             fields,
             conditional_writes: HashMap::new(),
+            dynamic_nested_write: None,
         });
         id
     }
@@ -421,17 +429,30 @@ impl ModuleAnalyzer {
 
                     // Walk nested expressions inside RHS first (for nested calls/mutations).
                     self.record_top_level_member_call(val, &scope_snapshot);
-                    let call_binding = self.resolve_exportable_call(val, &scope_snapshot);
+                    let call_binding =
+                        self.resolve_exportable_call_with_mutation(val, &scope_snapshot);
                     let module_target = self.resolve_module_target(val);
                     let method_alias = self.resolve_method_alias(val);
 
                     if *is_exported {
-                        if let Some(call) = call_binding.clone() {
-                            self.push_exported_call(var.name.clone(), call);
+                        if let Some((call, mutation_span)) = call_binding.clone() {
+                            if let Some(m_span) = mutation_span {
+                                self.ambiguous_mutations.push(AmbiguousExportMutation {
+                                    export_name: var.name.clone(),
+                                    require_target: call.require_target,
+                                    method: call.method_name,
+                                    decl_span: call.span,
+                                    mutation_span: m_span,
+                                });
+                            } else {
+                                self.push_exported_call(var.name.clone(), call);
+                            }
                         }
                     } else if let Expr::Table { items, .. } = unwrap_group_and_assertion(val) {
-                        let table_exports = self.collect_table_exports(items, &scope_snapshot);
+                        let (table_exports, cond_writes) =
+                            self.collect_table_exports_with_mutations(items, &scope_snapshot);
                         let tid = self.alloc_table(table_exports);
+                        self.tables[tid.0 as usize].conditional_writes = cond_writes;
                         self.local_tables.insert(var.id, tid);
                         for item in items {
                             self.record_top_level_member_call(&item.value, &scope_snapshot);
@@ -453,8 +474,11 @@ impl ModuleAnalyzer {
                     if let Some(method) = method_alias {
                         self.method_locals.insert(var.id, method);
                     }
-                    if let Some(call) = call_binding {
+                    if let Some((call, mutation_span)) = call_binding {
                         self.local_call_bindings.insert(var.id, call);
+                        if let Some(m_span) = mutation_span {
+                            self.conditional_local_writes.insert(var.id, m_span);
+                        }
                     }
                 }
 
@@ -467,13 +491,30 @@ impl ModuleAnalyzer {
                 self.set_lexical_binding(&name.name, None);
                 self.walk_function_nested(func);
             }
-            Stat::Function { name, func, .. } => {
-                // `function M.buy(...) end` overwrites `M.buy` with a plain function — clear any
-                // previously tracked export on `M.buy` so RoGrid cannot wire stale metadata!
-                if let Some((table_id, field_name)) = self.extract_table_field_target(name) {
-                    let table = &mut self.tables[table_id.0 as usize];
-                    table.fields.retain(|(f, _)| f != &field_name);
-                    table.conditional_writes.remove(&field_name);
+            Stat::Function { name, func, span } => {
+                // `function M.buy(...) end` or `function buy(...) end` overwrites the target with
+                // a plain function — clear any previously tracked export or mark dynamic writes.
+                match name.unwrap_group() {
+                    Expr::Local {
+                        id, name: var_name, ..
+                    } => {
+                        self.module_locals.remove(id);
+                        self.method_locals.remove(id);
+                        self.local_call_bindings.remove(id);
+                        self.local_tables.remove(id);
+                        self.conditional_local_writes.remove(id);
+                        self.update_lexical_assignment(var_name, None);
+                    }
+                    other => {
+                        if let Some((table_id, field_name)) = self.extract_table_field_target(other)
+                        {
+                            let table = &mut self.tables[table_id.0 as usize];
+                            table.fields.retain(|(f, _)| f != &field_name);
+                            table.conditional_writes.remove(&field_name);
+                        } else if let Some(table_id) = self.extract_dynamic_table_target(other) {
+                            self.mark_table_dynamic_write_top_level(table_id, *span);
+                        }
+                    }
                 }
                 self.walk_expr_nested(name);
                 self.walk_function_nested(func);
@@ -483,7 +524,7 @@ impl ModuleAnalyzer {
                 self.record_top_level_member_call(expr, &scope_snapshot);
                 self.walk_expr_nested(expr);
             }
-            Stat::Assign { vars, values, .. } => {
+            Stat::Assign { vars, values, span } => {
                 let scope_snapshot = self.current_scope_requires();
 
                 for (i, lhs) in vars.iter().enumerate() {
@@ -494,6 +535,7 @@ impl ModuleAnalyzer {
                                 self.method_locals.remove(id);
                                 self.local_call_bindings.remove(id);
                                 self.local_tables.remove(id);
+                                self.conditional_local_writes.remove(id);
                                 self.update_lexical_assignment(name, None);
                             }
                             other => {
@@ -503,6 +545,10 @@ impl ModuleAnalyzer {
                                     let table = &mut self.tables[table_id.0 as usize];
                                     table.fields.retain(|(f, _)| f != &field_name);
                                     table.conditional_writes.remove(&field_name);
+                                } else if let Some(table_id) =
+                                    self.extract_dynamic_table_target(other)
+                                {
+                                    self.mark_table_dynamic_write_top_level(table_id, *span);
                                 }
                             }
                         }
@@ -514,13 +560,15 @@ impl ModuleAnalyzer {
                         Expr::Local { id, name, .. } => {
                             let module_target = self.resolve_module_target(val);
                             let method_alias = self.resolve_method_alias(val);
-                            let call_binding = self.resolve_exportable_call(val, &scope_snapshot);
+                            let call_binding =
+                                self.resolve_exportable_call_with_mutation(val, &scope_snapshot);
 
                             self.record_top_level_member_call(val, &scope_snapshot);
 
                             self.module_locals.remove(id);
                             self.method_locals.remove(id);
                             self.local_call_bindings.remove(id);
+                            self.conditional_local_writes.remove(id);
 
                             if let Some(target) = module_target.clone() {
                                 self.module_locals.insert(*id, target);
@@ -528,15 +576,19 @@ impl ModuleAnalyzer {
                             if let Some(method) = method_alias {
                                 self.method_locals.insert(*id, method);
                             }
-                            if let Some(call) = call_binding {
+                            if let Some((call, mutation_span)) = call_binding {
                                 self.local_call_bindings.insert(*id, call);
+                                if let Some(m_span) = mutation_span {
+                                    self.conditional_local_writes.insert(*id, m_span);
+                                }
                             }
                             self.update_lexical_assignment(name, module_target);
 
                             if let Expr::Table { items, .. } = unwrap_group_and_assertion(val) {
-                                let table_exports =
-                                    self.collect_table_exports(items, &scope_snapshot);
+                                let (table_exports, cond_writes) = self
+                                    .collect_table_exports_with_mutations(items, &scope_snapshot);
                                 let tid = self.alloc_table(table_exports);
+                                self.tables[tid.0 as usize].conditional_writes = cond_writes;
                                 self.local_tables.insert(*id, tid);
                                 for item in items {
                                     self.record_top_level_member_call(&item.value, &scope_snapshot);
@@ -557,15 +609,22 @@ impl ModuleAnalyzer {
                             if let Some((table_id, field_name)) =
                                 self.extract_table_field_target(other)
                             {
-                                let resolved = self.resolve_exportable_call(val, &scope_snapshot);
+                                let resolved = self
+                                    .resolve_exportable_call_with_mutation(val, &scope_snapshot);
                                 let table = &mut self.tables[table_id.0 as usize];
                                 // An unconditional top-level write supersedes earlier conditional writes.
                                 table.conditional_writes.remove(&field_name);
-                                if let Some(call) = resolved {
-                                    table.fields.push((field_name, call));
+                                if let Some((call, mutation_span)) = resolved {
+                                    table.fields.push((field_name.clone(), call));
+                                    if let Some(m_span) = mutation_span {
+                                        table.conditional_writes.insert(field_name, m_span);
+                                    }
                                 } else {
                                     table.fields.retain(|(f, _)| f != &field_name);
                                 }
+                            } else if let Some(table_id) = self.extract_dynamic_table_target(other)
+                            {
+                                self.mark_table_dynamic_write_top_level(table_id, *span);
                             }
                             self.walk_expr_nested(lhs);
                             self.walk_expr_nested(val);
@@ -577,11 +636,26 @@ impl ModuleAnalyzer {
                     self.walk_expr_nested(extra);
                 }
             }
-            Stat::CompoundAssign { var, value, .. } => {
-                if let Some((table_id, field_name)) = self.extract_table_field_target(var) {
-                    let table = &mut self.tables[table_id.0 as usize];
-                    table.fields.retain(|(f, _)| f != &field_name);
-                    table.conditional_writes.remove(&field_name);
+            Stat::CompoundAssign { var, value, span } => {
+                match var.unwrap_group() {
+                    Expr::Local { id, name, .. } => {
+                        self.module_locals.remove(id);
+                        self.method_locals.remove(id);
+                        self.local_call_bindings.remove(id);
+                        self.local_tables.remove(id);
+                        self.conditional_local_writes.remove(id);
+                        self.update_lexical_assignment(name, None);
+                    }
+                    other => {
+                        if let Some((table_id, field_name)) = self.extract_table_field_target(other)
+                        {
+                            let table = &mut self.tables[table_id.0 as usize];
+                            table.fields.retain(|(f, _)| f != &field_name);
+                            table.conditional_writes.remove(&field_name);
+                        } else if let Some(table_id) = self.extract_dynamic_table_target(other) {
+                            self.mark_table_dynamic_write_top_level(table_id, *span);
+                        }
+                    }
                 }
                 self.walk_expr_nested(var);
                 self.walk_expr_nested(value);
@@ -590,9 +664,20 @@ impl ModuleAnalyzer {
                 let scope_snapshot = self.current_scope_requires();
                 match unwrap_return_export_target(&values[0]) {
                     Expr::Table { items, .. } => {
-                        let exports = self.collect_table_exports(items, &scope_snapshot);
+                        let (exports, cond_writes) =
+                            self.collect_table_exports_with_mutations(items, &scope_snapshot);
                         for (name, call) in exports {
-                            self.push_exported_call(name, call);
+                            if let Some(&mutation_span) = cond_writes.get(&name) {
+                                self.ambiguous_mutations.push(AmbiguousExportMutation {
+                                    export_name: name,
+                                    require_target: call.require_target,
+                                    method: call.method_name,
+                                    decl_span: call.span,
+                                    mutation_span,
+                                });
+                            } else {
+                                self.push_exported_call(name, call);
+                            }
                         }
                         for item in items {
                             self.record_top_level_member_call(&item.value, &scope_snapshot);
@@ -602,7 +687,12 @@ impl ModuleAnalyzer {
                         if let Some(&tid) = self.local_tables.get(id) {
                             let table = self.tables[tid.0 as usize].clone();
                             for (name, call) in table.fields {
-                                if let Some(&mutation_span) = table.conditional_writes.get(&name) {
+                                if let Some(mutation_span) = table
+                                    .conditional_writes
+                                    .get(&name)
+                                    .copied()
+                                    .or(table.dynamic_nested_write)
+                                {
                                     self.ambiguous_mutations.push(AmbiguousExportMutation {
                                         export_name: name,
                                         require_target: call.require_target,
@@ -745,37 +835,44 @@ impl ModuleAnalyzer {
         });
     }
 
-    fn resolve_exportable_call(
+    fn resolve_exportable_call_with_mutation(
         &self,
         expr: &Expr,
         scope_requires: &BTreeMap<String, String>,
-    ) -> Option<TrackedCall> {
+    ) -> Option<(TrackedCall, Option<Span>)> {
         if let Some(call) = self.match_tracked_call(expr, scope_requires) {
-            return Some(call);
+            return Some((call, None));
         }
         if let Expr::Local { id, .. } = unwrap_group_and_assertion(expr)
             && let Some(call) = self.local_call_bindings.get(id)
         {
-            return Some(call.clone());
+            return Some((call.clone(), self.conditional_local_writes.get(id).copied()));
         }
         None
     }
 
-    fn collect_table_exports(
+    fn collect_table_exports_with_mutations(
         &self,
         items: &[TableItem],
         scope_requires: &BTreeMap<String, String>,
-    ) -> Vec<(String, TrackedCall)> {
+    ) -> (Vec<(String, TrackedCall)>, HashMap<String, Span>) {
         let mut out = Vec::new();
+        let mut cond_writes = HashMap::new();
         for item in items {
             let Some(export_name) = item.string_key() else {
                 continue;
             };
-            if let Some(call) = self.resolve_exportable_call(&item.value, scope_requires) {
-                out.push((export_name.to_string(), call));
+            if let Some((call, mutation_span)) =
+                self.resolve_exportable_call_with_mutation(&item.value, scope_requires)
+            {
+                let name = export_name.to_string();
+                if let Some(span) = mutation_span {
+                    cond_writes.insert(name.clone(), span);
+                }
+                out.push((name, call));
             }
         }
-        out
+        (out, cond_writes)
     }
 
     fn push_exported_call(&mut self, export_name: String, call: TrackedCall) {
@@ -812,12 +909,41 @@ impl ModuleAnalyzer {
             .map(|tid| (tid, field))
     }
 
-    fn record_conditional_table_write(&mut self, lhs: &Expr, span: Span) {
+    fn extract_dynamic_table_target(&self, expr: &Expr) -> Option<TableId> {
+        let Expr::IndexExpr { expr, index, .. } = expr.unwrap_group() else {
+            return None;
+        };
+        if matches!(index.unwrap_group(), Expr::String { .. }) {
+            return None;
+        }
+        let Expr::Local { id, .. } = expr.unwrap_group() else {
+            return None;
+        };
+        self.local_tables.get(id).copied()
+    }
+
+    fn mark_table_dynamic_write_top_level(&mut self, table_id: TableId, span: Span) {
+        let table = &mut self.tables[table_id.0 as usize];
+        let existing_fields: Vec<String> = table.fields.iter().map(|(f, _)| f.clone()).collect();
+        for field in existing_fields {
+            table.conditional_writes.entry(field).or_insert(span);
+        }
+    }
+
+    fn record_conditional_write(&mut self, lhs: &Expr, span: Span) {
+        if let Expr::Local { id, .. } = lhs.unwrap_group() {
+            self.conditional_local_writes.entry(*id).or_insert(span);
+            return;
+        }
         if let Some((table_id, field_name)) = self.extract_table_field_target(lhs) {
             self.tables[table_id.0 as usize]
                 .conditional_writes
                 .entry(field_name)
                 .or_insert(span);
+        } else if let Some(table_id) = self.extract_dynamic_table_target(lhs) {
+            self.tables[table_id.0 as usize]
+                .dynamic_nested_write
+                .get_or_insert(span);
         }
     }
 
@@ -876,13 +1002,13 @@ impl ModuleAnalyzer {
                 self.walk_function_nested(func);
             }
             Stat::Function { name, func, span } => {
-                self.record_conditional_table_write(name, *span);
+                self.record_conditional_write(name, *span);
                 self.walk_expr_nested(name);
                 self.walk_function_nested(func);
             }
             Stat::Assign { vars, values, span } => {
                 for (i, lhs) in vars.iter().enumerate() {
-                    self.record_conditional_table_write(lhs, *span);
+                    self.record_conditional_write(lhs, *span);
                     if let Expr::Local { id, name, .. } = lhs.unwrap_group() {
                         if let Some(val) = values.get(i) {
                             let module_target = self.resolve_module_target(val);
@@ -909,7 +1035,7 @@ impl ModuleAnalyzer {
                 }
             }
             Stat::CompoundAssign { var, value, span } => {
-                self.record_conditional_table_write(var, *span);
+                self.record_conditional_write(var, *span);
                 self.walk_expr_nested(var);
                 self.walk_expr_nested(value);
             }

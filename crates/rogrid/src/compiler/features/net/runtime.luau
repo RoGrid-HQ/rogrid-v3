@@ -8,6 +8,8 @@ local RunService = game:GetService("RunService")
 local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
 
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
+local MAX_RELIABLE_QUEUE_LEN = assert(tonumber("__ROGRID_MAX_RELIABLE_QUEUE_LEN__"))
+local EXPOSE_SERVER_ERRORS = "__ROGRID_EXPOSE_SERVER_ERRORS__" == "true"
 
 export type Check<A...> = (A...) -> boolean
 
@@ -169,7 +171,12 @@ local function runChecks(checks: { RuntimeCheckFn }?, player: Player, ...: unkno
 		return true
 	end
 	for _, checkFn in checks do
-		if not checkFn(player, ...) then
+		local ok, allowed = pcall(checkFn, player, ...)
+		if not ok then
+			warn("RoGrid: remote check threw an error: " .. tostring(allowed))
+			return false
+		end
+		if not allowed then
 			return false
 		end
 	end
@@ -245,6 +252,11 @@ local function dispatchReply(
 	end
 	ensureFlushHook()
 	if shouldQueueReliable() then
+		if #reliableQueue >= MAX_RELIABLE_QUEUE_LEN then
+			warn("RoGrid: reliable outbox reached capacity; sending reply for `" .. id .. "` immediately")
+			sendReplyNow(id, ev, player, reqId, ok, args)
+			return
+		end
 		local entry: QueuedReliable = {
 			kind = "reply",
 			id = id,
@@ -336,7 +348,12 @@ local function registerServerRequest<A..., R...>(
 		end, ...)
 
 		if not callOk then
-			dispatchReply(id, ev, player, reqId, false, { tostring(resultOrErr), n = 1 })
+			local errText = tostring(resultOrErr)
+			warn("RoGrid: remote `" .. id .. "` threw an error: " .. errText)
+			local clientErr = if EXPOSE_SERVER_ERRORS
+				then errText
+				else "RoGrid: internal server error for " .. id
+			dispatchReply(id, ev, player, reqId, false, { clientErr, n = 1 })
 			return
 		end
 
@@ -448,6 +465,10 @@ end
 
 local function enqueueReliableEvent(ev: RemoteEvent, players: { Player }, ...: unknown)
 	if #players == 0 then
+		return
+	end
+	if #reliableQueue >= MAX_RELIABLE_QUEUE_LEN then
+		warn("RoGrid: reliable outbox reached capacity; dropping event `" .. ev.Name .. "`")
 		return
 	end
 	local entry: QueuedReliable = {

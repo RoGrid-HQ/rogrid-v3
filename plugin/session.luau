@@ -206,6 +206,17 @@ function Session.create(options: SessionOptions): SessionHandle
 
 		if connectionGen == gen and not closedSynchronously then
 			activeSocket = created
+			task.delay(Config.HANDSHAKE_TIMEOUT_SEC, function()
+				if alive and connectionGen == gen and connectingInFlight then
+					connectingInFlight = false
+					closeSocket()
+					if not silent then
+						state.status = "error"
+						state.lastError = "Handshake timed out waiting for rogrid dev"
+						notify()
+					end
+				end
+			end)
 		else
 			created.close()
 		end

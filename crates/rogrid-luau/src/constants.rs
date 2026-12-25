@@ -19,3 +19,10 @@ pub const AST_BIN_VERSION: u8 = 1;
 /// Maximum AST nesting depth accepted by the binary decoder (above Luau's own parser
 /// recursion limit of 1000 so valid Luau never hits a decode panic).
 pub const MAX_AST_DECODE_DEPTH: usize = 2048;
+
+/// Stack size (bytes) used when parsing larger Luau sources so deeply nested `elseif`
+/// chains up to Luau's own recursion limit cannot overflow small platform stacks (e.g. 1 MiB).
+pub const PARSER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Source size threshold (bytes) above which parsing runs on a dedicated larger-stack thread.
+pub const PARSER_LARGE_STACK_THRESHOLD_BYTES: usize = 512;

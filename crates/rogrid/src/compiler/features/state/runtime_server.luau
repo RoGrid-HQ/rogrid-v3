@@ -9,6 +9,7 @@ local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
 
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 local STATE_REMOTE = "__ROGRID_STATE_REMOTE__"
+local MAX_RECOVERY_RETRIES = assert(tonumber("__ROGRID_STATE_MAX_RECOVERY_RETRIES__"))
 
 -- Structured wire patch opcodes: every change travels as `{ key, op, payload? }` so
 -- string/number/Player/Team keys never need escaping and user values can never collide.
@@ -162,21 +163,37 @@ local deeplyFrozenTables: { [Map]: boolean } =
 local dirtyStores: { [StoreRecord]: boolean } = {}
 local dirtyVisibility: { [StoreRecord]: { [unknown]: boolean } } = {}
 local pendingSubscribers: { [Player]: boolean } = {}
+local recoveringPlayers: { [Player]: boolean } = {}
+local recoveryFailures: { [Player]: number } = {}
+local pausedRecovery: { [Player]: boolean } = {}
 local pendingStores: { [StoreRecord]: boolean } = {}
 
 local serverStarted = false
+
+local function thawInner(value: unknown, visiting: { [Map]: boolean }): unknown
+	if typeof(value) ~= "table" then
+		return value
+	end
+	local tbl = value :: Map
+	if visiting[tbl] then
+		error("RoGrid: cyclic tables cannot be stored in state")
+	end
+	visiting[tbl] = true
+	local copy = table.clone(tbl)
+	for k, v in copy do
+		if typeof(v) == "table" then
+			copy[k] = thawInner(v, visiting)
+		end
+	end
+	visiting[tbl] = nil
+	return copy
+end
 
 local function thaw(value: unknown): unknown
 	if typeof(value) ~= "table" then
 		return value
 	end
-	local copy = table.clone(value :: Map)
-	for k, v in copy do
-		if typeof(v) == "table" then
-			copy[k] = thaw(v)
-		end
-	end
-	return copy
+	return thawInner(value, {})
 end
 
 local function deepFreezeInner(value: unknown, visiting: { [Map]: boolean }): unknown
@@ -184,8 +201,11 @@ local function deepFreezeInner(value: unknown, visiting: { [Map]: boolean }): un
 		return value
 	end
 	local tbl = value :: Map
-	if deeplyFrozenTables[tbl] or visiting[tbl] then
+	if deeplyFrozenTables[tbl] then
 		return tbl
+	end
+	if visiting[tbl] then
+		error("RoGrid: cyclic tables cannot be stored in state")
 	end
 	visiting[tbl] = true
 	for _, v in tbl do
@@ -225,11 +245,16 @@ end
 
 -- Single-pass diff + deep freeze: computes the minimal wire patch from `old` to `new`
 -- while recursively freezing every mutable table reachable from `new` (even nested
--- tables inside a user-supplied shallow-frozen table).
-local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
+-- tables inside a user-supplied shallow-frozen table) and rejecting cyclic tables.
+local function diffSealInner(
+	key: unknown,
+	old: unknown,
+	new: unknown,
+	visiting: { [Map]: boolean }
+): Patch?
 	if valuesEqual(old, new) then
 		if typeof(new) == "table" and not deeplyFrozenTables[new :: Map] then
-			deepFreeze(new)
+			deepFreezeInner(new, visiting)
 		end
 		return nil
 	end
@@ -241,17 +266,21 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 	end
 
 	local newTbl = new :: Map
+	if visiting[newTbl] then
+		error("RoGrid: cyclic tables cannot be stored in state")
+	end
 	if typeof(old) ~= "table" then
-		return { key, OP_SET, deepFreeze(newTbl) }
+		return { key, OP_SET, deepFreezeInner(newTbl, visiting) }
 	end
 
+	visiting[newTbl] = true
 	local oldTbl = old :: Map
 	local children: { Patch }? = nil
 
 	for field, v in newTbl do
 		local ov = oldTbl[field]
 		if ov ~= v or (typeof(v) == "table" and not deeplyFrozenTables[v :: Map]) then
-			local childPatch = diffSeal(field, ov, v)
+			local childPatch = diffSealInner(field, ov, v, visiting)
 			if childPatch ~= nil then
 				local list = children or {}
 				children = list
@@ -268,6 +297,8 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 		end
 	end
 
+	visiting[newTbl] = nil
+
 	if not table.isfrozen(newTbl) then
 		table.freeze(newTbl)
 	end
@@ -277,6 +308,10 @@ local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
 		return nil
 	end
 	return { key, OP_EDIT, children }
+end
+
+local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
+	return diffSealInner(key, old, new, {})
 end
 
 local function makeFullPatch(store: StoreRecord, rowKey: unknown, patchKey: unknown): Patch
@@ -355,12 +390,16 @@ local function applyViewerChange(viewers: ViewerSet, target: ViewerTarget, allow
 			error("RoGrid: state viewer target must be a Player or { Player }")
 		end
 	elseif typeof(target) == "table" then
-		for _, item in target :: { Player } do
-			if typeof(item) == "Instance" and item:IsA("Player") then
-				setPlayerAccess(viewers, item, allow)
+		local validated: { Player } = {}
+		for _, item in target :: { unknown } do
+			if typeof(item) == "Instance" and (item :: Instance):IsA("Player") then
+				table.insert(validated, item :: Player)
 			else
 				error("RoGrid: state viewer list must contain Player instances")
 			end
+		end
+		for _, player in validated do
+			setPlayerAccess(viewers, player, allow)
 		end
 	else
 		error("RoGrid: state viewer target must be a Player or { Player }")
@@ -768,32 +807,41 @@ end
 local function syncInitialStoreForPlayer(
 	outputs: { [Player]: PendingPlayerOutput },
 	store: StoreRecord,
-	targetPlayer: Player
+	targetPlayer: Player,
+	isRecovery: boolean
 )
 	if store.kind == "global" then
 		local viewers = store.globalViewers
 		local seen = store.globalSeen
 		assert(viewers ~= nil and seen ~= nil, "RoGrid: invalid global store")
-		if not seen[targetPlayer] and canView(viewers, targetPlayer) then
-			seen[targetPlayer] = true
-			queueStorePatch(
-				outputs,
-				targetPlayer,
-				store,
-				makeFullPatch(store, GLOBAL_KEY, store.name)
-			)
+		if not seen[targetPlayer] then
+			if canView(viewers, targetPlayer) then
+				seen[targetPlayer] = true
+				queueStorePatch(
+					outputs,
+					targetPlayer,
+					store,
+					makeFullPatch(store, GLOBAL_KEY, store.name)
+				)
+			elseif isRecovery then
+				queueStorePatch(outputs, targetPlayer, store, { store.name :: unknown, OP_REMOVE })
+			end
 		end
 	elseif store.kind == "player" and not store.public then
 		local seen = store.privateSeen
 		assert(seen ~= nil, "RoGrid: invalid private player store")
-		if not seen[targetPlayer] and store.live[targetPlayer] ~= nil then
-			seen[targetPlayer] = true
-			queueStorePatch(
-				outputs,
-				targetPlayer,
-				store,
-				makeFullPatch(store, targetPlayer, store.name)
-			)
+		if not seen[targetPlayer] then
+			if store.live[targetPlayer] ~= nil then
+				seen[targetPlayer] = true
+				queueStorePatch(
+					outputs,
+					targetPlayer,
+					store,
+					makeFullPatch(store, targetPlayer, store.name)
+				)
+			elseif isRecovery then
+				queueStorePatch(outputs, targetPlayer, store, { store.name :: unknown, OP_REMOVE })
+			end
 		end
 	else
 		local seenByKey = store.seenByKey
@@ -914,6 +962,9 @@ local function cleanupPlayer(leavingPlayer: Player)
 	removedPlayers[leavingPlayer] = true
 	subscribedPlayers[leavingPlayer] = nil
 	pendingSubscribers[leavingPlayer] = nil
+	recoveringPlayers[leavingPlayer] = nil
+	recoveryFailures[leavingPlayer] = nil
+	pausedRecovery[leavingPlayer] = nil
 
 	for _, store in storeByHandle do
 		if store.globalViewers ~= nil then
@@ -961,7 +1012,21 @@ local function flushReplication(remote: RemoteEvent)
 		return
 	end
 
-	-- 1. Diff and freeze ONLY dirty rows in O(size_of_dirty_rows).
+	-- Resume players whose repeated recovery retries were paused once new state edits arrive.
+	if next(pausedRecovery) ~= nil and (next(dirtyStores) ~= nil or next(dirtyVisibility) ~= nil) then
+		for targetPlayer in pausedRecovery do
+			if targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
+				recoveryFailures[targetPlayer] = 0
+				recoveringPlayers[targetPlayer] = true
+				pendingSubscribers[targetPlayer] = true
+			end
+		end
+		table.clear(pausedRecovery)
+	end
+
+	-- 1. Diff and freeze ONLY dirty rows in O(size_of_dirty_rows). Isolate per-row
+	--    sealing errors (e.g. locked metatable or cyclic table) so one bad row can
+	--    never stall replication for other stores or block reliable net traffic.
 	local patchesByStore: { [StoreRecord]: { [unknown]: Patch } } = {}
 	for store in dirtyStores do
 		local storePatches: { [unknown]: Patch } = {}
@@ -970,9 +1035,15 @@ local function flushReplication(remote: RemoteEvent)
 					or (store.kind == "player" and not store.public)
 				then store.name
 				else key
-			local patch = diffSeal(patchKey, store.base[key], store.live[key])
-			if patch ~= nil then
-				storePatches[key] = patch
+			local ok, patchOrErr = pcall(diffSeal, patchKey, store.base[key], store.live[key])
+			if ok then
+				if patchOrErr ~= nil then
+					storePatches[key] = patchOrErr :: Patch
+				end
+			else
+				local label = if store.name ~= "" then store.name else store.kind
+				warn("RoGrid: failed to seal state `" .. label .. "`: " .. tostring(patchOrErr))
+				store.live[key] = store.base[key]
 			end
 		end
 		table.clear(store.dirty)
@@ -987,6 +1058,7 @@ local function flushReplication(remote: RemoteEvent)
 	if next(subscribedPlayers) == nil and next(pendingSubscribers) == nil then
 		table.clear(dirtyVisibility)
 		table.clear(pendingStores)
+		table.clear(recoveringPlayers)
 		return
 	end
 
@@ -995,15 +1067,18 @@ local function flushReplication(remote: RemoteEvent)
 	-- 2a. Snapshot newly subscribed (or recovering) players across all registered stores.
 	local newSubs: { [Player]: boolean } = {}
 	for targetPlayer in pendingSubscribers do
+		local isRecovery = recoveringPlayers[targetPlayer] == true
+		recoveringPlayers[targetPlayer] = nil
 		if targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
 			subscribedPlayers[targetPlayer] = true
 			newSubs[targetPlayer] = true
 			for _, store in storesByName do
-				syncInitialStoreForPlayer(outputs, store, targetPlayer)
+				syncInitialStoreForPlayer(outputs, store, targetPlayer, isRecovery)
 			end
 		end
 	end
 	table.clear(pendingSubscribers)
+	table.clear(recoveringPlayers)
 
 	-- 2b. Snapshot late-registered stores only for already-subscribed players,
 	--     without suppressing same-frame patches/hides on other stores.
@@ -1012,7 +1087,7 @@ local function flushReplication(remote: RemoteEvent)
 		snapshottedStores[store] = true
 		for targetPlayer in subscribedPlayers do
 			if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-				syncInitialStoreForPlayer(outputs, store, targetPlayer)
+				syncInitialStoreForPlayer(outputs, store, targetPlayer, false)
 			end
 		end
 	end
@@ -1025,11 +1100,30 @@ local function flushReplication(remote: RemoteEvent)
 		end
 		if store.kind == "global" then
 			local patch = storePatches[GLOBAL_KEY]
+			local viewers = store.globalViewers
 			local seen = store.globalSeen
-			if patch ~= nil and seen ~= nil then
+			if patch ~= nil and viewers ~= nil and seen ~= nil then
+				local toRemove: { Player }? = nil
 				for targetPlayer in seen do
 					if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-						queueStorePatch(outputs, targetPlayer, store, patch)
+						if canView(viewers, targetPlayer) then
+							queueStorePatch(outputs, targetPlayer, store, patch)
+						else
+							local list = toRemove or {}
+							toRemove = list
+							table.insert(list, targetPlayer)
+							queueStorePatch(
+								outputs,
+								targetPlayer,
+								store,
+								{ store.name :: unknown, OP_REMOVE }
+							)
+						end
+					end
+				end
+				if toRemove ~= nil then
+					for _, p in toRemove do
+						seen[p] = nil
 					end
 				end
 			end
@@ -1197,10 +1291,26 @@ local function flushReplication(remote: RemoteEvent)
 				end
 			end
 			if #batch > 0 then
-				local ok = pcall(remote.FireClient, remote, targetPlayer, batch)
-				if not ok and targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
+				local ok, sendErr = pcall(remote.FireClient, remote, targetPlayer, batch)
+				if ok then
+					recoveryFailures[targetPlayer] = nil
+					pausedRecovery[targetPlayer] = nil
+				elseif targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
 					resetPlayerSyncState(targetPlayer)
-					pendingSubscribers[targetPlayer] = true
+					local attempts = (recoveryFailures[targetPlayer] or 0) + 1
+					recoveryFailures[targetPlayer] = attempts
+					if attempts <= MAX_RECOVERY_RETRIES then
+						recoveringPlayers[targetPlayer] = true
+						pendingSubscribers[targetPlayer] = true
+					else
+						pausedRecovery[targetPlayer] = true
+						warn(
+							"RoGrid: state replication to "
+								.. targetPlayer.Name
+								.. " failed repeatedly: "
+								.. tostring(sendErr)
+						)
+					end
 				end
 			end
 		end
@@ -1260,7 +1370,10 @@ local function startServer()
 	end)
 
 	RunService.Heartbeat:Connect(function()
-		flushReplication(remote)
+		local ok, err = pcall(flushReplication, remote)
+		if not ok then
+			warn("RoGrid: state replication flush failed: " .. tostring(err))
+		end
 		Flush.notifyStateFlushed()
 	end)
 end
