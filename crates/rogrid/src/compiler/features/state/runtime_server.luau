@@ -5,6 +5,8 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
+local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
+
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 local STATE_REMOTE = "__ROGRID_STATE_REMOTE__"
 
@@ -1205,11 +1207,23 @@ local function flushReplication(remote: RemoteEvent)
 	end
 end
 
+local function hasPendingState(): boolean
+	if not serverStarted then
+		return false
+	end
+	return next(dirtyStores) ~= nil
+		or next(dirtyVisibility) ~= nil
+		or next(pendingSubscribers) ~= nil
+		or next(pendingStores) ~= nil
+end
+
 local function startServer()
 	if serverStarted or not RunService:IsServer() then
 		return
 	end
 	serverStarted = true
+
+	Flush.registerState(hasPendingState)
 
 	local remote = ensureStateRemote()
 
@@ -1247,6 +1261,7 @@ local function startServer()
 
 	RunService.Heartbeat:Connect(function()
 		flushReplication(remote)
+		Flush.notifyStateFlushed()
 	end)
 end
 

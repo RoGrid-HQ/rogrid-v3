@@ -61,7 +61,14 @@ fn emit_place_net_runtime(
         return;
     }
 
-    // 1. Emit shared `_Runtime.luau` into ReplicatedStorage/RoGrid/_Runtime.luau
+    // 1. Emit shared `_Flush.luau` and `_Runtime.luau` into ReplicatedStorage/RoGrid/
+    let flush_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
+        "{}.{}",
+        constants::GENERATED_FLUSH_MODULE,
+        constants::LUAU_EXTENSION
+    ));
+    emit_plan.insert(flush_path, luau::FLUSH_RUNTIME_SOURCE);
+
     let runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
         "{}.{}",
         constants::GENERATED_RUNTIME_MODULE,
@@ -189,7 +196,7 @@ fn build_server_boot_blocks(
             let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
             match (ep.direction, ep.kind()) {
                 (EndpointDirection::ClientToServer, EndpointKind::Request) => {
-                    prepare.push_str(&format!("\tRuntime.ensureFunction(\"{id}\")\n"));
+                    prepare.push_str(&format!("\tRuntime.ensureRequest(\"{id}\")\n"));
                 }
                 _ => {
                     prepare.push_str(&format!(

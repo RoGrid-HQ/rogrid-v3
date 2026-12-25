@@ -1278,3 +1278,200 @@ assert(aliceWallet.wallet.coins == 123, "automatic FireClient recovery must deli
 "#,
     );
 }
+
+#[test]
+fn lune_net_and_state_causal_ordering_and_rpc_edge_cases() {
+    let dir = TempDir::new("lune-net-state-ordering");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"causal-order\"\n",
+    );
+    write_file(
+        &dir.path().join("src/client/Hud.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local ShopState = require("@state/server/Shop")
+
+export type BoughtPayload = {
+	item: string,
+	tag: string,
+}
+
+local log: { { kind: string, coins: number, item: string, tag: string } } = {}
+
+local onBought = Net.remote(function(payload: BoughtPayload)
+	local coins = if ShopState.wallet ~= nil then ShopState.wallet.coins else -1
+	table.insert(log, {
+		kind = "onBought",
+		coins = coins,
+		item = payload.item,
+		tag = payload.tag,
+	})
+end)
+
+return {
+	onBought = onBought,
+	log = log,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/Shop.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local State = require("@rogrid/state")
+local Hud = require("@net/client/Hud")
+
+local wallet = State.player({
+	coins = 100,
+	purchases = 0,
+})
+
+local function allowPositive(_player: Player, price: number): boolean
+	return price > 0
+end
+
+local buy = Net.remote({ check = allowPositive }, function(player: Player, price: number): boolean
+	local w = wallet.edit(player)
+	if w.coins < price then
+		return false
+	end
+	w.coins -= price
+	local payload = { item = "sword", tag = "original" }
+	Hud.onBought.fire(player, payload)
+	-- Mutating payload after `fire` must NOT affect queued delivery, and `w` must stay writable!
+	payload.tag = "mutated_after_fire"
+	w.purchases += 1
+	return true
+end)
+
+local pingCoins = Net.remote(function(player: Player): number
+	return wallet.get(player).coins
+end)
+
+local multiNil = Net.remote(function(_player: Player): (string?, string, number?)
+	return nil, "ok", nil
+end)
+
+local editThenThrow = Net.remote(function(player: Player): boolean
+	wallet.edit(player).coins -= 7
+	error("intentional server boom")
+end)
+
+return {
+	wallet = wallet,
+	buy = buy,
+	pingCoins = pingCoins,
+	multiNil = multiNil,
+	editThenThrow = editThenThrow,
+}
+"#,
+    );
+
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+
+    run_lune_script(
+        dir.path(),
+        r#"
+local serverBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot")
+world.server.require(serverBoot)
+assert(#world.spawnedErrors == 0, "server boot errored: " .. tostring(world.spawnedErrors[1]))
+
+local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
+
+-- 1. Frame-1 startup RPC: Alice boots and immediately calls `Shop.buy(10)` BEFORE any Heartbeat.
+local alice, aliceClient = world.addPlayer("Alice", nil)
+aliceClient.require(clientBoot)
+local aliceShopNet = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
+local aliceShopState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Shop)
+local aliceHud = aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid.Hud)
+
+local buyResult = nil
+local coinsRightAfterBuy = nil
+local purchasesRightAfterBuy = nil
+local hudLenRightAfterBuy = nil
+
+local buyCo = coroutine.create(function()
+	buyResult = aliceShopNet.buy(10)
+	coinsRightAfterBuy = aliceShopState.wallet.coins
+	purchasesRightAfterBuy = aliceShopState.wallet.purchases
+	hudLenRightAfterBuy = #aliceHud.log
+end)
+local okStart, startErr = coroutine.resume(buyCo)
+assert(okStart, tostring(startErr))
+-- Because state is pending (initial subscribe + dirty wallet), reply waits for Heartbeat.
+assert(buyResult == nil, "buy should wait for Heartbeat state flush")
+
+world.stepHeartbeat()
+
+-- Client sees: (a) state updated to 90 coins & 1 purchase (draft stayed writable across fire!),
+-- (b) onBought ran BEFORE buy returned and ALREADY saw coins == 90 with deep-copied tag == "original",
+-- (c) buy returned true and saw coins == 90 & purchases == 1 & onBought already recorded!
+assert(buyResult == true, "expected buy to return true")
+assert(coinsRightAfterBuy == 90, "expected coins == 90 immediately after buy(), got " .. tostring(coinsRightAfterBuy))
+assert(purchasesRightAfterBuy == 1, "draft must stay writable after Hud.onBought.fire")
+assert(hudLenRightAfterBuy == 1, "onBought must run BEFORE buy() returns")
+assert(aliceHud.log[1].coins == 90, "onBought handler must see updated coins == 90, got " .. tostring(aliceHud.log[1].coins))
+assert(aliceHud.log[1].tag == "original", "queued S2C payload must be deep-copied at fire() time")
+
+-- 2. Fast path: when no state is dirty, read-only RPC returns immediately without Heartbeat!
+local immediateCoins = aliceShopNet.pingCoins()
+assert(immediateCoins == 90, "fast-path read-only RPC must return immediately")
+
+-- 3. Multiple return values with interior & trailing nils are preserved accurately.
+local r1, r2, r3 = aliceShopNet.multiNil()
+assert(r1 == nil and r2 == "ok" and r3 == nil, "nil-preserving multi-return failed")
+
+-- 4. Validation failure & failed check deliver clean client errors (never hang).
+local badArgOk, badArgErr = pcall(function()
+	(aliceShopNet.buy :: any)("not-a-number")
+end)
+assert(not badArgOk and string.find(tostring(badArgErr), "invalid arguments", 1, true) ~= nil, "expected validation error, got: " .. tostring(badArgErr))
+
+local badCheckOk, badCheckErr = pcall(function()
+	aliceShopNet.buy(-5)
+end)
+assert(not badCheckOk and string.find(tostring(badCheckErr), "check failed", 1, true) ~= nil, "expected check error, got: " .. tostring(badCheckErr))
+
+-- 5. Handler error AFTER state edit: state still commits first, and client gets error (never hangs).
+local errReceived = nil
+local coinsOnError = nil
+local errCo = coroutine.create(function()
+	local ok, err = pcall(function()
+		aliceShopNet.editThenThrow()
+	end)
+	assert(not ok, "expected editThenThrow to error")
+	errReceived = tostring(err)
+	coinsOnError = aliceShopState.wallet.coins
+end)
+assert(coroutine.resume(errCo))
+world.stepHeartbeat()
+assert(errReceived ~= nil and string.find(errReceived, "intentional server boom", 1, true) ~= nil)
+assert(coinsOnError == 83, "state edited before server error must still be applied before error arrives")
+
+-- 6. Unserializable/failing FireClient on success reply triggers fallback error reply (never hangs).
+world.failNextFireClient(alice)
+local failReplyOk, failReplyErr = pcall(function()
+	return aliceShopNet.pingCoins()
+end)
+assert(not failReplyOk and string.find(tostring(failReplyErr), "failed to send response", 1, true) ~= nil, "expected fallback error reply, got: " .. tostring(failReplyErr))
+
+-- 7. Cancelled client coroutine awaiting a queued reply does not error or leak when Heartbeat drains.
+local cancelCo = coroutine.create(function()
+	aliceShopNet.buy(5)
+end)
+assert(coroutine.resume(cancelCo))
+assert(coroutine.status(cancelCo) == "suspended")
+coroutine.close(cancelCo)
+world.stepHeartbeat()
+assert(#world.spawnedErrors == 0, "cancelled awaiting coroutine must not produce spawned errors: " .. tostring(world.spawnedErrors[1]))
+assert(aliceShopState.wallet.coins == 78, "server state edit from buy(5) still replicated cleanly")
+"#,
+    );
+}

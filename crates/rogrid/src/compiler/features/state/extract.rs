@@ -82,9 +82,9 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
         state_ir
             .state_importer_scopes
             .insert(file.source.scope.clone());
-        match file.source.realm {
-            Realm::Server => project.add_active_realm(file.source.scope.clone(), Realm::Server),
-            _ => project.add_active_realm(file.source.scope.clone(), Realm::Shared),
+        project.add_active_realm(file.source.scope.clone(), Realm::Shared);
+        if file.source.realm == Realm::Server {
+            project.add_active_realm(file.source.scope.clone(), Realm::Server);
         }
     }
 

@@ -167,8 +167,8 @@ print(bought)
     )
     .unwrap();
     let ensure_buy_pos = server_boot
-        .find("Runtime.ensureFunction(\"@net/server/Shop:buy\")")
-        .expect("ensureFunction for buy");
+        .find("Runtime.ensureRequest(\"@net/server/Shop:buy\")")
+        .expect("ensureRequest for buy");
     let ensure_toast_pos = server_boot
         .find("Runtime.ensureEvent(\"@net/client/Notifications:toast\", false)")
         .expect("ensureEvent for toast");
@@ -193,8 +193,8 @@ print(bought)
     )
     .unwrap();
     assert!(runtime_src.contains("local cached: BaseRemoteEvent? = nil"));
-    assert!(runtime_src.contains("local cached: RemoteFunction? = nil"));
-    assert!(runtime_src.contains("ensureFunction = ensureFunction,"));
+    assert!(runtime_src.contains("local cached: RemoteEvent? = nil"));
+    assert!(runtime_src.contains("ensureRequest = ensureRequest,"));
 
     // Check client boot registers S->C handlers
     let client_boot = fs::read_to_string(
