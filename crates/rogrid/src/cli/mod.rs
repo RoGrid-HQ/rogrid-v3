@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use commands::init::InitArgs;
 use commands::plugin::PluginCommand;
 
 #[derive(Debug, Parser)]
@@ -18,6 +19,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Create a new RoGrid project (interactive in a terminal, or flag-driven for agents).
+    Init(InitArgs),
     /// Compile the project and emit Roblox output files.
     Build,
     /// Validate syntax, layout, realms, and imports without emitting files.
@@ -48,6 +51,7 @@ pub fn run() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Init(args) => commands::init::run(args),
         Command::Build => commands::build::run(),
         Command::Check => commands::check::run(),
         Command::Dev { port, no_companion } => commands::dev::run(port, no_companion),

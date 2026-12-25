@@ -140,3 +140,108 @@ fn cli_mcp_fails_fast_on_nonexistent_path() {
         "unexpected stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn cli_init_scaffolds_single_and_multi_place_projects_noninteractively_and_refuses_overwrite() {
+    let dir = TempDir::new("cli-init");
+
+    // 1. Single-place project (non-TTY auto-accepts defaults without hanging).
+    let single = Command::new(rogrid_bin())
+        .args(["init", "my-game", "--no-git"])
+        .current_dir(dir.path())
+        .output()
+        .expect("run rogrid init single");
+    assert!(
+        single.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    let game_dir = dir.path().join("my-game");
+    assert!(game_dir.join("rogrid.toml").is_file());
+    assert!(
+        std::fs::read_to_string(game_dir.join("rogrid.toml"))
+            .unwrap()
+            .contains("name = \"my-game\"")
+    );
+    assert!(game_dir.join(".gitignore").is_file());
+    assert!(game_dir.join("src/server/main.luau").is_file());
+    assert!(game_dir.join("src/client/main.luau").is_file());
+    assert!(game_dir.join("src/shared").is_dir());
+    assert!(game_dir.join(".luaurc").is_file());
+    assert!(game_dir.join(".rogrid/default.project.json").is_file());
+    assert!(game_dir.join(".rogrid/stubs/rogrid/net.luau").is_file());
+    assert!(game_dir.join(".rogrid/stubs/rogrid/state.luau").is_file());
+
+    // Refuses to overwrite existing `rogrid.toml`.
+    let rerun = Command::new(rogrid_bin())
+        .args(["init", "--yes", "--no-git"])
+        .current_dir(&game_dir)
+        .output()
+        .expect("rerun rogrid init");
+    assert!(!rerun.status.success());
+    assert!(String::from_utf8_lossy(&rerun.stderr).contains("already exists"));
+
+    // 2. Multi-place with `--no-src` and `--places lobby,arena` + existing `.gitignore` preserved.
+    let multi_dir = dir.path().join("multi-game");
+    write_file(&multi_dir.join(".gitignore"), "node_modules/\n");
+    let multi = Command::new(rogrid_bin())
+        .args([
+            "init",
+            "multi-game",
+            "--name",
+            "sky-arena",
+            "--places",
+            "lobby,arena",
+            "--no-src",
+            "--no-git",
+            "--yes",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run rogrid init multi");
+    assert!(
+        multi.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+    assert!(multi_dir.join("server/main.luau").is_file());
+    assert!(multi_dir.join("client/main.luau").is_file());
+    assert!(multi_dir.join("places/lobby/server/main.luau").is_file());
+    assert!(multi_dir.join("places/arena/server/main.luau").is_file());
+    assert!(
+        multi_dir
+            .join(".rogrid/places/lobby/default.project.json")
+            .is_file()
+    );
+    assert!(
+        multi_dir
+            .join(".rogrid/places/arena/default.project.json")
+            .is_file()
+    );
+    let gitignore = std::fs::read_to_string(multi_dir.join(".gitignore")).unwrap();
+    assert!(gitignore.contains("node_modules/"));
+    assert!(gitignore.contains(".rogrid/"));
+
+    // `rogrid check` succeeds immediately on the freshly initialized project.
+    let check_out = Command::new(rogrid_bin())
+        .arg("check")
+        .current_dir(&multi_dir)
+        .output()
+        .expect("check multi-game");
+    assert!(
+        check_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // 3. Rejects reserved place names before touching disk.
+    let bad = Command::new(rogrid_bin())
+        .args([
+            "init", "bad-game", "--places", "Shared", "--no-git", "--yes",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run bad rogrid init");
+    assert!(!bad.status.success());
+    assert!(!dir.path().join("bad-game").exists());
+}
