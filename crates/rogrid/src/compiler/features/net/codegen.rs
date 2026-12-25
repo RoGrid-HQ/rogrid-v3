@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{EndpointDirection, EndpointKind, NetIr, NetModuleIr};
 use crate::compiler::features::net::{stubs, validators};
-use crate::compiler::ir::{BootPhase, EmitPlan, ModuleIr, ProjectIr, Realm};
+use crate::compiler::ir::{BootPhase, EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm};
 use crate::compiler::layout::{
     generated_module_file_path, logical_key, path_segments, realm_rogrid_dir, service_subpath,
 };
@@ -74,7 +74,7 @@ fn emit_place_net_runtime(
         constants::GENERATED_RUNTIME_MODULE,
         constants::LUAU_EXTENSION
     ));
-    emit_plan.insert(runtime_path, runtime_module_source());
+    emit_plan.insert(runtime_path, runtime_module_source(project.emit_mode));
 
     if active_net_modules.is_empty() {
         return;
@@ -345,8 +345,12 @@ fn build_client_boot_block(
 
 const NET_RUNTIME_TEMPLATE: &str = include_str!("runtime.luau");
 
-fn runtime_module_source() -> String {
+fn runtime_module_source(emit_mode: EmitMode) -> String {
     let max_queue = constants::NET_MAX_RELIABLE_QUEUE_LEN.to_string();
+    let expose_errors = match emit_mode {
+        EmitMode::Dev => "true",
+        EmitMode::Release => "false",
+    };
     luau::render_template(
         NET_RUNTIME_TEMPLATE,
         &[
@@ -355,6 +359,7 @@ fn runtime_module_source() -> String {
                 constants::ROBLOX_REMOTES_FOLDER,
             ),
             ("__ROGRID_MAX_RELIABLE_QUEUE_LEN__", max_queue.as_str()),
+            ("__ROGRID_EXPOSE_SERVER_ERRORS__", expose_errors),
         ],
     )
 }
@@ -365,19 +370,21 @@ mod tests {
 
     #[test]
     fn embedded_net_runtime_parses_strictly_with_no_any_or_placeholders() {
-        let rendered = runtime_module_source();
-        assert!(rendered.starts_with("--!strict\n"));
-        for source in [NET_RUNTIME_TEMPLATE, rendered.as_str()] {
-            assert_eq!(source.lines().next(), Some("--!strict"));
-            assert!(!source.contains(":: any"));
-            assert!(!source.contains(": any"));
-            let parsed = rogrid_luau::parse(source);
-            assert!(
-                !parsed.has_errors(),
-                "net runtime failed to parse: {:?}",
-                parsed.errors
-            );
+        for emit_mode in [EmitMode::Release, EmitMode::Dev] {
+            let rendered = runtime_module_source(emit_mode);
+            assert!(rendered.starts_with("--!strict\n"));
+            for source in [NET_RUNTIME_TEMPLATE, rendered.as_str()] {
+                assert_eq!(source.lines().next(), Some("--!strict"));
+                assert!(!source.contains(":: any"));
+                assert!(!source.contains(": any"));
+                let parsed = rogrid_luau::parse(source);
+                assert!(
+                    !parsed.has_errors(),
+                    "net runtime failed to parse: {:?}",
+                    parsed.errors
+                );
+            }
+            assert!(!rendered.contains("__ROGRID_"));
         }
-        assert!(!rendered.contains("__ROGRID_"));
     }
 }

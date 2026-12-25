@@ -9,6 +9,7 @@ local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
 
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 local MAX_RELIABLE_QUEUE_LEN = assert(tonumber("__ROGRID_MAX_RELIABLE_QUEUE_LEN__"))
+local EXPOSE_SERVER_ERRORS = "__ROGRID_EXPOSE_SERVER_ERRORS__" == "true"
 
 export type Check<A...> = (A...) -> boolean
 
@@ -347,7 +348,12 @@ local function registerServerRequest<A..., R...>(
 		end, ...)
 
 		if not callOk then
-			dispatchReply(id, ev, player, reqId, false, { tostring(resultOrErr), n = 1 })
+			local errText = tostring(resultOrErr)
+			warn("RoGrid: remote `" .. id .. "` threw an error: " .. errText)
+			local clientErr = if EXPOSE_SERVER_ERRORS
+				then errText
+				else "RoGrid: internal server error for " .. id
+			dispatchReply(id, ev, player, reqId, false, { clientErr, n = 1 })
 			return
 		end
 

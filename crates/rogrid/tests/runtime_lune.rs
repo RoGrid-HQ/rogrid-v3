@@ -1439,7 +1439,7 @@ local badCheckOk, badCheckErr = pcall(function()
 end)
 assert(not badCheckOk and string.find(tostring(badCheckErr), "check failed", 1, true) ~= nil, "expected check error, got: " .. tostring(badCheckErr))
 
--- 5. Handler error AFTER state edit: state still commits first, and client gets error (never hangs).
+-- 5. Handler error AFTER state edit: state still commits first, and Release mode hides raw server errors.
 local errReceived = nil
 local coinsOnError = nil
 local errCo = coroutine.create(function()
@@ -1452,7 +1452,8 @@ local errCo = coroutine.create(function()
 end)
 assert(coroutine.resume(errCo))
 world.stepHeartbeat()
-assert(errReceived ~= nil and string.find(errReceived, "intentional server boom", 1, true) ~= nil)
+assert(errReceived ~= nil and string.find(errReceived, "internal server error", 1, true) ~= nil, "expected generic release error, got: " .. tostring(errReceived))
+assert(string.find(errReceived, "intentional server boom", 1, true) == nil, "release mode must not leak raw server error message: " .. tostring(errReceived))
 assert(coinsOnError == 83, "state edited before server error must still be applied before error arrives")
 
 -- 6. Unserializable/failing FireClient on success reply triggers fallback error reply (never hangs).
@@ -1472,6 +1473,43 @@ coroutine.close(cancelCo)
 world.stepHeartbeat()
 assert(#world.spawnedErrors == 0, "cancelled awaiting coroutine must not produce spawned errors: " .. tostring(world.spawnedErrors[1]))
 assert(aliceShopState.wallet.coins == 78, "server state edit from buy(5) still replicated cleanly")
+"#,
+    );
+
+    // 8. In Dev mode (`rogrid dev`), full server error strings are forwarded to the client for debugging.
+    let dev_out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        emit_mode: rogrid::compiler::EmitMode::Dev,
+    })
+    .unwrap();
+    assert!(
+        !dev_out.diagnostics.has_errors(),
+        "{:?}",
+        dev_out.diagnostics
+    );
+    run_lune_script(
+        dir.path(),
+        r#"
+local serverBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot")
+world.server.require(serverBoot)
+local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
+local alice, aliceClient = world.addPlayer("Alice", nil)
+aliceClient.require(clientBoot)
+local aliceShopNet = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
+world.stepHeartbeat()
+
+local errReceived: string? = nil
+local co = coroutine.create(function()
+	local ok, err = pcall(function()
+		aliceShopNet.editThenThrow()
+	end)
+	assert(not ok, "expected editThenThrow to error")
+	errReceived = tostring(err)
+end)
+assert(coroutine.resume(co))
+world.stepHeartbeat()
+assert(errReceived ~= nil and string.find(errReceived, "intentional server boom", 1, true) ~= nil, "dev mode must surface raw server error, got: " .. tostring(errReceived))
 "#,
     );
 }
