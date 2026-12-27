@@ -15,6 +15,7 @@ export default defineConfig({
 				ThemeSelect: './src/components/ThemeSelect.astro',
 			},
 			customCss: ['./src/styles/custom.css'],
+			markdown: { processedDirs: ['../docs'] },
 			sidebar: [
 				{
 					label: 'Getting Started',
