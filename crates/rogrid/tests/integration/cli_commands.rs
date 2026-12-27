@@ -7,6 +7,24 @@ fn rogrid_bin() -> &'static str {
 }
 
 #[test]
+fn cli_version_prints_package_version() {
+    let out = Command::new(rogrid_bin())
+        .arg("--version")
+        .output()
+        .expect("run rogrid --version");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.trim(),
+        format!("rogrid {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn cli_check_validates_without_writing_and_build_emits() {
     let dir = TempDir::new("check-and-build");
     write_file(

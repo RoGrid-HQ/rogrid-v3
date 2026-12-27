@@ -11,7 +11,7 @@ use commands::init::InitArgs;
 use commands::plugin::PluginCommand;
 
 #[derive(Debug, Parser)]
-#[command(name = "rogrid")]
+#[command(name = "rogrid", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

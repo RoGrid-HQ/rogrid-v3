@@ -45,12 +45,12 @@ pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan)
 
 fn rogrid_remote_types_decl() -> String {
     format!(
-        r#"export type Check<A...> = (A...) -> boolean
+        r#"export type Check<A...> = ((Player) -> boolean) | ((A...) -> boolean)
 
 export type RemoteOptions<A...> = {{
 	read {unreliable}: boolean?,
 	read {await_opt}: boolean?,
-	read {check}: (Check<A...> | {{ Check<A...> }})?,
+	read {check}: (Check<A...> | {{ read [number]: Check<A...> }})?,
 }}
 "#,
         unreliable = constants::NET_OPT_UNRELIABLE,

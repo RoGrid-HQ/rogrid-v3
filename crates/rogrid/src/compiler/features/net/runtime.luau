@@ -11,12 +11,12 @@ local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 local MAX_RELIABLE_QUEUE_LEN = assert(tonumber("__ROGRID_MAX_RELIABLE_QUEUE_LEN__"))
 local EXPOSE_SERVER_ERRORS = "__ROGRID_EXPOSE_SERVER_ERRORS__" == "true"
 
-export type Check<A...> = (A...) -> boolean
+export type Check<A...> = ((Player) -> boolean) | ((A...) -> boolean)
 
 export type RemoteOptions<A...> = {
 	read unreliable: boolean?,
 	read await: boolean?,
-	read check: (Check<A...> | { Check<A...> })?,
+	read check: (Check<A...> | { read [number]: Check<A...> })?,
 }
 
 export type PlayerTarget = Player | { Player }
@@ -275,17 +275,21 @@ end
 local function registerServerEvent<A...>(
 	id: string,
 	unreliable: boolean,
-	requireCheck: boolean,
+	minChecks: number,
 	validator: (...unknown) -> boolean,
 	handler: (Player, A...) -> ()
 )
 	local ev = ensureEvent(id, unreliable)
 	local checks = handlerChecks[handler]
-	if requireCheck and (checks == nil or #checks == 0) then
+	if minChecks > 0 and (checks == nil or #checks < minChecks) then
 		error(
 			"RoGrid: remote `"
 				.. id
-				.. "` declared `check`, but no check function was registered at runtime"
+				.. "` declared `check` (expected at least "
+				.. tostring(minChecks)
+				.. "), but only "
+				.. tostring(if checks ~= nil then #checks else 0)
+				.. " registered at runtime"
 		)
 	end
 	local erasedHandler = (handler :: unknown) :: ErasedServerEventHandler
@@ -307,18 +311,22 @@ end
 
 local function registerServerRequest<A..., R...>(
 	id: string,
-	requireCheck: boolean,
+	minChecks: number,
 	validator: (...unknown) -> boolean,
 	handler: (Player, A...) -> R...
 )
 	ensureFlushHook()
 	local ev = ensureRequest(id)
 	local checks = handlerChecks[handler]
-	if requireCheck and (checks == nil or #checks == 0) then
+	if minChecks > 0 and (checks == nil or #checks < minChecks) then
 		error(
 			"RoGrid: remote `"
 				.. id
-				.. "` declared `check`, but no check function was registered at runtime"
+				.. "` declared `check` (expected at least "
+				.. tostring(minChecks)
+				.. "), but only "
+				.. tostring(if checks ~= nil then #checks else 0)
+				.. " registered at runtime"
 		)
 	end
 	local erasedHandler = (handler :: unknown) :: ErasedServerRequestHandler
