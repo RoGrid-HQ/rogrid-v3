@@ -262,11 +262,11 @@ starlight-toc {
 }
 
 /* Match sections by their routes so icons follow reordering and label changes. */
-.sidebar-pane details:has(a[href^='/getting-started/']) { --nav-icon: url('./icons/compass.svg'); }
-.sidebar-pane details:has(a[href^='/concepts/']) { --nav-icon: url('./icons/layers.svg'); }
-.sidebar-pane details:has(a[href^='/networking/']) { --nav-icon: url('./icons/network.svg'); }
-.sidebar-pane details:has(a[href^='/state/']) { --nav-icon: url('./icons/database.svg'); }
-.sidebar-pane details:has(a[href^='/tooling/']) { --nav-icon: url('./icons/terminal.svg'); }
+.sidebar-pane details:has(a[href*='/getting-started/']) { --nav-icon: url('./icons/compass.svg'); }
+.sidebar-pane details:has(a[href*='/concepts/']) { --nav-icon: url('./icons/layers.svg'); }
+.sidebar-pane details:has(a[href*='/networking/']) { --nav-icon: url('./icons/network.svg'); }
+.sidebar-pane details:has(a[href*='/state/']) { --nav-icon: url('./icons/database.svg'); }
+.sidebar-pane details:has(a[href*='/tooling/']) { --nav-icon: url('./icons/terminal.svg'); }
 
 .sidebar-pane summary,
 .sidebar-pane .top-level a,

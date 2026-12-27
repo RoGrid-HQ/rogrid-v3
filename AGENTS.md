@@ -57,9 +57,21 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 
 - Studio plugin Luau source lives at top-level `plugin/` (not inside `crates/`), must be `--!strict` with zero `:: any` casts, and keeps `plugin/ui/` decoupled from networking and Studio lifecycle (`transport.luau`, `session.luau`, `modes/`).
 - Keep Rust CLI constants (`crates/rogrid/src/constants.rs`) and Studio plugin config (`plugin/config.luau`) separate; verify shared wire values (port, protocol version, WS path, attribute names) stay in sync via tests rather than merging or codegenning them.
-- Companion/dev metadata and future inspector hooks must only emit in `EmitMode::Dev` and never leak into `rogrid build` (`EmitMode::Release`).
+- Companion/dev metadata, raw server remote error forwarding (`EXPOSE_SERVER_ERRORS`), and future inspector hooks must only emit in `EmitMode::Dev` and never leak into `rogrid build` (`EmitMode::Release`).
 - `crates/rogrid/src/plugin/`, `companion/`, and `mcp/` must not import from `compiler/features/*` internals; read compiler metadata through `CompileOutput` / `ProjectSchema` (`Feature::collect_schema`).
 - The local Companion server binds strictly to `127.0.0.1` and validates `Host` and browser `Origin`.
+
+## Documentation
+
+- Documentation lives as plain Markdown in `docs/` and is built by Astro Starlight in `site/` (deployed via Cloudflare Workers `cf` / `cloudflare.config.ts`). Keep `docs/` free of site/theme code and `site/` free of doc content.
+- Keep docs in sync with code: any change to CLI flags, `rogrid.toml`, syntax, public Luau APIs, or diagnostic codes must update the corresponding pages in `docs/`.
+- Match the established Laravel-style voice: warm, concise, plain Roblox developer terms, simplest realistic examples (no `--!strict` headers, no top-level startup anti-patterns, no compiler/internals jargon outside `reference/diagnostics.md`), and no em-dashes (`—`) or en-dashes (`–`).
+- Verify every example against the real `rogrid` binary / `luau-lsp` (new solver), and run `pnpm --dir site build` when editing `docs/` or `site/`.
+
+## Testing & Versioning
+
+- Keep `crates/rogrid` integration tests consolidated under `crates/rogrid/tests/integration/` (`main.rs` + module files) rather than adding new top-level `tests/*.rs` binaries, so `cargo test` stays fast to link.
+- Keep the CLI/package version in one place (`[workspace.package]` in `Cargo.toml`); `rogrid --version` reads it via clap and must never hardcode a second copy.
 
 ## Pre-1.0 Policy (Temporary — remove at v1.0)
 
