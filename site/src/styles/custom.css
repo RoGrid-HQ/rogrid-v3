@@ -5,6 +5,7 @@
 	--sl-font: 'Geist Variable';
 	--sl-font-mono: 'Geist Mono Variable';
 	--sl-sidebar-width: 17.5rem;
+	--rg-block-radius: 0.5rem;
 	--sl-color-white: #f4f4f5;
 	--sl-color-black: #0b0b0d;
 	--sl-color-bg-nav: #0d0d0f;
@@ -88,6 +89,11 @@ main .content-panel:first-child {
 	padding-block: clamp(2rem, 6dvh, 4rem) 0;
 }
 
+/* Align the breadcrumb with both navigation headings on articles. */
+:where([data-has-toc]) main .content-panel:first-child {
+	padding-block-start: 1.75rem;
+}
+
 main .content-panel + .content-panel {
 	border-block-start: 0;
 	padding-block-start: 1.25rem;
@@ -102,6 +108,9 @@ main h1 {
 }
 
 .sl-markdown-content {
+	--sl-text-h2: clamp(1.5rem, 2.25vw, 1.8125rem);
+	--sl-text-h3: 1.375rem;
+	--sl-text-h4: 1.125rem;
 	letter-spacing: -0.01em;
 }
 
@@ -109,12 +118,136 @@ main h1 {
 	letter-spacing: -0.03em;
 }
 
-/* Sidebar */
-.sidebar-pane {
+.sl-heading-wrapper {
+	--sl-anchor-icon-size: 0.7em;
+	--sl-anchor-icon-gap: 0.35em;
+}
+
+.sl-heading-wrapper .sl-anchor-link {
+	color: var(--rg-muted);
+	border-radius: 0.25rem;
+}
+
+.sl-heading-wrapper .sl-anchor-link:is(:hover, :focus-visible) {
+	color: var(--sl-color-text-accent);
+}
+
+.sl-markdown-content a:not(.sl-anchor-link, .not-content *) {
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.2em;
+	text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
+}
+
+.sl-markdown-content a:hover:not(.sl-anchor-link, .not-content *) {
+	text-decoration-color: currentColor;
+}
+
+.sl-markdown-content code:not(pre code, .not-content *) {
+	border: 1px solid var(--rg-edge);
+	border-radius: 0.3125rem;
+	padding: 0.06em 0.32em;
+	background: var(--rg-surface);
+	letter-spacing: normal;
+	overflow-wrap: anywhere;
+	box-decoration-break: clone;
+}
+
+@media (width >= 30rem) {
+	.sl-markdown-content code:not(pre code, .not-content *) {
+		white-space: nowrap;
+	}
+}
+
+.sl-markdown-content :is(ul, ol):not(.not-content *) {
+	padding-inline-start: 1.375rem;
+}
+
+.sl-markdown-content li:not(.not-content *) {
+	padding-inline-start: 0.25rem;
+}
+
+.sl-markdown-content li:not(.not-content *)::marker {
+	color: var(--rg-muted);
+}
+
+.sl-markdown-content li + li:not(.not-content *) {
+	margin-block-start: 0.625rem;
+}
+
+.sl-markdown-content strong:not(.not-content *) {
+	color: var(--sl-color-white);
+	font-weight: 600;
+}
+
+/* Keep Expressive Code's syntax colors and use the same frame for files and terminals. */
+.expressive-code {
+	--ec-brdRad: var(--rg-block-radius);
+	--ec-brdCol: var(--rg-edge);
+	--ec-codeBg: var(--rg-surface);
+	--ec-focusBrd: var(--sl-color-accent);
+	--ec-frm-edBg: var(--ec-codeBg);
+	--ec-frm-trmBg: var(--ec-codeBg);
+	--ec-frm-edTabBarBg: var(--sl-color-bg-sidebar);
+	--ec-frm-edTabBarBrdCol: var(--rg-edge);
+	--ec-frm-edTabBarBrdBtmCol: var(--rg-edge);
+	--ec-frm-edActTabBg: transparent;
+	--ec-frm-edActTabIndTopCol: transparent;
+	--ec-frm-trmTtbBg: var(--sl-color-bg-sidebar);
+	--ec-frm-trmTtbBrdBtmCol: var(--rg-edge);
+	--ec-frm-trmTtbDotsFg: var(--rg-muted);
+	--ec-frm-inlBtnBrd: var(--rg-edge);
+	--ec-frm-inlBtnBrdOpa: 1;
+	--ec-frm-inlBtnBg: var(--sl-color-accent);
+	--ec-frm-inlBtnBgHoverOrFocusOpa: 0.12;
+	letter-spacing: normal;
+}
+
+.expressive-code .header .title {
+	font: 500 var(--sl-text-xs)/1.75 var(--__sl-font-mono);
+	overflow-wrap: anywhere;
+}
+
+.expressive-code .copy button {
+	border-radius: 0.4375rem;
+	background: var(--sl-color-bg-sidebar);
+}
+
+/* Retain Starlight's semantic colors for notes, cautions and warnings. */
+.starlight-aside--tip {
+	--sl-color-asides-border: var(--sl-color-accent);
+	--sl-color-asides-text-accent: var(--sl-color-text-accent);
+}
+
+.starlight-aside {
+	padding: 1rem 1.125rem;
+	border: 1px solid color-mix(in srgb, var(--sl-color-asides-border) 28%, var(--rg-edge));
+	border-radius: var(--rg-block-radius);
+	background: color-mix(in srgb, var(--sl-color-asides-border) 5%, var(--rg-surface));
+	color: var(--sl-color-text);
+}
+
+.starlight-aside__title {
+	font-size: var(--sl-text-base);
+	font-weight: 580;
+	letter-spacing: -0.015em;
+	line-height: 1.4;
+}
+
+.starlight-aside__icon {
+	flex: none;
+	font-size: 1.125rem;
+}
+
+/* Sidebar and page outline */
+.sidebar-pane,
+starlight-toc {
 	--nav-link-gap: 0.5rem;
 	--nav-line: color-mix(in srgb, var(--sl-color-white) 8%, transparent);
 	--nav-hover: color-mix(in srgb, var(--sl-color-white) 5%, transparent);
 	--nav-selection: color-mix(in srgb, var(--sl-color-accent) 11%, transparent);
+}
+
+.sidebar-pane {
 	background: var(--sl-color-bg-sidebar);
 	scrollbar-width: thin;
 	scrollbar-color: var(--rg-edge) transparent;
@@ -136,7 +269,8 @@ main h1 {
 .sidebar-pane details:has(a[href^='/tooling/']) { --nav-icon: url('./icons/terminal.svg'); }
 
 .sidebar-pane summary,
-.sidebar-pane .top-level a {
+.sidebar-pane .top-level a,
+starlight-toc a {
 	display: flex;
 	align-items: center;
 	min-block-size: 2rem;
@@ -194,25 +328,54 @@ main h1 {
 	border: 0;
 }
 
-.sidebar-pane .top-level a {
+.sidebar-pane .top-level a,
+starlight-toc a {
 	position: relative;
 	margin-inline-start: var(--nav-link-gap);
-	padding: 0.375rem 0.6875rem;
+	padding-block: 0.375rem;
+	padding-inline: calc(0.6875rem + var(--depth, 0) * 1rem) 0.6875rem;
 	color: var(--rg-muted);
 }
 
-.sidebar-pane :is(summary, .top-level a):hover {
+.right-sidebar {
+	border-inline-start-color: var(--sl-color-hairline-shade);
+}
+
+.right-sidebar-panel {
+	padding-block: 1.5rem;
+}
+
+starlight-toc h2 {
+	font-size: var(--sl-text-sm);
+	font-weight: 560;
+	letter-spacing: -0.015em;
+	line-height: 2rem;
+	margin-bottom: 0.25rem;
+}
+
+starlight-toc nav > ul {
+	border-inline-start: 1px solid var(--nav-line);
+}
+
+starlight-toc a {
+	line-height: 1.4;
+}
+
+.sidebar-pane :is(summary, .top-level a):hover,
+starlight-toc a:hover {
 	color: var(--sl-color-white);
 	background-color: var(--nav-hover);
 }
 
-.sidebar-pane .top-level a[aria-current='page'] {
+.sidebar-pane .top-level a[aria-current='page'],
+starlight-toc a[aria-current='true'] {
 	color: var(--sl-color-text-accent);
 	background-color: var(--nav-selection);
 	font-weight: 520;
 }
 
-.sidebar-pane [aria-current='page']::before {
+.sidebar-pane [aria-current='page']::before,
+starlight-toc a[aria-current='true']::before {
 	content: '';
 	position: absolute;
 	inset-block: 0.3rem;
@@ -222,7 +385,8 @@ main h1 {
 	background-color: var(--sl-color-accent);
 }
 
-.sidebar-pane .top-level :focus-visible {
+.sidebar-pane .top-level :focus-visible,
+starlight-toc a:focus-visible {
 	outline: 2px solid var(--sl-color-accent);
 	outline-offset: 1px;
 }
@@ -235,24 +399,21 @@ main h1 {
 }
 
 @media (forced-colors: active) {
-	.sidebar-pane .top-level a[aria-current='page'] {
+	.sidebar-pane .top-level a[aria-current='page'],
+	starlight-toc a[aria-current='true'] {
 		text-decoration: underline;
 	}
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.sidebar-pane .top-level :is(summary, a, .caret) {
+	.sidebar-pane .top-level :is(summary, a, .caret),
+	starlight-toc a {
 		transition: none;
 	}
 }
 
-/* Fill the viewport on short pages. Sticky positioning keeps the footer's
-   natural height in the article flow, even when a destination wraps. */
+/* Push pagination to the bottom of short pages and let longer articles flow. */
 @media screen {
-	html:has(.pagination-links a) {
-		scroll-padding-block-end: 8rem;
-	}
-
 	main:has(.pagination-links a) {
 		display: flex;
 		flex-direction: column;
@@ -274,9 +435,6 @@ main h1 {
 	}
 
 	footer:has(.pagination-links a) {
-		position: sticky;
-		inset-block-end: 0;
-		z-index: 1;
 		margin-block-start: auto;
 		padding-block: clamp(0.75rem, 3.5dvh, 1.75rem) max(clamp(0.625rem, 3dvh, 1.5rem), env(safe-area-inset-bottom));
 		background: var(--sl-color-bg);
