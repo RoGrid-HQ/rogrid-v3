@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,8 +19,97 @@ env:
   LUNE_VERSION: "0.11.2"
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      docs: ${{ steps.filter.outputs.docs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES=$(git diff --name-only HEAD^1 HEAD)
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              echo "code=true" >> "$GITHUB_OUTPUT"
+              echo "docs=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            FILES=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          fi
+
+          echo "Changed files:"
+          echo "$FILES"
+
+          CODE="false"
+          DOCS="false"
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              .github/workflows/ci.yml)
+                CODE="true"
+                DOCS="true"
+                ;;
+              docs/*|site/*)
+                DOCS="true"
+                ;;
+              README.md|AGENTS.md|CHANGELOG.md|CONTRIBUTING.md|LICENSE|LICENSE-*|.gitignore)
+                ;;
+              *)
+                CODE="true"
+                ;;
+            esac
+          done <<< "$FILES"
+
+          echo "Detected: code=${CODE}, docs=${DOCS}"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "docs=${DOCS}" >> "$GITHUB_OUTPUT"
+
+  docs:
+    name: Docs
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir site install --frozen-lockfile
+
+      - name: Build docs site
+        run: pnpm --dir site build
+
   lint:
     name: Format & Clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +148,8 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -104,3 +196,30 @@ jobs:
         env:
           ROGRID_REQUIRE_LUNE: "1"
         run: cargo test --workspace
+
+  ci:
+    name: CI
+    needs: [changes, lint, test, docs]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required job results
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "changes: ${{ needs.changes.result }}"
+          echo "lint:    ${{ needs.lint.result }}"
+          echo "test:    ${{ needs.test.result }}"
+          echo "docs:    ${{ needs.docs.result }}"
+
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::Detect changes failed"
+            exit 1
+          fi
+
+          for result in "${{ needs.lint.result }}" "${{ needs.test.result }}" "${{ needs.docs.result }}"; do
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              echo "::error::One or more CI jobs failed or were cancelled"
+              exit 1
+            fi
+          done
