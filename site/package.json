@@ -12,6 +12,8 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.4",
+    "@fontsource-variable/geist": "^6.0.0",
+    "@fontsource-variable/geist-mono": "^6.0.0",
     "astro": "^7.5.3"
   },
   "devDependencies": {
