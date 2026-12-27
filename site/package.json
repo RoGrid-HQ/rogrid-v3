@@ -5,9 +5,10 @@
   "private": true,
   "scripts": {
     "dev": "astro dev",
-    "build": "astro build",
+    "build": "node scripts/build-versions.mjs",
+    "build:single": "astro build",
     "preview": "astro preview",
-    "deploy": "cf deploy",
+    "deploy": "pnpm build && cf deploy dist",
     "astro": "astro"
   },
   "dependencies": {

@@ -74,7 +74,7 @@ jobs:
                 CODE="true"
                 DOCS="true"
                 ;;
-              docs/*|site/*)
+              docs/*|site/*|.github/workflows/docs-deploy.yml)
                 DOCS="true"
                 ;;
               README.md|AGENTS.md|CHANGELOG.md|CONTRIBUTING.md|LICENSE|LICENSE-*|.gitignore)

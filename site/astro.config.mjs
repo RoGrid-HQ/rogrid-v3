@@ -1,7 +1,14 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
-import { DOCS_BASE, DOCS_DESCRIPTION, DOCS_SIDEBAR, DOCS_TITLE, SITE_URL } from './src/docs-nav.mjs';
+import {
+	DOCS_BASE,
+	DOCS_DESCRIPTION,
+	DOCS_DIR,
+	DOCS_SIDEBAR,
+	DOCS_TITLE,
+	SITE_URL,
+} from './src/docs-nav.mjs';
 
 /** Prepend `DOCS_BASE` to root-relative internal doc links so Markdown stays portable across versions. */
 /** @type {import('astro').AstroIntegration} */
@@ -42,7 +49,7 @@ export default defineConfig({
 			title: DOCS_TITLE,
 			description: DOCS_DESCRIPTION,
 			favicon: '/rogrid.svg',
-			markdown: { processedDirs: ['../docs'] },
+			markdown: { processedDirs: [DOCS_DIR] },
 			components: {
 				Head: './src/components/Head.astro',
 				SiteTitle: './src/components/SiteTitle.astro',
