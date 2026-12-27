@@ -10,9 +10,9 @@ Instead of wiring up `RemoteEvent` folders by hand, duplicating types across the
 ## Why RoGrid?
 
 - **Typed remotes without the boilerplate.** Wrap a server function in `Net.remote(...)` and call it straight from the client. RoGrid creates the underlying remotes and validates incoming arguments automatically.
-- **Synced state in a few lines.** Define global, per-player, or keyed state on the server with `@rogrid/state`. Edit a table on the server and clients stay up to date reactively.
+- **Synced state in a few lines.** Define global, per-player, or keyed state on the server with `@rogrid/state`. Edit a table on the server and players see the change automatically.
 - **Server and client boundaries enforced before you hit Play.** Keep code organized by folder with short `@` imports. If a client script tries to require server code, RoGrid catches it right away.
-- **Fits the Roblox tools you already use.** Outputs standard Luau with a `default.project.json` for Rojo or Argon, works out of the box with `luau-lsp`, and supports Wally and Pesde packages.
+- **Fits the Roblox tools you already use.** Outputs standard Luau with a `default.project.json` for Rojo or Argon, gives you autocomplete through `luau-lsp`, and supports Wally and Pesde packages.
 
 ## How a project looks
 
@@ -60,7 +60,7 @@ end)
 return { wallet = wallet, buy = buy }
 ```
 
-On the client, import that server module through `@net/` and `@state/` to keep your HUD in sync with `State.watch` and call `Shop.buy` when a player clicks a button:
+On the client, import that server module through `@net/` and `@state/` to keep your HUD in sync with `State.watch` and call `Shop.buy` when a player clicks a button. (`ShopGui` is a `ScreenGui` you've made in Studio with `ResetOnSpawn` turned off.)
 
 ```luau title="src/client/main.luau"
 local Players = game:GetService("Players")
@@ -86,12 +86,12 @@ end)
 
 A lot happens quietly behind those two files:
 
-- **Full autocomplete across the boundary.** On the client, `Shop.buy` expects a `string` and returns a `boolean`, with the server's `player: Player` parameter stripped automatically.
-- **Automatic input validation.** If a client sends `nil`, a number, or the wrong type over the wire, RoGrid rejects it before your `buy` handler ever runs. Richer types like unions and tables work the same way when you need them.
-- **Private, reactive state.** `State.player` syncs only to the owning player by default, sends only the fields that changed, and starts as `nil` until the first sync arrives. When `coins` changes on the server, `State.watch` re-runs on the client automatically.
+- **Autocomplete from server to client.** Your editor knows that `Shop.buy` takes a `string` and returns a `boolean`. Roblox fills in the `player` for you, so the client never passes it.
+- **Bad input never reaches your code.** If an exploiter sends `nil` or a number instead of an item name, RoGrid rejects it before `buy` runs. Tables and unions are checked the same way.
+- **State that stays private and up to date.** Each player only receives their own wallet, and only the fields that changed. It's `nil` until the first sync arrives, which is why the example checks for it. When `coins` changes on the server, `State.watch` runs again and updates the label.
 
-:::tip[Editor autocomplete works automatically]
-Running `rogrid init`, `rogrid build`, or `rogrid dev` writes a `.luaurc` at your project root with strict mode enabled and all of your `@` aliases (like `@server/*`, `@shared/*`, `@net/*`, and `@state/*`). That gives `luau-lsp` full autocomplete with no manual setup.
+:::tip[Get autocomplete in your editor]
+RoGrid writes a `.luaurc` file with strict mode and all of your `@` aliases, and keeps it up to date for you. Add the two `luau-lsp` settings from [Editor setup](/tooling/editor/) to get full autocomplete, including synced state.
 :::
 
 Explore the full APIs in [Typed remotes](/networking/remotes/), [Runtime validation](/networking/validation/), and [State scopes](/state/scopes/).
