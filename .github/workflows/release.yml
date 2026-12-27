@@ -131,7 +131,7 @@ jobs:
           $target = "x86_64-pc-windows-msvc"
           cargo build --release --locked --target $target -p rogrid
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\target\$target\release\rogrid.exe --help | Out-Null
+          & ".\target\$target\release\rogrid.exe" --version | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $asset = "rogrid-${{ needs.prepare.outputs.version }}-windows-x86_64.zip"
           New-Item -ItemType Directory -Force -Path dist | Out-Null

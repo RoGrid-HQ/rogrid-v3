@@ -86,44 +86,30 @@ Each player gets their value when they join, and it's cleaned up after they leav
 
 ### Loading saved data
 
-If a player's data has to load first, start with `nil` and set it when it's ready:
+RoGrid handles syncing state to clients, not saving it to Roblox's backend. Use whatever persistence library you prefer (like ProfileStore, Lapis, or your own DataStore wrapper), start the player state as `nil`, and call `.set` once the player's data finishes loading:
 
 ```luau title="src/server/Saves.luau"
-local DataStoreService = game:GetService("DataStoreService")
-local Players = game:GetService("Players")
 local State = require("@rogrid/state")
 
-local store = DataStoreService:GetDataStore("Saves")
+type Profile = { level: number, coins: number }
 
-type Save = { level: number, coins: number }
+local profile = State.player(nil :: Profile?)
 
-local save = State.player(nil :: Save?)
-
-local function loadSave(player: Player)
-	local ok, data = pcall(function()
-		return store:GetAsync(tostring(player.UserId))
-	end)
-
-	if not ok then
-		warn(`Could not load data for {player.Name}:`, data)
-		return
-	end
-
-	save.set(player, data or { level = 1, coins = 0 })
+-- Call this from your save library once a player's data has loaded.
+local function onProfileLoaded(player: Player, data: Profile)
+	profile.set(player, data)
 end
 
-Players.PlayerAdded:Connect(loadSave)
-for _, player in Players:GetPlayers() do
-	task.spawn(loadSave, player)
-end
-
-return { save = save }
+return {
+	profile = profile,
+	onProfileLoaded = onProfileLoaded,
+}
 ```
 
 If the player leaves while their data is loading, the `.set` is ignored.
 
 :::caution[Don't replace real data with defaults]
-If loading fails, leave the state as `nil`. Only write to the DataStore when `save.get(player)` isn't `nil`, or a short outage could overwrite someone's progress with a fresh save.
+If loading fails, leave the state as `nil` instead of filling in fresh defaults. Only write back to storage when `profile.get(player)` isn't `nil`, or a brief outage could overwrite a player's progress.
 :::
 
 ## Dict state
