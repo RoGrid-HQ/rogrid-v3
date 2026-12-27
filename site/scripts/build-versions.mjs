@@ -109,11 +109,13 @@ async function main() {
 			console.log(`\n==> Building archived docs (${tag}) -> /docs/${tag}/`);
 			const extractDir = extractTagDocs(tag);
 			const sidebar = await readTagSidebar(tag, extractDir);
+			const isArchived = tag !== latestVersion;
 			const env = {
 				ROGRID_DOCS_BASE: `/docs/${tag}`,
 				ROGRID_DOCS_DIR: path.join(extractDir, 'docs'),
 				ROGRID_DOCS_VERSION: tag,
-				ROGRID_DOCS_ARCHIVED: 'true',
+				ROGRID_DOCS_ARCHIVED: isArchived ? 'true' : 'false',
+				ROGRID_DOCS_NOINDEX: 'true',
 				ROGRID_DOCS_VERSIONS_JSON: versionsJson,
 			};
 			if (sidebar) {
