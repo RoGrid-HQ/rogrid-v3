@@ -253,13 +253,13 @@ fn build_server_boot_blocks(
                 EndpointKind::Request => {
                     registrations.push_str(&format!(
                         "\t\tRuntime.registerServerRequest(\"{id}\", {}, {validator_src}, {handler_expr})\n",
-                        ep.options.has_check
+                        ep.options.min_checks
                     ));
                 }
                 EndpointKind::Event => {
                     registrations.push_str(&format!(
                         "\t\tRuntime.registerServerEvent(\"{id}\", {}, {}, {validator_src}, {handler_expr})\n",
-                        ep.options.unreliable, ep.options.has_check
+                        ep.options.unreliable, ep.options.min_checks
                     ));
                 }
             }

@@ -363,8 +363,9 @@ fn parse_options(
                 ),
             },
             constants::NET_OPT_CHECK => {
-                if let Some(has_check) = validate_check_expr(&item.value) {
-                    opts.has_check = has_check;
+                if let Some(min_checks) = validate_check_expr(&item.value) {
+                    opts.has_check = min_checks > 0;
+                    opts.min_checks = min_checks;
                 } else {
                     diagnostics.error(
                         constants::DIAG_NET_INVALID_OPTION,
@@ -392,11 +393,13 @@ fn parse_options(
 }
 
 /// Validates the expression supplied to `check = <expr>`.
-/// Returns `Some(false)` for explicit `nil`, `Some(true)` for a plausible callable/table
-/// expression, and `None` for clearly non-callable literals or arithmetic/string operations.
-fn validate_check_expr(expr: &Expr) -> Option<bool> {
+/// Returns `Some(0)` for explicit `nil`, `Some(n)` for a plausible callable/table
+/// expression (requiring at least `n` check functions at runtime, where `n` is the
+/// item count for table literals and `1` otherwise), and `None` for clearly
+/// non-callable literals, empty tables, or arithmetic/string operations.
+fn validate_check_expr(expr: &Expr) -> Option<usize> {
     match expr.unwrap_group() {
-        Expr::Nil { .. } => Some(false),
+        Expr::Nil { .. } => Some(0),
         Expr::TypeAssertion { expr, .. } => validate_check_expr(expr),
         Expr::Bool { .. }
         | Expr::Number { .. }
@@ -408,7 +411,7 @@ fn validate_check_expr(expr: &Expr) -> Option<bool> {
             if items.is_empty() {
                 None
             } else {
-                Some(true)
+                Some(items.len())
             }
         }
         Expr::Function { .. }
@@ -419,7 +422,7 @@ fn validate_check_expr(expr: &Expr) -> Option<bool> {
         | Expr::Call { .. }
         | Expr::IfElse { .. }
         | Expr::Instantiate { .. }
-        | Expr::Other { .. } => Some(true),
+        | Expr::Other { .. } => Some(1),
         Expr::Group { .. } => unreachable!("unwrap_group stripped Group"),
     }
 }

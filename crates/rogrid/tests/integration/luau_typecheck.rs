@@ -273,6 +273,10 @@ local function underCap(_player: Player, order: Types.Order): boolean
 	return order.qty <= 10
 end
 
+local function isVerifiedPlayer(player: Player): boolean
+	return player.UserId > 0
+end
+
 local buy = Net.remote({ check = isPositive }, function(player: Player, order: Types.Order): boolean
 	if Match.wallet.get(player).coins < order.qty then
 		return false
@@ -285,7 +289,23 @@ local buy = Net.remote({ check = isPositive }, function(player: Player, order: T
 end)
 
 local bulkBuy = Net.remote(
-	{ check = { isPositive, underCap } },
+	{ check = { isVerifiedPlayer, isPositive, underCap } },
+	function(player: Player, order: Types.Order): boolean
+		Match.wallet.edit(player).coins -= order.qty
+		return true
+	end
+)
+
+local adminBuy = Net.remote(
+	{ check = isVerifiedPlayer },
+	function(player: Player, order: Types.Order): boolean
+		Match.wallet.edit(player).coins -= order.qty
+		return true
+	end
+)
+
+local mixedOrderBuy = Net.remote(
+	{ check = { isPositive, isVerifiedPlayer } },
 	function(player: Player, order: Types.Order): boolean
 		Match.wallet.edit(player).coins -= order.qty
 		return true
@@ -312,6 +332,8 @@ local applyStyle = Net.remote(
 return {
 	buy = buy,
 	bulkBuy = bulkBuy,
+	adminBuy = adminBuy,
+	mixedOrderBuy = mixedOrderBuy,
 	ping = ping,
 	applyStyle = applyStyle,
 }
