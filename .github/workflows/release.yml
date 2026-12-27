@@ -183,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ needs.prepare.outputs.tag }}"
-          ARGS=(--title "RoGrid ${TAG}" --generate-notes)
+          ARGS=(--repo "${{ github.repository }}" --title "RoGrid ${TAG}" --generate-notes)
           if [ "${{ needs.prepare.outputs.prerelease }}" = "true" ]; then
             ARGS+=(--prerelease)
           fi
