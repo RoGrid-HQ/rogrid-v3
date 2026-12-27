@@ -15,18 +15,20 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
   LUAU_LSP_VERSION: "1.71.0"
   LUNE_VERSION: "0.11.2"
 
 jobs:
   changes:
     name: Detect changes
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
       docs: ${{ steps.filter.outputs.docs }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -43,7 +45,12 @@ jobs:
           fi
 
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            FILES=$(git diff --name-only HEAD^1 HEAD)
+            if ! git rev-parse --verify -q HEAD^2 >/dev/null; then
+              echo "code=true" >> "$GITHUB_OUTPUT"
+              echo "docs=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            FILES=$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
           else
             BEFORE="${{ github.event.before }}"
             if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
@@ -51,7 +58,7 @@ jobs:
               echo "docs=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            FILES=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+            FILES=$(git -c core.quotePath=false diff --name-only --no-renames "$BEFORE" "${{ github.sha }}")
           fi
 
           echo "Changed files:"
@@ -86,15 +93,16 @@ jobs:
     name: Docs
     needs: changes
     if: needs.changes.outputs.docs == 'true'
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -110,9 +118,10 @@ jobs:
     name: Format & Clippy
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
@@ -128,9 +137,31 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install luau-lsp and Roblox type definitions
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p "$HOME/.local/bin" "$HOME/.cache/rogrid-luau-types"
@@ -140,31 +171,7 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/${LUAU_LSP_VERSION}/scripts/globalTypes.None.d.luau" -o "$HOME/.cache/rogrid-luau-types/globalTypes.None.d.luau"
           curl -fsSL "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/${LUAU_LSP_VERSION}/scripts/globalTypes.PluginSecurity.d.luau" -o "$HOME/.cache/rogrid-luau-types/globalTypes.PluginSecurity.d.luau"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Typecheck plugin, runtimes, stubs, and compiled output
-        env:
-          ROGRID_REQUIRE_LUAU_LSP: "1"
-        run: cargo test -p rogrid --test luau_typecheck
-
-  test:
-    name: Test (${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
+          echo "ROGRID_REQUIRE_LUAU_LSP=1" >> "$GITHUB_ENV"
 
       - name: Install Lune (Unix)
         if: runner.os != 'Windows'
@@ -195,12 +202,13 @@ jobs:
       - name: Run tests
         env:
           ROGRID_REQUIRE_LUNE: "1"
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   ci:
     name: CI
     needs: [changes, lint, test, docs]
     if: always() && !cancelled()
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - name: Check required job results
