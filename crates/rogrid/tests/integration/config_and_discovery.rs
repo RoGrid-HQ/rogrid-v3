@@ -1,8 +1,6 @@
-mod common;
-
 use std::path::PathBuf;
 
-use common::{TempDir, write_file};
+use crate::common::{TempDir, write_file};
 use rogrid::compiler::ir::{Realm, Scope};
 use rogrid::compiler::{CompileError, CompileOptions, compile};
 use rogrid::config;
