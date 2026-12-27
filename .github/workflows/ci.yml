@@ -165,11 +165,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$HOME/.local/bin" "$HOME/.cache/rogrid-luau-types"
-          curl -fsSL "https://github.com/JohnnyMorganz/luau-lsp/releases/download/${LUAU_LSP_VERSION}/luau-lsp-linux-x86_64.zip" -o /tmp/luau-lsp.zip
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/JohnnyMorganz/luau-lsp/releases/download/${LUAU_LSP_VERSION}/luau-lsp-linux-x86_64.zip" -o /tmp/luau-lsp.zip
           unzip -oq /tmp/luau-lsp.zip -d "$HOME/.local/bin"
           chmod +x "$HOME/.local/bin/luau-lsp"
-          curl -fsSL "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/${LUAU_LSP_VERSION}/scripts/globalTypes.None.d.luau" -o "$HOME/.cache/rogrid-luau-types/globalTypes.None.d.luau"
-          curl -fsSL "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/${LUAU_LSP_VERSION}/scripts/globalTypes.PluginSecurity.d.luau" -o "$HOME/.cache/rogrid-luau-types/globalTypes.PluginSecurity.d.luau"
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/${LUAU_LSP_VERSION}/scripts/globalTypes.None.d.luau" -o "$HOME/.cache/rogrid-luau-types/globalTypes.None.d.luau"
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/${LUAU_LSP_VERSION}/scripts/globalTypes.PluginSecurity.d.luau" -o "$HOME/.cache/rogrid-luau-types/globalTypes.PluginSecurity.d.luau"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "ROGRID_REQUIRE_LUAU_LSP=1" >> "$GITHUB_ENV"
 
@@ -183,7 +183,7 @@ jobs:
           else
             ASSET="lune-${LUNE_VERSION}-linux-x86_64.zip"
           fi
-          curl -fsSL "https://github.com/lune-org/lune/releases/download/v${LUNE_VERSION}/${ASSET}" -o /tmp/lune.zip
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "https://github.com/lune-org/lune/releases/download/v${LUNE_VERSION}/${ASSET}" -o /tmp/lune.zip
           unzip -oq /tmp/lune.zip -d "$HOME/.local/bin"
           chmod +x "$HOME/.local/bin/lune"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
