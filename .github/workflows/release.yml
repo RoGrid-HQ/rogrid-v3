@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract and verify version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(awk '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not extract workspace.package.version from Cargo.toml"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [ "$TAG" != "v${VERSION}" ]; then
+              echo "::error::Git tag '${TAG}' does not match Cargo.toml workspace version 'v${VERSION}'"
+              exit 1
+            fi
+          else
+            TAG="v${VERSION}"
+          fi
+
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.asset_os }}-${{ matrix.asset_arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            asset_os: linux
+            asset_arch: x86_64
+            bin: rogrid
+            native_smoke: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            asset_os: linux
+            asset_arch: aarch64
+            bin: rogrid
+            native_smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            asset_os: macos
+            asset_arch: aarch64
+            bin: rogrid
+            native_smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            asset_os: macos
+            asset_arch: x86_64
+            bin: rogrid
+            native_smoke: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            asset_os: windows
+            asset_arch: x86_64
+            bin: rogrid.exe
+            native_smoke: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ matrix.target }}"
+          cache-on-failure: true
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rogrid
+
+      - name: Smoke test binary (Unix)
+        if: matrix.native_smoke && runner.os != 'Windows'
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --help > /dev/null
+
+      - name: Smoke test binary (Windows)
+        if: matrix.native_smoke && runner.os == 'Windows'
+        shell: pwsh
+        run: .\target\${{ matrix.target }}\release\${{ matrix.bin }} --help | Out-Null
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="rogrid-${{ needs.prepare.outputs.version }}-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.zip"
+          mkdir -p dist
+          zip -j "dist/${ASSET}" "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $asset = "rogrid-${{ needs.prepare.outputs.version }}-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Force -Path "target\${{ matrix.target }}\release\${{ matrix.bin }}" -DestinationPath "dist\$asset"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rogrid-${{ matrix.asset_os }}-${{ matrix.asset_arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          ARGS=(--repo "${{ github.repository }}" --title "RoGrid ${TAG}" --generate-notes)
+          if [ "${{ needs.prepare.outputs.prerelease }}" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt "${ARGS[@]}"
