@@ -1,0 +1,105 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+
+const { t } = Astro.locals;
+const themes = [
+	{ value: 'light', label: t('themeSelect.light'), icon: 'sun' },
+	{ value: 'auto', label: t('themeSelect.auto'), icon: 'laptop' },
+	{ value: 'dark', label: t('themeSelect.dark'), icon: 'moon' },
+] as const;
+---
+
+<form data-theme-switch>
+	<fieldset>
+		<legend class="sr-only">{t('themeSelect.accessibleLabel')}</legend>
+		{themes.map(({ value, label, icon }) => (
+			<label title={label}>
+				<input type="radio" name="theme" value={value} aria-label={label} autocomplete="off" />
+				<Icon name={icon} size="1rem" />
+			</label>
+		))}
+	</fieldset>
+</form>
+
+<script>
+	// Use the same preference as Starlight's pre-paint theme script.
+	const key = 'starlight-theme';
+	const system = matchMedia('(prefers-color-scheme: dark)');
+	const controls = document.querySelectorAll<HTMLInputElement>('[data-theme-switch] input');
+
+	function applyTheme(preference: string | null) {
+		const theme = preference === 'dark' || preference === 'light' ? preference : 'auto';
+		const systemTheme = system.matches ? 'dark' : 'light';
+		document.documentElement.dataset.theme = theme === 'auto' ? systemTheme : theme;
+		for (const control of controls) control.checked = control.value === theme;
+	}
+
+	for (const control of controls) {
+		control.addEventListener('change', () => {
+			applyTheme(control.value);
+			if (control.value === 'auto') localStorage.removeItem(key);
+			else localStorage.setItem(key, control.value);
+		});
+	}
+
+	applyTheme(localStorage.getItem(key));
+	system.addEventListener('change', () => applyTheme(localStorage.getItem(key)));
+	window.addEventListener('storage', (event) => {
+		if (event.key === key) applyTheme(event.newValue);
+	});
+</script>
+
+<style>
+	fieldset {
+		display: flex;
+		padding: 0.125rem;
+		border: 1px solid var(--rg-edge);
+		border-radius: 0.625rem;
+		background-color: var(--rg-surface);
+	}
+
+	label {
+		position: relative;
+		display: grid;
+		place-items: center;
+		width: 1.875rem;
+		height: 1.75rem;
+		border-radius: 0.4375rem;
+		color: var(--rg-muted);
+	}
+
+	input {
+		position: absolute;
+		inset: 0;
+		cursor: pointer;
+		opacity: 0;
+	}
+
+	label:hover {
+		color: var(--sl-color-white);
+	}
+
+	label:has(:checked) {
+		background: var(--rg-selected);
+		color: var(--sl-color-white);
+		box-shadow: 0 1px 3px rgb(0 0 0 / 10%);
+	}
+
+	label:has(:focus-visible) {
+		outline: 2px solid var(--sl-color-accent);
+	}
+
+	@media (forced-colors: active) {
+		label:has(:checked) {
+			outline: 1px solid Highlight;
+			outline-offset: -3px;
+		}
+	}
+
+	@media (pointer: coarse) {
+		label {
+			width: 2.75rem;
+			height: 2.75rem;
+		}
+	}
+</style>
