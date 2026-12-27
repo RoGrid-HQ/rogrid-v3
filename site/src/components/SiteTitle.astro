@@ -1,6 +1,6 @@
 ---
 import { Icon } from '@astrojs/starlight/components';
-import { version } from '../../package.json';
+import { DOCS_VERSION, DOCS_VERSIONS } from '../docs-nav.mjs';
 
 const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
 ---
@@ -9,17 +9,27 @@ const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
 	<img src={import.meta.env.BASE_URL.replace(/\/?$/, '/') + 'rogrid.svg'} width="28" height="28" alt="" />
 	{siteTitle}
 </a>
-<button class="version" popovertarget="versions" aria-label={`Documentation version, v${version}`}>
-	<span translate="no">v{version}</span>
+<button class="version" popovertarget="versions" aria-label={`Documentation version, ${DOCS_VERSION}`}>
+	<span translate="no">{DOCS_VERSION}</span>
 	<Icon name="down-caret" size="1rem" />
 </button>
 <nav id="versions" popover="auto" aria-label="Documentation versions">
 	<p>Documentation</p>
-	<button popovertarget="versions" popovertargetaction="hide" aria-current="true">
-		<span translate="no">v{version}</span>
-		Current
-		<Icon name="approve-check" size="1rem" />
-	</button>
+	{DOCS_VERSIONS.map((item) => {
+		const isCurrent = item.version === DOCS_VERSION;
+		return isCurrent ? (
+			<button popovertarget="versions" popovertargetaction="hide" aria-current="true">
+				<span translate="no">{item.version}</span>
+				{item.latest ? 'Latest' : 'Archived'}
+				<Icon name="approve-check" size="1rem" />
+			</button>
+		) : (
+			<a href={item.href}>
+				<span translate="no">{item.version}</span>
+				{item.latest ? 'Latest' : ''}
+			</a>
+		);
+	})}
 	<a href="https://rogrid.dev/docs/">
 		<span translate="no">RoGrid v1</span>
 		Legacy

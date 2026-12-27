@@ -1,12 +1,20 @@
 ---
 import PageTitle from '@astrojs/starlight/components/PageTitle.astro';
 import { Icon } from '@astrojs/starlight/components';
+import { DOCS_ARCHIVED, DOCS_VERSION } from '../docs-nav.mjs';
 
 const { sidebar, entry } = Astro.locals.starlightRoute;
 const section = sidebar.find((item) =>
 	item.type === 'group' && item.entries.some((link) => link.type === 'link' && link.isCurrent)
 );
 ---
+
+{DOCS_ARCHIVED && (
+	<p class="archived-banner" data-pagefind-ignore>
+		You are viewing archived documentation for <strong>{DOCS_VERSION}</strong>.{' '}
+		<a href="/docs/">Switch to the latest version</a>.
+	</p>
+)}
 
 {section && (
 	<ol class="breadcrumb" aria-label="Breadcrumb" data-pagefind-ignore>
@@ -20,6 +28,23 @@ const section = sidebar.find((item) =>
 <PageTitle />
 
 <style>
+	.archived-banner {
+		margin: 0 0 1.25rem;
+		padding: 0.625rem 0.875rem;
+		border: 1px solid color-mix(in srgb, var(--sl-color-accent) 30%, var(--rg-edge));
+		border-radius: 0.5rem;
+		background: color-mix(in srgb, var(--sl-color-accent) 6%, var(--rg-surface));
+		color: var(--sl-color-text);
+		font-size: var(--sl-text-xs);
+		line-height: 1.5;
+	}
+
+	.archived-banner a {
+		color: var(--sl-color-text-accent);
+		font-weight: 550;
+		text-underline-offset: 0.2em;
+	}
+
 	.breadcrumb {
 		display: flex;
 		flex-wrap: wrap;
