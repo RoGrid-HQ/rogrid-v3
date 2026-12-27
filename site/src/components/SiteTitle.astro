@@ -6,7 +6,7 @@ const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
 ---
 
 <a href={siteTitleHref} class="brand" translate="no">
-	<img src={import.meta.env.BASE_URL + 'rogrid.svg'} width="28" height="28" alt="" />
+	<img src={import.meta.env.BASE_URL.replace(/\/?$/, '/') + 'rogrid.svg'} width="28" height="28" alt="" />
 	{siteTitle}
 </a>
 <button class="version" popovertarget="versions" aria-label={`Documentation version, v${version}`}>
