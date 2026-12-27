@@ -1,11 +1,11 @@
 ---
 import Head from '@astrojs/starlight/components/Head.astro';
 import { ClientRouter } from 'astro:transitions';
-import { DOCS_ARCHIVED } from '../docs-nav.mjs';
+import { DOCS_NOINDEX } from '../docs-nav.mjs';
 ---
 
 <Head />
-{DOCS_ARCHIVED && <meta name="robots" content="noindex, nofollow" />}
+{DOCS_NOINDEX && <meta name="robots" content="noindex, nofollow" />}
 {Astro.locals.starlightRoute.hasSidebar && <ClientRouter fallback="swap" />}
 
 <script>

@@ -25,6 +25,7 @@ export const DOCS_DESCRIPTION =
 	'A Luau framework for Roblox games with typed remotes, synced state, and clear client/server boundaries.';
 export const DOCS_VERSION = process.env.ROGRID_DOCS_VERSION || readWorkspaceVersion();
 export const DOCS_ARCHIVED = process.env.ROGRID_DOCS_ARCHIVED === 'true';
+export const DOCS_NOINDEX = process.env.ROGRID_DOCS_NOINDEX === 'true' || DOCS_ARCHIVED;
 
 /** @type {{ version: string, href: string, latest?: boolean }[]} */
 export const DOCS_VERSIONS = process.env.ROGRID_DOCS_VERSIONS_JSON
