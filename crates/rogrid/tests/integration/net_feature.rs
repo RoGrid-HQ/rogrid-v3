@@ -1,9 +1,7 @@
-mod common;
-
 use std::collections::HashMap;
 use std::fs;
 
-use common::{TempDir, write_file};
+use crate::common::{TempDir, write_file};
 use rogrid::compiler::{CompileOptions, compile};
 use rogrid::constants;
 use serde_json::Value;

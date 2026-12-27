@@ -1,9 +1,7 @@
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{TempDir, write_file};
+use crate::common::{TempDir, write_file};
 use rogrid::compiler::{CompileOptions, compile};
 use serde_json::{Value, json};
 

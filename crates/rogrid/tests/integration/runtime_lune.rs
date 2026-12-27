@@ -1,9 +1,7 @@
-mod common;
-
 use std::path::Path;
 use std::process::Command;
 
-use common::{TempDir, write_file};
+use crate::common::{TempDir, write_file};
 use rogrid::compiler::{CompileOptions, compile};
 
 fn require_lune() -> bool {
@@ -23,7 +21,7 @@ fn require_lune() -> bool {
     available
 }
 
-const HARNESS_SOURCE: &str = include_str!("lune/harness.luau");
+const HARNESS_SOURCE: &str = include_str!("../lune/harness.luau");
 
 fn run_lune_script(project_root: &Path, script_body: &str) {
     write_file(&project_root.join("_harness.luau"), HARNESS_SOURCE);

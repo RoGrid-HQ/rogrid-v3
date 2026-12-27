@@ -1,8 +1,6 @@
-mod common;
-
 use std::process::Command;
 
-use common::{TempDir, write_file};
+use crate::common::{TempDir, write_file};
 
 fn rogrid_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rogrid")

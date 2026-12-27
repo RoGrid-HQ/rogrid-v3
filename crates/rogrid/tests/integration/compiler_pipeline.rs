@@ -1,9 +1,7 @@
-mod common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::TempDir;
+use crate::common::TempDir;
 use rogrid::compiler::diagnostics::Diagnostics;
 use rogrid::compiler::feature::Feature;
 use rogrid::compiler::ir::{EmitPlan, ParsedFile, ProjectIr, Realm, Scope};
