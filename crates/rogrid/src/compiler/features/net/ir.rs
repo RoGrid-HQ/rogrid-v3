@@ -23,6 +23,7 @@ pub struct EndpointOptions {
     pub unreliable: bool,
     pub await_void: bool,
     pub has_check: bool,
+    pub min_checks: usize,
 }
 
 #[derive(Debug, Clone)]

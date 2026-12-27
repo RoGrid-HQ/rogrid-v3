@@ -845,6 +845,9 @@ fn lune_fails_closed_when_declared_check_is_missing_at_runtime() {
 local Net = require("@rogrid/net")
 
 local Checks: { [string]: ((Player) -> boolean)? } = {}
+local function isAlive(_player: Player): boolean
+	return true
+end
 local ran = false
 
 -- Simulates a typo like `check = Checks.isAdmim` that evaluates to `nil` at runtime.
@@ -854,6 +857,30 @@ end)
 
 return {
 	nuke = nuke,
+	wasRan = function(): boolean
+		return ran
+	end,
+}
+"#,
+    );
+    write_file(
+        &dir.path().join("src/server/AdminList.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+
+local Checks: { [string]: ((Player) -> boolean)? } = {}
+local function isAlive(_player: Player): boolean
+	return true
+end
+local ran = false
+
+-- Simulates a trailing nil in a check list (`{ isAlive, Checks.isAdmim }`) that Luau shrinks to 1 element.
+local nukeList = Net.remote({ check = { isAlive, Checks.isAdmim :: any } }, function(_player: Player)
+	ran = true
+end)
+
+return {
+	nukeList = nukeList,
 	wasRan = function(): boolean
 		return ran
 	end,
@@ -873,16 +900,21 @@ return {
         dir.path(),
         r#"
 world.server.require(world.services.ServerScriptService.RoGrid:WaitForChild("_Boot"))
-assert(#world.spawnedErrors == 1, "expected missing runtime check to error at registration")
+assert(#world.spawnedErrors == 2, "expected both missing runtime checks to error at registration, got " .. tostring(#world.spawnedErrors))
 assert(string.find(tostring(world.spawnedErrors[1]), "declared `check`") ~= nil)
+assert(string.find(tostring(world.spawnedErrors[2]), "declared `check`") ~= nil)
 
 local _alice, aliceClient = world.addPlayer("Alice", nil)
 local aliceAdmin = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Admin)
 local serverAdmin = world.server.require(world.services.ServerScriptService.RoGrid.Admin)
+local aliceAdminList = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.AdminList)
+local serverAdminList = world.server.require(world.services.ServerScriptService.RoGrid.AdminList)
 
--- Firing the remote must NOT run the unguarded handler.
+-- Firing either remote must NOT run the unguarded handler.
 aliceAdmin.nuke()
-assert(serverAdmin.wasRan() == false, "handler with missing runtime check must never execute")
+aliceAdminList.nukeList()
+assert(serverAdmin.wasRan() == false, "handler with missing single check must never execute")
+assert(serverAdminList.wasRan() == false, "handler with trailing nil check in list must never execute")
 "#,
     );
 }

@@ -491,8 +491,8 @@ return {
     );
 
     let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/net.luau")).unwrap();
-    assert!(stub.contains("export type Check<A...>"));
-    assert!(stub.contains("check: (Check<A...> | { Check<A...> })?"));
+    assert!(stub.contains("export type Check<A...> = ((Player) -> boolean) | ((A...) -> boolean)"));
+    assert!(stub.contains("check: (Check<A...> | { read [number]: Check<A...> })?"));
     assert!(!stub.contains(":: any"));
     let parsed_stub = rogrid_luau::parse(&stub);
     assert!(
@@ -1085,13 +1085,11 @@ return {
     assert!(!server_boot.contains(":IsA(\"Tool\")"));
     assert!(server_boot.contains("t[\"id\"]"));
     assert!(server_boot.contains("t[\"tier\"]"));
-    // `equip` passes `requireCheck = true`, while `unguarded` passes `requireCheck = false`.
-    assert!(
-        server_boot.contains("Runtime.registerServerRequest(\"@net/server/Tools:equip\", true,")
-    );
+    // `equip` passes `minChecks = 1`, while `unguarded` passes `minChecks = 0`.
+    assert!(server_boot.contains("Runtime.registerServerRequest(\"@net/server/Tools:equip\", 1,"));
     assert!(
         server_boot
-            .contains("Runtime.registerServerEvent(\"@net/server/Tools:unguarded\", false, false,")
+            .contains("Runtime.registerServerEvent(\"@net/server/Tools:unguarded\", false, 0,")
     );
 }
 
