@@ -1,0 +1,53 @@
+name: Retry macOS Runner Acquisition
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+  contents: read
+
+env:
+  MAX_ATTEMPTS: 5
+
+jobs:
+  retry-macos:
+    name: Retry unacquired macOS job
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt < 5
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run failed jobs if macOS runner was not acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          JOBS_JSON=$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" | jq -s '[.[].jobs[]]')
+
+          MACOS_UNACQUIRED=$(jq -r '
+            any(.[]; .name == "Test (macos-latest)" and .conclusion == "cancelled" and ((.steps // []) | length == 0))
+          ' <<< "$JOBS_JSON")
+
+          OTHER_FAILED=$(jq -r '
+            any(.[]; .name != "Test (macos-latest)" and .name != "CI" and .conclusion != "success" and .conclusion != "skipped")
+          ' <<< "$JOBS_JSON")
+
+          echo "Run ${RUN_ID} attempt ${RUN_ATTEMPT}/${MAX_ATTEMPTS}: macos_unacquired=${MACOS_UNACQUIRED}, other_failed=${OTHER_FAILED}"
+
+          if [ "$MACOS_UNACQUIRED" = "true" ] && [ "$OTHER_FAILED" = "false" ]; then
+            echo "Retrying failed/cancelled jobs for run ${RUN_ID}..."
+            gh run rerun "$RUN_ID" --repo "$REPO" --failed
+          else
+            echo "Not retrying: failure was not solely a macOS runner acquisition timeout."
+          fi
