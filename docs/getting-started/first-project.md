@@ -64,7 +64,7 @@ rogrid dev
 ```
 
 ```text
-rogrid v0.1.1
+rogrid v0.2.0
 
   build       2 modules in 1ms
   companion   127.0.0.1:34873
