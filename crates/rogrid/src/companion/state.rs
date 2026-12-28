@@ -94,7 +94,6 @@ pub struct StudioSession {
 pub struct PingResponse {
     pub protocol_version: u32,
     pub project: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project_root: String,
     pub places: Vec<String>,
     pub compile_status: String,
@@ -130,7 +129,6 @@ pub struct PlaceInfo {
 pub struct StatusResponse {
     pub protocol_version: u32,
     pub project: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project_root: String,
     pub is_multi_place: bool,
     pub places: Vec<PlaceInfo>,
@@ -144,7 +142,6 @@ pub struct StatusResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SchemaResponse {
     pub project: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project_root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
@@ -341,35 +338,6 @@ impl CompanionState {
             };
         }
         let _ = self.status_tx.send(());
-    }
-
-    /// Validates a Studio plugin `hello` / `identity` payload against this server's protocol
-    /// version, project name, and optional `place_ids`, returning `(resolved_project, resolved_place)`.
-    pub fn validate_and_resolve_session(
-        &self,
-        protocol_version: Option<u32>,
-        project: Option<&str>,
-        place: Option<&str>,
-        place_id: i64,
-    ) -> Result<(Option<String>, Option<String>), SessionReject> {
-        let inner = self.inner.read().expect("companion state lock");
-        validate_session_inner(&inner, protocol_version, project, place, place_id)
-    }
-
-    /// Register the identity reported by Studio using the current protocol.
-    pub fn upsert_session(
-        &self,
-        connection_id: u64,
-        outbound: mpsc::UnboundedSender<OutboundCommand>,
-        session: StudioSession,
-    ) -> bool {
-        self.register_session(
-            connection_id,
-            outbound,
-            Some(constants::COMPANION_PROTOCOL_VERSION),
-            session,
-        )
-        .is_ok()
     }
 
     pub(super) fn register_session(

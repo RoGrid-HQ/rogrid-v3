@@ -12,7 +12,7 @@ use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::schema::{EndpointSchema, ParamSchema, ProjectSchema, matching_places};
 use ir::{EndpointDirection, EndpointKind, NetIr};
 
-/// Compiles `rg.remote(...)` networking endpoints: extracts endpoint signatures,
+/// Compiles `Net.remote(...)` networking endpoints: extracts endpoint signatures,
 /// validates boundary types & realm rules, and emits runtime validators, proxies,
 /// boot scripts, and `--!strict` `@rogrid/net` / `@net/*` editor stubs.
 pub struct NetFeature;

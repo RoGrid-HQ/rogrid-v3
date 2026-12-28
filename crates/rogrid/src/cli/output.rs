@@ -228,10 +228,6 @@ fn print_compile_outcome(output: &CompileOutput, elapsed_ms: u128, kv_format: bo
     }
 }
 
-pub fn format_diagnostic(diag: &Diagnostic) -> String {
-    format_diagnostic_styled(diag, Styler::plain())
-}
-
 fn format_diagnostic_styled(diag: &Diagnostic, s: Styler) -> String {
     let header = match diag.severity {
         Severity::Error => s.red_bold(format!("error[{}]:", diag.code)),

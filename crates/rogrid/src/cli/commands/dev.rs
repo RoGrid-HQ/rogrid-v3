@@ -330,10 +330,7 @@ fn path_is_relevant(path: &Path, watch_root: &Path, out_dir_rel: &Path, change: 
     let ext = rel.extension().and_then(|ext| ext.to_str());
     if package {
         let name = rel.file_name().unwrap_or_default().to_string_lossy();
-        if (name.ends_with(constants::ROJO_PROJECT_SUFFIX)
-            && name != constants::ROJO_PROJECT_FILE_NAME)
-            || name.ends_with(constants::ROJO_MODEL_SUFFIX)
-        {
+        if name.ends_with(constants::ROJO_MODEL_SUFFIX) {
             return matches!(change, Change::Folder) || path.is_dir();
         }
         if ext.is_some_and(|ext| {
@@ -397,6 +394,7 @@ mod tests {
             "pesde.lock",
             "wally.lock",
             "Packages/_Index/a@1.0.0/default.project.json",
+            "Packages/custom.project.json",
             "roblox_packages/.pesde/vide/src/init.meta.json",
             "roblox_server_packages/.pesde/a/Dep.lua",
             "Packages/Data.json",
@@ -415,7 +413,6 @@ mod tests {
             "Packages/.git/ignored.lua",
             "Packages/_Index/README.md",
             "roblox_packages/.pesde/file.tmp",
-            "Packages/custom.project.json",
             "Packages/Scene.model.json",
         ] {
             assert!(
@@ -424,7 +421,7 @@ mod tests {
             );
         }
         assert!(!path_is_relevant(
-            &root.join("Packages/custom.project.json"),
+            &root.join("Packages/Scene.model.json"),
             root,
             out,
             Change::Structural

@@ -46,7 +46,6 @@ local CLASS_PARENTS = {
 	BaseRemoteEvent = "Instance",
 	RemoteEvent = "BaseRemoteEvent",
 	UnreliableRemoteEvent = "BaseRemoteEvent",
-	RemoteFunction = "Instance",
 	Player = "Instance",
 	Team = "Instance",
 	BasePart = "Instance",
@@ -294,8 +293,6 @@ function Harness.new(outDir)
 					end
 				end
 			end
-		elseif className == "RemoteFunction" then
-			inst.OnServerInvoke = nil
 		end
 		return inst
 	end
@@ -310,28 +307,6 @@ function Harness.new(outDir)
 					elseif key == "FireServer" then
 						return function(_s, ...)
 							rawRemote.OnServerEvent:_fire(player, ...)
-						end
-					elseif key == "IsA" then
-						return function(_s, query)
-							return rawRemote:IsA(query)
-						end
-					elseif key == INSTANCE_TAG then
-						return true
-					else
-						return rawRemote[key]
-					end
-				end,
-			})
-		elseif rawRemote:IsA("RemoteFunction") then
-			local proxy = {}
-			return setmetatable(proxy, {
-				__index = function(_self, key)
-					if key == "InvokeServer" then
-						return function(_s, ...)
-							if rawRemote.OnServerInvoke == nil then
-								error("No OnServerInvoke bound for " .. tostring(rawRemote.Name))
-							end
-							return rawRemote.OnServerInvoke(player, ...)
 						end
 					elseif key == "IsA" then
 						return function(_s, query)
@@ -446,7 +421,7 @@ function Harness.new(outDir)
 
 		local mockInstance = {
 			new = function(className)
-				if className == "RemoteEvent" or className == "UnreliableRemoteEvent" or className == "RemoteFunction" then
+				if className == "RemoteEvent" or className == "UnreliableRemoteEvent" then
 					return createRemoteInstance(className)
 				end
 				return makeInstance(className, className)

@@ -9,7 +9,7 @@ use crate::compiler::feature::Feature;
 use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
 
 /// Validates `require("...")` imports, enforces realm & multi-place isolation,
-/// and emits root `.luaurc`, per-place compiled `.luau` trees, and `default.project.json`.
+/// and rewrites module imports to Roblox runtime `require(...)` paths.
 pub struct ImportsFeature;
 
 impl Feature for ImportsFeature {

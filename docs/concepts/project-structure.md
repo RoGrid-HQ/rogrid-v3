@@ -186,9 +186,10 @@ Every build writes its output to `.rogrid/`:
 
 ```text
 .rogrid/
-├── default.project.json    The project file you give to Rojo or Argon
-├── out/                    Your game, ready for Roblox
-└── stubs/                  Types that power autocomplete
+├── default.project.json      The project file you give to Rojo or Argon
+├── packages.sourcemap.json   Package map for luau-lsp autocomplete
+├── out/                      Your game, ready for Roblox
+└── stubs/                    Types that power autocomplete
 ```
 
 **Don't edit anything in here.** The next build replaces your changes and deletes files it didn't create. Make your changes in `src/` instead.

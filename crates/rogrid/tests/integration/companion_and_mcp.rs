@@ -512,39 +512,61 @@ return Combat
     assert_eq!(bad_place_resp["result"]["isError"], true);
 
     // A stale lockfile in another project pointing at this server's port must NOT return
-    // `battle-royale`'s schema to that other project.
+    // `battle-royale`'s schema to that other project (both when `project_root` is missing
+    // and when it matches the other project while the live server belongs to `battle-royale`).
     let other_dir = TempDir::new("other-project-stale-lock");
     write_file(
         other_dir.path(),
         "rogrid.toml",
-        "[project]\nname = \"other-game\"\n",
+        "[project]\nname = \"other-game\"\n\n[places.other_place]\n",
     );
     write_file(
         other_dir.path(),
-        ".rogrid/companion.json",
-        &json!({
+        "places/other_place/src/server/Hello.luau",
+        "return {}\n",
+    );
+    let other_root = fs::canonicalize(other_dir.path())
+        .unwrap_or_else(|_| other_dir.path().to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    for lock_payload in [
+        json!({
             "protocol_version": constants::COMPANION_PROTOCOL_VERSION,
             "port": server.port(),
             "pid": 999999,
             "project": "other-game",
-            "places": []
-        })
-        .to_string(),
-    );
-    let other_schema = mcp::handle_request_json(
-        other_dir.path(),
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{}}}"#,
-    )
-    .unwrap();
-    assert_eq!(other_schema["result"]["isError"], false);
-    assert_eq!(
-        other_schema["result"]["structuredContent"]["source"],
-        "static"
-    );
-    assert_eq!(
-        other_schema["result"]["structuredContent"]["project"],
-        "other-game"
-    );
+            "places": ["other_place"]
+        }),
+        json!({
+            "protocol_version": constants::COMPANION_PROTOCOL_VERSION,
+            "port": server.port(),
+            "pid": 999999,
+            "project": "other-game",
+            "project_root": other_root,
+            "places": ["other_place"]
+        }),
+    ] {
+        write_file(
+            other_dir.path(),
+            ".rogrid/companion.json",
+            &lock_payload.to_string(),
+        );
+        for req in [
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{"place":"other_place"}}}"#,
+        ] {
+            let other_schema = mcp::handle_request_json(other_dir.path(), req).unwrap();
+            assert_eq!(other_schema["result"]["isError"], false, "{other_schema}");
+            assert_eq!(
+                other_schema["result"]["structuredContent"]["source"],
+                "static"
+            );
+            assert_eq!(
+                other_schema["result"]["structuredContent"]["project"],
+                "other-game"
+            );
+        }
+    }
 
     drop(lobby_ws);
     drop(arena_ws);

@@ -13,7 +13,6 @@ function PlayClientMode.start(plugin: Plugin): () -> ()
 
 	local session = Session.create({
 		plugin = plugin,
-		autoStart = true,
 	})
 
 	return session.destroy

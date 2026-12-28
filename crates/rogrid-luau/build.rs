@@ -14,7 +14,6 @@ const AST_SOURCES: &[&str] = &[
     "Ast/src/Lexer.cpp",
     "Ast/src/Location.cpp",
     "Ast/src/Parser.cpp",
-    "Ast/src/PrettyPrinter.cpp",
 ];
 
 fn main() {

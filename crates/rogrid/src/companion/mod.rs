@@ -391,7 +391,6 @@ fn rejected_frame(reason: &str, retryable: bool) -> Message {
     Message::Text(
         json!({
             "type": "rejected",
-            "reason": reason,
             "message": reason,
             "retryable": retryable,
         })
@@ -830,6 +829,8 @@ groups = ["shared_ui"]
         let bad_reply = String::from_utf8_lossy(&resp_buf[..n]);
         assert!(
             bad_reply.contains("\"type\":\"rejected\"")
+                && bad_reply.contains("\"message\":")
+                && !bad_reply.contains("\"reason\":")
                 && bad_reply.contains("\"retryable\":false"),
             "expected permanent rejection for incomplete hello, got: {bad_reply}"
         );

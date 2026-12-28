@@ -7,8 +7,11 @@ import {
 	DOCS_DIR,
 	DOCS_SIDEBAR,
 	DOCS_TITLE,
+	DOCS_VERSION,
 	SITE_URL,
 } from './src/docs-nav.mjs';
+
+process.env.ROGRID_DOCS_VERSION ??= DOCS_VERSION;
 
 /** Prepend `DOCS_BASE` to root-relative internal doc links so Markdown stays portable across versions. */
 /** @type {import('astro').AstroIntegration} */

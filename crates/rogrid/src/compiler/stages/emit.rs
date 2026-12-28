@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path};
@@ -6,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::compiler::ir::EmitPlan;
 use crate::compiler::layout::display_forward_slashes;
@@ -19,15 +17,22 @@ pub struct EmitSummary {
     pub removed: usize,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OutManifest {
-    #[serde(default)]
-    external_files: BTreeSet<String>,
+    owner: String,
+}
+
+impl OutManifest {
+    fn rogrid() -> Self {
+        Self {
+            owner: constants::OUT_MANIFEST_OWNER.to_string(),
+        }
+    }
 }
 
 /// Writes `EmitPlan` entries under `out_dir`, skipping unchanged files, and prunes
-/// stale generated files under `out_dir.join(managed_out_dir)` plus stale external
-/// files (such as `.luaurc` files) previously created by RoGrid.
+/// stale generated files under `out_dir.join(managed_out_dir)`.
 pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Result<EmitSummary> {
     let managed_root = out_dir.join(managed_out_dir);
     let manifest_rel = managed_out_dir.join(constants::OUT_MANIFEST_FILE_NAME);
@@ -42,13 +47,13 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
         reject_symlinks_under(out_dir, relative_path)?;
     }
 
-    let prev_manifest = verify_and_load_manifest(&managed_root, &manifest_path, managed_out_dir)?;
+    verify_manifest(&managed_root, &manifest_path, managed_out_dir)?;
 
     // Claim ownership of `managed_root` before writing any files so an interrupted
     // first build can never leave an unmanaged non-empty output directory behind.
     if !manifest_path.is_file() {
         fs::create_dir_all(&managed_root)?;
-        let initial_json = serde_json::to_string_pretty(&OutManifest::default())
+        let initial_json = serde_json::to_string_pretty(&OutManifest::rogrid())
             .map_err(|err| io::Error::other(format!("serialize manifest: {err}")))?
             + "\n";
         write_atomic(&manifest_path, &initial_json)?;
@@ -74,24 +79,6 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
         summary.written += 1;
     }
 
-    let current_external: BTreeSet<String> = plan
-        .files()
-        .keys()
-        .filter(|rel| !rel.starts_with(managed_out_dir))
-        .map(|rel| display_forward_slashes(rel))
-        .collect();
-
-    fs::create_dir_all(&managed_root)?;
-    let manifest = OutManifest {
-        external_files: current_external.clone(),
-    };
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|err| io::Error::other(format!("serialize manifest: {err}")))?
-        + "\n";
-    if fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest_json.as_str()) {
-        write_atomic(&manifest_path, &manifest_json)?;
-    }
-
     if managed_root.is_dir() {
         prune_stale_entries(
             &managed_root,
@@ -101,18 +88,6 @@ pub fn emit(plan: &EmitPlan, out_dir: &Path, managed_out_dir: &Path) -> io::Resu
             plan,
             &mut summary,
         )?;
-    }
-
-    for stale_rel in prev_manifest.external_files.difference(&current_external) {
-        let rel_path = Path::new(stale_rel);
-        if !is_safe_relative_path(rel_path) {
-            continue;
-        }
-        reject_symlinks_under(out_dir, rel_path)?;
-        let stale_path = out_dir.join(rel_path);
-        if stale_path.is_file() {
-            prune_stale_external_file(&stale_path, &mut summary)?;
-        }
     }
 
     Ok(summary)
@@ -176,41 +151,13 @@ fn transient_rename_error(error: &io::Error) -> bool {
             ))
 }
 
-fn prune_stale_external_file(stale_path: &Path, summary: &mut EmitSummary) -> io::Result<()> {
-    // Only `.luaurc` is an external artifact managed by RoGrid outside `managed_out_dir`.
-    // Never delete arbitrary paths even if a stale or tampered manifest references them.
-    if stale_path.file_name().and_then(|n| n.to_str()) != Some(constants::LUAURC_FILE_NAME) {
-        return Ok(());
-    }
-
-    let raw = fs::read_to_string(stale_path)?;
-    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) else {
-        // Never delete a malformed or non-object `.luaurc` we cannot safely inspect.
-        return Ok(());
-    };
-    if obj.remove("aliases").is_none() {
-        return Ok(());
-    }
-    if obj.is_empty() {
-        fs::remove_file(stale_path)?;
-        summary.removed += 1;
-    } else {
-        let serialized = serde_json::to_string_pretty(&Value::Object(obj))
-            .map_err(|err| io::Error::other(format!("serialize .luaurc: {err}")))?
-            + "\n";
-        write_atomic(stale_path, &serialized)?;
-        summary.written += 1;
-    }
-    Ok(())
-}
-
-fn verify_and_load_manifest(
+fn verify_manifest(
     managed_root: &Path,
     manifest_path: &Path,
     managed_out_dir: &Path,
-) -> io::Result<OutManifest> {
+) -> io::Result<()> {
     if !managed_root.exists() {
-        return Ok(OutManifest::default());
+        return Ok(());
     }
 
     if !managed_root.is_dir() {
@@ -226,14 +173,12 @@ fn verify_and_load_manifest(
     let has_foreign_entry = !manifest_path.is_file()
         && fs::read_dir(managed_root)?.any(|entry| {
             let Ok(entry) = entry else { return true };
-            let name = entry.file_name();
-            name != constants::COMPANION_LOCKFILE_NAME
-                && !(is_temp(&entry) && entry.file_type().is_ok_and(|kind| kind.is_file()))
+            !is_expected_pre_manifest_entry(&entry)
         });
     // Another first build may have published the manifest during read_dir.
     if manifest_path.is_file() {
         let raw = fs::read_to_string(manifest_path)?;
-        return serde_json::from_str(&raw).map_err(|err| {
+        let manifest: OutManifest = serde_json::from_str(&raw).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -243,7 +188,20 @@ fn verify_and_load_manifest(
                     )
                 ),
             )
-        });
+        })?;
+        if manifest.owner != constants::OUT_MANIFEST_OWNER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to write to `{}`: manifest `{}` was not created by RoGrid",
+                    display_forward_slashes(managed_out_dir),
+                    display_forward_slashes(
+                        &managed_out_dir.join(constants::OUT_MANIFEST_FILE_NAME)
+                    )
+                ),
+            ));
+        }
+        return Ok(());
     }
 
     if has_foreign_entry {
@@ -256,7 +214,7 @@ fn verify_and_load_manifest(
         ));
     }
 
-    Ok(OutManifest::default())
+    Ok(())
 }
 
 fn is_safe_relative_path(path: &Path) -> bool {
@@ -270,11 +228,48 @@ fn is_safe_relative_path(path: &Path) -> bool {
     has_normal
 }
 
+fn is_expected_pre_manifest_entry(entry: &fs::DirEntry) -> bool {
+    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        return false;
+    }
+    if is_temp(entry) {
+        return true;
+    }
+    entry.file_name() == constants::COMPANION_LOCKFILE_NAME && is_rogrid_lockfile(&entry.path())
+}
+
+fn is_rogrid_lockfile(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(&raw) else {
+        return false;
+    };
+    obj.get("protocol_version").is_some_and(|v| v.is_u64())
+        && obj
+            .get("project_root")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+}
+
 fn is_temp(entry: &fs::DirEntry) -> bool {
-    entry
-        .file_name()
-        .to_string_lossy()
-        .starts_with(constants::EMIT_TEMP_PREFIX)
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_prefix(constants::EMIT_TEMP_PREFIX)
+        .and_then(|s| s.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn active_temp(entry: &fs::DirEntry) -> bool {
