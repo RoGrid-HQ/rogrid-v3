@@ -27,15 +27,15 @@ If your project doesn't have a `rokit.toml` yet, run `rokit init` first. Teammat
 
 ## Download a binary
 
-Prefer not to use Rokit? Download the zip for your system from the [v0.2.0 release](https://github.com/RoGrid-HQ/rogrid-v3/releases/tag/v0.2.0):
+Prefer not to use Rokit? Download the zip for your system from the [v0.3.0 release](https://github.com/RoGrid-HQ/rogrid-v3/releases/tag/v0.3.0):
 
 | System | File |
 | --- | --- |
-| Windows (x86_64) | `rogrid-0.2.0-windows-x86_64.zip` |
-| macOS (Apple silicon) | `rogrid-0.2.0-macos-aarch64.zip` |
-| macOS (Intel) | `rogrid-0.2.0-macos-x86_64.zip` |
-| Linux (x86_64) | `rogrid-0.2.0-linux-x86_64.zip` |
-| Linux (ARM64) | `rogrid-0.2.0-linux-aarch64.zip` |
+| Windows (x86_64) | `rogrid-0.3.0-windows-x86_64.zip` |
+| macOS (Apple silicon) | `rogrid-0.3.0-macos-aarch64.zip` |
+| macOS (Intel) | `rogrid-0.3.0-macos-x86_64.zip` |
+| Linux (x86_64) | `rogrid-0.3.0-linux-x86_64.zip` |
+| Linux (ARM64) | `rogrid-0.3.0-linux-aarch64.zip` |
 
 Each zip contains one file: `rogrid.exe` on Windows, or `rogrid` everywhere else. Unzip it and move that file into a folder on your `PATH`.
 
@@ -48,7 +48,7 @@ Your browser marks downloaded files as untrusted. Clear that mark with `xattr -d
 You'll need the latest stable [Rust](https://rustup.rs/), Git, and a C++ compiler. Then run:
 
 ```bash
-cargo install --git https://github.com/RoGrid-HQ/rogrid-v3 --tag v0.2.0 --locked rogrid
+cargo install --git https://github.com/RoGrid-HQ/rogrid-v3 --tag v0.3.0 --locked rogrid
 ```
 
 ## Check that it works
@@ -59,7 +59,7 @@ Open a new terminal and run:
 rogrid --version
 ```
 
-You should see `rogrid 0.2.0`. To list every command, run `rogrid --help`. If your terminal can't find `rogrid`, check that its folder is on your `PATH`.
+You should see `rogrid 0.3.0`. To list every command, run `rogrid --help`. If your terminal can't find `rogrid`, check that its folder is on your `PATH`.
 
 ## Install Rojo or Argon
 
