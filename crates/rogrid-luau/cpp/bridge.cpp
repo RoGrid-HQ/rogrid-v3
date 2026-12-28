@@ -60,7 +60,7 @@ extern "C" RoGridLuauParseResult* rogrid_luau_parse(const char* source_ptr, size
 
         Luau::ParseOptions options;
         options.captureComments = capture_comments;
-        options.storeCstData = false;
+        options.storeCstData = true; // Explicit pack locations need the closing parenthesis.
 
         Luau::ParseResult result = Luau::Parser::parse(safePtr, source_len, names, allocator, options);
 

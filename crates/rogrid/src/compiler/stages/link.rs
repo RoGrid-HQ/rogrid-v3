@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rogrid_luau::Position;
+use crate::compiler::luau::{compute_line_starts, position_to_byte};
 use serde_json::{Map, Value, json};
 
 use crate::compiler::diagnostics::Diagnostics;
@@ -381,7 +381,7 @@ fn build_rojo_project(
     serve_place_ids: &[u64],
 ) -> Value {
     let mut tree = Map::new();
-    tree.insert("$className".into(), json!("DataModel"));
+    tree.insert("$className".into(), json!(constants::ROJO_DATA_MODEL_CLASS));
 
     if active_realms.contains(&Realm::Server) {
         tree.insert(
@@ -578,20 +578,4 @@ pub(crate) fn apply_edits(source: &str, edits: &[TextEdit]) -> String {
     }
     output.push_str(&source[cursor..]);
     output
-}
-
-fn compute_line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (idx, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            starts.push(idx + 1);
-        }
-    }
-    starts
-}
-
-fn position_to_byte(line_starts: &[usize], source_len: usize, pos: Position) -> Option<usize> {
-    let line_start = *line_starts.get(pos.line as usize)?;
-    let offset = line_start.checked_add(pos.column as usize)?;
-    (offset <= source_len).then_some(offset)
 }

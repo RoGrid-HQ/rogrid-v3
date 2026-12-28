@@ -269,22 +269,31 @@ fn event_is_relevant(event: &notify::Result<Event>, watch_root: &Path, out_dir_r
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
     }
-    let is_structural = matches!(
-        event.kind,
-        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-    );
+    let change = match event.kind {
+        EventKind::Create(notify::event::CreateKind::Folder)
+        | EventKind::Remove(notify::event::RemoveKind::Folder) => Change::Folder,
+        EventKind::Create(notify::event::CreateKind::File)
+        | EventKind::Remove(notify::event::RemoveKind::File) => Change::File,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => {
+            Change::Structural
+        }
+        _ => Change::File,
+    };
     event
         .paths
         .iter()
-        .any(|path| path_is_relevant(path, watch_root, out_dir_rel, is_structural))
+        .any(|path| path_is_relevant(path, watch_root, out_dir_rel, change))
 }
 
-fn path_is_relevant(
-    path: &Path,
-    watch_root: &Path,
-    out_dir_rel: &Path,
-    is_structural: bool,
-) -> bool {
+#[derive(Clone, Copy)]
+enum Change {
+    File,
+    Folder,
+    /// Some watcher backends cannot distinguish files and folders on rename.
+    Structural,
+}
+
+fn path_is_relevant(path: &Path, watch_root: &Path, out_dir_rel: &Path, change: Change) -> bool {
     let Ok(rel) = path.strip_prefix(watch_root) else {
         return false;
     };
@@ -293,66 +302,65 @@ fn path_is_relevant(
         return false;
     }
 
-    for component in rel.components() {
-        if let Component::Normal(name) = component
-            && let Some(name_str) = name.to_str()
-            && name_str.starts_with('.')
-        {
-            return false;
-        }
-    }
-
     if rel == Path::new(constants::CONFIG_FILE_NAME)
         || constants::PACKAGE_CONFIG_FILES
             .iter()
-            .any(|cfg| rel == Path::new(cfg))
+            .chain(constants::PACKAGE_LOCK_FILES)
+            .any(|name| rel == Path::new(name))
     {
         return true;
     }
 
     let mut comps = rel.components();
-    let Some(Component::Normal(top_level)) = comps.next() else {
+    let Some(Component::Normal(root)) = comps.next() else {
         return false;
     };
-    let Some(top_str) = top_level.to_str() else {
+    let root = root.to_string_lossy();
+    let package = constants::PACKAGE_ROOT_DIRS.contains(&root.as_ref());
+    if !package && !constants::SOURCE_ROOT_DIRS.contains(&root.as_ref()) {
         return false;
-    };
-
-    if constants::PACKAGE_ROOT_DIRS.contains(&top_str) {
-        // Skip internal package manager folders (`_Index`, `.pesde`, etc.).
-        for comp in comps {
-            if let Component::Normal(name) = comp
-                && let Some(s) = name.to_str()
-                && (s.starts_with('_') || s.starts_with('.'))
-            {
-                return false;
-            }
+    }
+    for component in comps {
+        let name = component.as_os_str().to_string_lossy();
+        if name.starts_with('.') && !(package && name == constants::PESDE_INDEX_DIR) {
+            return false;
         }
-        let is_lua_or_luau = rel
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext == constants::LUAU_EXTENSION || ext == constants::LUA_EXTENSION);
-        return is_lua_or_luau || (is_structural && (path.is_dir() || rel.extension().is_none()));
     }
 
-    if !constants::SOURCE_ROOT_DIRS.contains(&top_str) {
-        return false;
+    let ext = rel.extension().and_then(|ext| ext.to_str());
+    if package {
+        let name = rel.file_name().unwrap_or_default().to_string_lossy();
+        if (name.ends_with(constants::ROJO_PROJECT_SUFFIX)
+            && name != constants::ROJO_PROJECT_FILE_NAME)
+            || name.ends_with(constants::ROJO_MODEL_SUFFIX)
+        {
+            return matches!(change, Change::Folder) || path.is_dir();
+        }
+        if ext.is_some_and(|ext| {
+            constants::PACKAGE_DATA_EXTENSIONS.contains(&ext)
+                || matches!(
+                    ext,
+                    constants::PACKAGE_TEXT_EXTENSION | constants::PACKAGE_LOCALIZATION_EXTENSION
+                )
+        }) {
+            return true;
+        }
     }
-
-    let is_luau_or_lua = rel
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext == constants::LUAU_EXTENSION || ext == constants::LUA_EXTENSION);
-
-    if is_luau_or_lua {
+    let code = matches!(
+        ext,
+        Some(constants::LUAU_EXTENSION | constants::LUA_EXTENSION)
+    );
+    if code {
         return true;
     }
-
-    if is_structural && (path.is_dir() || rel.extension().is_none()) {
-        return true;
+    match change {
+        Change::File => false,
+        Change::Folder => true,
+        // A vanished package directory may have any dotted version suffix.
+        Change::Structural => {
+            path.is_dir() || (!path.is_file() && (package || rel.extension().is_none()))
+        }
     }
-
-    false
 }
 
 #[cfg(test)]
@@ -382,6 +390,66 @@ mod tests {
     }
 
     #[test]
+    fn watches_package_inputs_and_version_directories() {
+        let root = Path::new("/tmp/project");
+        let out = Path::new(".rogrid");
+        for name in [
+            "pesde.lock",
+            "wally.lock",
+            "Packages/_Index/a@1.0.0/default.project.json",
+            "roblox_packages/.pesde/vide/src/init.meta.json",
+            "roblox_server_packages/.pesde/a/Dep.lua",
+            "Packages/Data.json",
+            "ServerPackages/Settings.toml",
+            "Packages/Text.txt",
+            "Packages/Foo.jsonc",
+            "Packages/Data.yaml",
+            "Packages/Languages.csv",
+        ] {
+            assert!(
+                path_is_relevant(&root.join(name), root, out, Change::File),
+                "{name}"
+            );
+        }
+        for name in [
+            "Packages/.git/ignored.lua",
+            "Packages/_Index/README.md",
+            "roblox_packages/.pesde/file.tmp",
+            "Packages/custom.project.json",
+            "Packages/Scene.model.json",
+        ] {
+            assert!(
+                !path_is_relevant(&root.join(name), root, out, Change::File),
+                "{name}"
+            );
+        }
+        assert!(!path_is_relevant(
+            &root.join("Packages/custom.project.json"),
+            root,
+            out,
+            Change::Structural
+        ));
+        for dir in [
+            "Packages/_Index/pkg@1.0.0",
+            "Packages/Lib.v2",
+            "roblox_packages/.pesde/author_lib@1.0.0-rc.alpha",
+        ] {
+            assert!(path_is_relevant(
+                &root.join(dir),
+                root,
+                out,
+                Change::Structural
+            ));
+        }
+        let removed = Ok(Event {
+            kind: EventKind::Remove(RemoveKind::Folder),
+            paths: vec![root.join("Packages/Lib.v2")],
+            attrs: Default::default(),
+        });
+        assert!(event_is_relevant(&removed, root, out));
+    }
+
+    #[test]
     fn ignores_normalized_out_dir_and_access_events() {
         let root = Path::new("/tmp/proj");
         let out_dir = Path::new("dist");
@@ -390,97 +458,97 @@ mod tests {
             Path::new("/tmp/proj/dist/out/ServerScriptService/RoGrid/Shop.luau"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/src/server/Shop.luau"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/rogrid.toml"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/.luaurc"),
             root,
             out_dir,
-            true
+            Change::Structural
         ));
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/src/server/.luaurc"),
             root,
             out_dir,
-            true
+            Change::Structural
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/wally.toml"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/pesde.toml"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/Packages/Roact/init.luau"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/Packages/React.lua"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/ServerPackages/ProfileService/init.luau"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(path_is_relevant(
             Path::new("/tmp/proj/roblox_packages/vide.luau"),
             root,
             out_dir,
-            false
+            Change::File
         ));
-        assert!(!path_is_relevant(
+        assert!(path_is_relevant(
             Path::new("/tmp/proj/Packages/_Index/jsdotlua_react@17.1.0/react/src/init.lua"),
             root,
             out_dir,
-            false
+            Change::File
         ));
-        assert!(!path_is_relevant(
+        assert!(path_is_relevant(
             Path::new("/tmp/proj/roblox_packages/.pesde/vide/init.luau"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/.git/HEAD"),
             root,
             out_dir,
-            true
+            Change::Structural
         ));
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/node_modules/pkg/index.luau"),
             root,
             out_dir,
-            false
+            Change::File
         ));
         assert!(!path_is_relevant(
             Path::new("/tmp/proj/target/debug/rogrid"),
             root,
             out_dir,
-            true
+            Change::Structural
         ));
 
         let access_event = Ok(Event {

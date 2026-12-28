@@ -37,3 +37,21 @@ pub fn write_file(path: &Path, contents: &str) {
     }
     fs::write(path, contents).unwrap();
 }
+
+/// Fixtures using strict source modules must produce strict Luau throughout.
+pub fn assert_strict_luau(output: &rogrid::compiler::CompileOutput) {
+    for (path, text) in output.emit_plan.files() {
+        if path
+            .extension()
+            .is_some_and(|ext| ext == rogrid::constants::LUAU_EXTENSION)
+        {
+            assert!(text.starts_with("--!strict\n"), "{}", path.display());
+            for tail in text.split(':').skip(1) {
+                let bare_any = tail.trim_start().strip_prefix("any").is_some_and(|rest| {
+                    !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                });
+                assert!(!bare_any, "{}\n{text}", path.display());
+            }
+        }
+    }
+}

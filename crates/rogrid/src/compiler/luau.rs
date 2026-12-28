@@ -181,6 +181,26 @@ pub fn render_template(template: &str, replacements: &[(&str, &str)]) -> String 
     out
 }
 
+pub(crate) fn compute_line_starts(source: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+pub(crate) fn position_to_byte(
+    line_starts: &[usize],
+    source_len: usize,
+    pos: rogrid_luau::Position,
+) -> Option<usize> {
+    let line_start = *line_starts.get(pos.line as usize)?;
+    let offset = line_start.checked_add(pos.column as usize)?;
+    (offset <= source_len).then_some(offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

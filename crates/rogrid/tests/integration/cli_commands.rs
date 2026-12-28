@@ -179,6 +179,26 @@ fn cli_init_scaffolds_single_and_multi_place_projects_noninteractively_and_refus
             .unwrap()
             .contains("name = \"my-game\"")
     );
+    assert_eq!(
+        std::fs::read_to_string(game_dir.join(".vscode/settings.json")).unwrap(),
+        r#"{
+  "luau-lsp.fflags.enableNewSolver": true,
+  "luau-lsp.sourcemap.enabled": true,
+  "luau-lsp.sourcemap.autogenerate": false,
+  "luau-lsp.sourcemap.sourcemapFile": ".rogrid/packages.sourcemap.json",
+  "luau-lsp.completion.imports.stringRequires.enabled": true,
+  "luau-lsp.ignoreGlobs": [
+    ".rogrid/out/**",
+    ".rogrid/places/**",
+    "Packages/**",
+    "ServerPackages/**",
+    "roblox_packages/**",
+    "roblox_server_packages/**"
+  ]
+}
+"#
+    );
+    assert!(game_dir.join(".rogrid/packages.sourcemap.json").is_file());
     assert!(game_dir.join(".gitignore").is_file());
     assert!(game_dir.join("src/server/main.luau").is_file());
     assert!(game_dir.join("src/client/main.luau").is_file());
@@ -200,6 +220,9 @@ fn cli_init_scaffolds_single_and_multi_place_projects_noninteractively_and_refus
     // 2. Multi-place with `--no-src` and `--places lobby,arena` + existing `.gitignore` preserved.
     let multi_dir = dir.path().join("multi-game");
     write_file(&multi_dir.join(".gitignore"), "node_modules/\n");
+    let settings = multi_dir.join(".vscode/settings.json");
+    let existing = "// personal editor preferences\n{ \"editor.tabSize\": 3 }\n";
+    write_file(&settings, existing);
     let multi = Command::new(rogrid_bin())
         .args([
             "init",
@@ -238,6 +261,7 @@ fn cli_init_scaffolds_single_and_multi_place_projects_noninteractively_and_refus
     assert!(gitignore.contains("node_modules/"));
     assert!(gitignore.contains(".rogrid/"));
 
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), existing);
     // `rogrid check` succeeds immediately on the freshly initialized project.
     let check_out = Command::new(rogrid_bin())
         .arg("check")
@@ -598,5 +622,56 @@ ROGRID_TEST_SYNC_PORT="$4" "$ROGRID_TEST_BINARY" --exact cli_commands::dev_termi
         TcpListener::bind(("127.0.0.1", port)).expect("sync port must be released on shutdown");
         TcpListener::bind(("127.0.0.1", companion_port))
             .expect("Companion port must be released on shutdown");
+    }
+}
+
+#[test]
+fn init_rejects_invalid_editor_paths_before_creating_the_project() {
+    for name in [".vscode", ".vscode/settings.json"] {
+        let dir = TempDir::new("init-editor");
+        let path = dir.path().join(name);
+        if name == ".vscode" {
+            write_file(&path, "file");
+        } else {
+            std::fs::create_dir_all(&path).unwrap();
+        }
+        let out = Command::new(rogrid_bin())
+            .args(["init", "--yes", "--no-git"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(".vscode"));
+        assert!(!dir.path().join("rogrid.toml").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn init_never_follows_editor_symlinks() {
+    for (name, existing) in [
+        (".vscode", false),
+        (".vscode/settings.json", false),
+        (".vscode/settings.json", true),
+    ] {
+        let dir = TempDir::new("init-editor-link");
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = dir.path().join("settings-target");
+        if existing {
+            std::fs::write(&target, "keep").unwrap();
+        }
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let out = Command::new(rogrid_bin())
+            .args(["init", "--yes", "--no-git"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
+        if existing {
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+        }
+        assert!(!dir.path().join("rogrid.toml").exists());
     }
 }

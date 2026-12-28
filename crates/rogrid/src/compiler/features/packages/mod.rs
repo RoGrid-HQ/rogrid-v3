@@ -1,10 +1,14 @@
 pub mod discover;
+mod graph;
 pub mod ir;
+mod linker;
+mod sourcemap;
+mod types;
 
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::feature::Feature;
 use crate::compiler::features::packages::ir::PackagesIr;
-use crate::compiler::ir::{ParsedFile, ProjectIr, ServiceMount};
+use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr, ServiceMount};
 use crate::constants;
 
 pub struct PackagesFeature;
@@ -85,6 +89,34 @@ impl Feature for PackagesFeature {
             discover::validate_package_manager_configs(&project.root_dir, has_shared, has_server)
         {
             diagnostics.error(err.code, err.message, err.file, None);
+        }
+    }
+
+    fn generate(&self, project: &ProjectIr, plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {
+        let Some(ir) = project.features.get::<PackagesIr>() else {
+            return;
+        };
+        let map = ir
+            .tree
+            .sourcemap(constants::ROJO_GAME_NAME, &mut Vec::new(), &ir.modules);
+        plan.insert_deferred(
+            project
+                .config
+                .out_dir_path()
+                .join(constants::PACKAGES_SOURCEMAP_FILE),
+            format!("{map}\n"),
+            diagnostics,
+        );
+        let signatures = linker::signatures(&ir.modules);
+        for (path, module) in &ir.modules {
+            if let Some(file) = &module.stub {
+                plan.insert_checked(
+                    file,
+                    linker::render(path, file, &ir.modules, &signatures),
+                    Some(module.file.clone()),
+                    diagnostics,
+                );
+            }
         }
     }
 }

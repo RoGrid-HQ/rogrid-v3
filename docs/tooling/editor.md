@@ -5,23 +5,40 @@ description: Set up luau-lsp in VS Code, Cursor, or Neovim for autocomplete acro
 
 RoGrid works with [`luau-lsp`](https://github.com/JohnnyMorganz/luau-lsp), the Luau language server for VS Code, Cursor, Neovim, and other editors. Once it's set up, you get autocomplete and type errors for your modules, remotes, and state, including calls from the client to the server.
 
-RoGrid creates the types for you. You only need to install `luau-lsp` and change two settings.
+RoGrid also gives you autocomplete for Wally and Pesde packages. Install your packages and run `rogrid build` once. While you work, `rogrid dev` keeps your types up to date.
 
 ## VS Code and Cursor
 
-Install **Luau Language Server** by JohnnyMorganz from the Extensions panel. It's available in both editors.
+Install **Luau Language Server** by JohnnyMorganz from the Extensions panel. If you started a new project with `rogrid init`, you're ready to go. RoGrid creates `.vscode/settings.json` for you, and both editors read it.
 
-Then create `.vscode/settings.json` in your project root. Cursor reads the same file:
+For an existing project, add these settings to `.vscode/settings.json` in your project root.
 
 ```json title=".vscode/settings.json"
 {
   "luau-lsp.fflags.enableNewSolver": true,
-  "luau-lsp.sourcemap.enabled": false
+  "luau-lsp.sourcemap.enabled": true,
+  "luau-lsp.sourcemap.autogenerate": false,
+  "luau-lsp.sourcemap.sourcemapFile": ".rogrid/packages.sourcemap.json",
+  "luau-lsp.completion.imports.stringRequires.enabled": true,
+  "luau-lsp.ignoreGlobs": [
+    ".rogrid/out/**",
+    ".rogrid/places/**",
+    "Packages/**",
+    "ServerPackages/**",
+    "roblox_packages/**",
+    "roblox_server_packages/**"
+  ]
 }
 ```
 
-- **`enableNewSolver`** turns on Luau's new type solver, which RoGrid's types need. It's off by default, and synced state won't autocomplete without it.
-- **`sourcemap.enabled`** turns off a Rojo feature that RoGrid imports don't use. If you leave it on, the extension warns that it can't find `default.project.json`.
+- **`enableNewSolver`** turns on the Luau type solver that RoGrid uses for features like synced state.
+- **`sourcemap.enabled`** lets the editor find modules that packages refer to with `script.Parent` or `game:GetService()`.
+- **`sourcemap.autogenerate`** is off because RoGrid already creates the map. This keeps the extension from trying to run Rojo.
+- **`sourcemap.sourcemapFile`** tells the editor where to find that map.
+- **`completion.imports.stringRequires.enabled`** lets the editor suggest imports like `require("@pkg/Signal")`.
+- **`ignoreGlobs`** hides errors inside installed packages and built copies of your game. You still see type errors in your own calls to those packages.
+
+If you changed [`project.out`](/reference/configuration/#out), replace `.rogrid` in the map path and the first two ignore patterns with your output folder.
 
 Open the command palette and run **Luau: Reload Language Server** to apply the settings.
 
@@ -31,7 +48,7 @@ Commit `.vscode/settings.json` so everyone on your team gets the same setup.
 
 ## Neovim
 
-Use [luau-lsp.nvim](https://github.com/lopi-py/luau-lsp.nvim), which also downloads the Roblox types for you. It needs Neovim 0.12 or later, with `luau-lsp` 1.60.0 or later on your `PATH`. Here's the setup with lazy.nvim:
+Use [luau-lsp.nvim](https://github.com/lopi-py/luau-lsp.nvim), which also downloads the Roblox types for you. For RoGrid, use Neovim 0.12 or later and put `luau-lsp` 1.67.0 or later on your `PATH`. Here's the setup with lazy.nvim.
 
 ```lua
 {
@@ -41,9 +58,28 @@ Use [luau-lsp.nvim](https://github.com/lopi-py/luau-lsp.nvim), which also downlo
       enable_new_solver = true,
     },
     sourcemap = {
-      enabled = false,
+      enabled = true,
+      autogenerate = false,
+      sourcemap_file = ".rogrid/packages.sourcemap.json",
     },
   },
+  init = function()
+    vim.lsp.config("luau-lsp", {
+      settings = {
+        ["luau-lsp"] = {
+          completion = { imports = { stringRequires = { enabled = true } } },
+          ignoreGlobs = {
+            ".rogrid/out/**",
+            ".rogrid/places/**",
+            "Packages/**",
+            "ServerPackages/**",
+            "roblox_packages/**",
+            "roblox_server_packages/**",
+          },
+        },
+      },
+    })
+  end,
 }
 ```
 
@@ -155,8 +191,8 @@ Some problems have a more specific cause:
 | --- | --- |
 | `Key 'wallet' not found in table 'StateModule'` | Turn on the new type solver in your editor settings. |
 | `read keyword is illegal here` in a file inside `.rogrid/` | Turn on the new type solver in your editor settings. |
-| `Unable to find project file default.project.json` | Set `luau-lsp.sourcemap.enabled` to `false`. |
+| `Unable to find project file default.project.json` | Set `luau-lsp.sourcemap.autogenerate` to `false` and `luau-lsp.sourcemap.sourcemapFile` to `.rogrid/packages.sourcemap.json`. |
 | `@pkg` imports aren't found | Install your Wally or Pesde packages, then build again. |
-| A Wally package has no types | The import path works, but `luau-lsp` may not find the package's types. Your game still runs normally. |
+| `Failed to load .rogrid/packages.sourcemap.json` | Run `rogrid build` from your project root, then reload the language server. |
 
 Avoid editing files inside `.rogrid/` to fix a type. RoGrid rewrites them, so change your own module instead and save.

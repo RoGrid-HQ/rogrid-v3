@@ -149,7 +149,7 @@ server = "game.ServerScriptService.Packages"
 Any other path causes a `packages/mount-mismatch` error.
 :::
 
-Your editor can follow `@pkg` paths, but types from Wally packages may not show up in `luau-lsp`. The packages still work in your game. See [Editor setup](/tooling/editor/) for more.
+After a build, you get autocomplete and exported types for both Wally and Pesde packages. For example, you can use `Signal.Signal<number>` to describe a signal that sends a number. You don't need to run `wally-package-types` or `rojo sourcemap`. See [Editor setup](/tooling/editor/) if you're adding packages to an existing project.
 
 ## Autocomplete and `.luaurc`
 
@@ -158,7 +158,7 @@ Your editor knows about these aliases because of a file called `.luaurc` at the 
 You can change other settings in this file, but RoGrid manages the `aliases` section. Any aliases you add yourself are removed on the next build. See [Your .luaurc file](/tooling/editor/#your-luaurc-file) for a full example.
 
 :::tip[Autocomplete not showing up?]
-Types for `@net`, `@state`, and `@rogrid` come from the `.rogrid/` folder, which isn't in git. Run `rogrid build` after cloning a project, and keep `rogrid dev` running while you work so new remotes and state show up when you save.
+Types for `@net`, `@state`, `@rogrid`, `@pkg`, and `@server-pkg` come from the `.rogrid/` folder, which isn't in git. Run `rogrid build` after cloning a project, and keep `rogrid dev` running while you work so new remotes and state show up when you save.
 :::
 
 ## Next steps

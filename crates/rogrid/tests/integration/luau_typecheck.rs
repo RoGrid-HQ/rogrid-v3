@@ -455,6 +455,7 @@ Players.PlayerAdded:Connect(onPlayer)
         &dir.path().join("src/client/main.luau"),
         r#"--!strict
 local Hud = require("./Hud")
+local _adapters = require("@client/Adapters")
 local ShopV2 = require("@net/server/Shop.v2")
 
 local _conn = Hud.mount()
@@ -518,13 +519,13 @@ return adapters
     assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
 
     // 1. Typecheck editor `src/` (using `.luaurc` + `.rogrid/stubs/`) and `.rogrid/stubs/`.
-    for (path, content) in out.emit_plan.files() {
-        if path.extension().is_some_and(|ext| ext == "luau") {
-            assert!(content.starts_with("--!strict\n"), "{}", path.display());
-            assert!(!content.contains(": any"), "{}", path.display());
-        }
-    }
-    run_luau_analyze(dir.path(), &env.defs_none, None, &["src", ".rogrid/stubs"]);
+    crate::common::assert_strict_luau(&out);
+    run_luau_analyze(
+        dir.path(),
+        &env.defs_none,
+        Some(Path::new(".rogrid/packages.sourcemap.json")),
+        &["src", ".rogrid/stubs"],
+    );
 
     // 2. Typecheck compiled `.rogrid/out/` (runtimes, typed `_Net`/`_State` proxies,
     //    rewritten user modules, and `_Boot.{server,client}.luau`) with a DataModel sourcemap.
@@ -599,6 +600,7 @@ return bad
             "--flag:LuauSolverV2=true",
         ])
         .arg(format!("--defs={}", env.defs_none.display()))
+        .arg("--sourcemap=.rogrid/packages.sourcemap.json")
         .arg("src/server/_BadMutation.luau")
         .output()
         .unwrap();
@@ -612,4 +614,207 @@ return bad
             "expected a type error on line {line}:\n{errors}"
         );
     }
+}
+
+#[test]
+fn package_types_check_consumers_and_ignore_installed_errors() {
+    let Some(env) = require_luau_lsp() else {
+        return;
+    };
+    for pesde in [false, true] {
+        let dir = TempDir::new("package-solver");
+        let root = dir.path();
+        crate::packages_feature::write_packages(root, pesde);
+        let consumer = "places/game/server/Consumer.luau";
+        let imports = r#"--!strict
+local React = require("@pkg/React")
+local Shared = require("@pkg/Shared")
+local Fusion = require("@pkg/Fusion")
+local Store = require("@server-pkg/Store")
+local Lib = require("@pkg/MyLib")
+local Util = require("@pkg/MyLib/Util")
+local Direct = require("@pkg/Direct")
+local Folder = require("@pkg/FolderLink")
+"#;
+        // Every pair checks one independent piece of the resolved signature.
+        let cases = [
+            ("string = React.label", "number = React.label"),
+            ("number = React.count", "string = React.count"),
+            ("React.Key = \"k\"", "React.Key = false"),
+            ("React.Token = \"k\"", "React.Token = 42"),
+            ("Shared.Renamed = \"k\"", "Shared.Renamed = false"),
+            ("Shared.Second = \"k\"", "Shared.Second = false"),
+            ("Folder.Name = Folder.name", "Folder.Name = false"),
+            (
+                "Fusion.Mapper = function(n: number, s: string) return n, s end",
+                "Fusion.Mapper = function(n: string, s: number) return n, s end",
+            ),
+            (
+                "Fusion.Library = {count = 1}",
+                "Fusion.Library = {count = false}",
+            ),
+            (
+                "Fusion.Scope = { constructors = Fusion }",
+                "Fusion.Scope = { constructors = { value = false } }",
+            ),
+            (
+                "Fusion.Scope<string> = { constructors = \"hi\" }",
+                "Fusion.Scope<string> = { constructors = 1 }",
+            ),
+            ("Fusion.Box = {value = \"ok\"}", "Fusion.Box = {value = 1}"),
+            (
+                "Fusion.Nested = {inner = {value = \"ok\"}}",
+                "Fusion.Nested = {inner = {value = 1}}",
+            ),
+            (
+                "Fusion.Other = {first = 1, second = 2}",
+                "Fusion.Other = {first = 1, second = false}",
+            ),
+            (
+                "Fusion.Signal = function(a: string, b: number) return true end",
+                "Fusion.Signal = function(a: boolean) return false end",
+            ),
+            (
+                "Fusion.Signal<number> = function(a: number) return true end",
+                "Fusion.Signal<number> = function(a: string) return false end",
+            ),
+            (
+                "Fusion.Identity<string> = \"x\"",
+                "Fusion.Identity<string> = false",
+            ),
+            ("Fusion.Zero = 2", "Fusion.Zero = false"),
+            ("Fusion.First<string> = \"x\"", "Fusion.First<string> = 1"),
+            ("Store.Key = \"key\"", "Store.Key = false"),
+            ("number = Store.count", "string = Store.count"),
+            ("Lib.Id = 1", "Lib.Id = \"bad\""),
+            ("number = Lib.value", "string = Lib.value"),
+            ("number = Util.value", "string = Util.value"),
+            ("Direct.Id = \"a\"", "Direct.Id = 42"),
+            ("boolean = Direct.value", "string = Direct.value"),
+        ];
+        let source = |bad: bool| {
+            let mut s = imports.to_owned();
+            for (i, (ok, err)) in cases.iter().enumerate() {
+                s.push_str(&format!("local _v{i}: {}\n", if bad { err } else { ok }));
+            }
+            s.push_str("return {}\n");
+            s
+        };
+        write_file(&root.join(consumer), &source(false));
+        let out = compile(&CompileOptions {
+            root_dir: root.to_path_buf(),
+            out_dir: Some(root.to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+        crate::common::assert_strict_luau(&out);
+        let analyze = |ignore: bool| {
+            let mut cmd = Command::new("luau-lsp");
+            cmd.current_dir(root)
+                .args([
+                    "analyze",
+                    "--platform=roblox",
+                    "--no-flags-enabled",
+                    "--flag:LuauSolverV2=true",
+                    "--sourcemap=.rogrid/packages.sourcemap.json",
+                ])
+                .arg(format!("--defs={}", env.defs_none.display()));
+            // Override luau-lsp's built-in _Index exclusions for the control run.
+            write_file(
+                &root.join("settings.json"),
+                if ignore {
+                    rogrid::constants::DEFAULT_VSCODE_SETTINGS
+                } else {
+                    r#"{"luau-lsp.ignoreGlobs":[]}"#
+                },
+            );
+            cmd.arg("--settings=settings.json");
+            let upstream = if pesde {
+                "roblox_packages/.pesde/org_shared@1/shared.lua"
+            } else {
+                "Packages/_Index/org_shared@1/shared.lua"
+            };
+            let out = cmd
+                .args([upstream, consumer, ".rogrid/stubs"])
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (ok, log) = analyze(true);
+        assert!(ok && !log.contains("TypeError:"), "pesde={pesde}\n{log}");
+        let (ok, log) = analyze(false);
+        assert!(
+            !ok && log
+                .lines()
+                .any(|e| e.contains("shared.lua") && e.contains("TypeError:")),
+            "{log}"
+        );
+        write_file(&root.join(consumer), &source(true));
+        let (ok, log) = analyze(true);
+        assert!(!ok, "{log}");
+        let mut lines = std::collections::BTreeSet::new();
+        for error in log.lines().filter(|e| e.contains("TypeError:")) {
+            let (_, pos) = error
+                .split_once("Consumer.luau(")
+                .unwrap_or_else(|| panic!("{log}"));
+            lines.insert(pos.split_once(',').unwrap().0.parse::<usize>().unwrap());
+        }
+        let first = imports.lines().count() + 1;
+        assert_eq!(
+            lines,
+            (first..first + cases.len()).collect(),
+            "pesde={pesde}\n{log}"
+        );
+    }
+}
+
+#[test]
+fn package_edge_cases_typecheck_without_leaking_broken_dependency_types() {
+    let Some(env) = require_luau_lsp() else {
+        return;
+    };
+    let dir = crate::packages_feature::type_edge_cases();
+    let root = dir.path();
+    write_file(
+        &root.join("src/server/Consumer.luau"),
+        r#"--!strict
+local Typed = require("@pkg/Typed")
+local Returned = require("@pkg/Returned")
+local Defaults = require("@pkg/Defaults")
+local Generic = require("@pkg/Generic")
+local id: Typed.Id = {value = 1}
+local wrap: Typed.Wrap = {value = true}
+local original: Typed.Box = {value = "string"}
+local returned: Returned.Box = {first = "id", second = {value = 1}}
+local defaults: Defaults.Uses = {a = 1, b = true, c = nil, d = false, e = 2, f = 3}
+local args: Generic.Args = {a = function(_: string, _: number, _: boolean) end, b = {value = 1}}
+return {id, wrap, original, returned, defaults, args}
+"#,
+    );
+    let output = compile(&CompileOptions {
+        root_dir: root.to_path_buf(),
+        out_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!output.diagnostics.has_errors(), "{:?}", output.diagnostics);
+    crate::common::assert_strict_luau(&output);
+    write_file(
+        &root.join("settings.json"),
+        rogrid::constants::DEFAULT_VSCODE_SETTINGS,
+    );
+    run_luau_analyze(
+        root,
+        &env.defs_none,
+        Some(Path::new(".rogrid/packages.sourcemap.json")),
+        &[
+            "--settings=settings.json",
+            "src/server/Consumer.luau",
+            ".rogrid/stubs",
+        ],
+    );
 }

@@ -364,7 +364,24 @@ fn execute_plan(plan: &InitPlan, interactive: bool) -> Result<(), String> {
         }
     }
 
-    let planned_files = build_planned_files(plan);
+    let mut planned_files = build_planned_files(plan);
+    let settings = Path::new(constants::VSCODE_DIR_NAME).join(constants::VSCODE_SETTINGS_FILE);
+    reject_symlinks_under(&plan.target_dir, &settings)?;
+    let dest = plan.target_dir.join(&settings);
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "`{}` exists and is not a regular file",
+                dest.display()
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            planned_files.push((settings, constants::DEFAULT_VSCODE_SETTINGS.to_string()));
+        }
+        Err(err) => return Err(format!("failed to inspect `{}`: {err}", dest.display())),
+    }
+
     for (rel, _) in &planned_files {
         reject_symlinks_under(&plan.target_dir, rel)?;
         let dest = plan.target_dir.join(rel);
@@ -490,7 +507,7 @@ fn build_planned_files(plan: &InitPlan) -> Vec<(PathBuf, String)> {
 }
 
 fn build_planned_dirs(plan: &InitPlan) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+    let mut dirs = vec![PathBuf::from(constants::VSCODE_DIR_NAME)];
     let root_base = if plan.use_src {
         PathBuf::from(constants::SRC_DIR_NAME)
     } else {
