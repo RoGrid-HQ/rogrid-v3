@@ -13,7 +13,7 @@ namespace
 {
 
 constexpr uint32_t BIN_MAGIC = 0x52474153; // "RGAS"
-constexpr uint8_t BIN_VERSION = 1;
+constexpr uint8_t BIN_VERSION = 2;
 
 enum StatTag : uint8_t
 {
@@ -57,6 +57,7 @@ enum ExprTag : uint8_t
     EXPR_INTERP_STRING = 16,
     EXPR_INSTANTIATE = 17,
     EXPR_OTHER = 18,
+    EXPR_VARARGS = 19,
 };
 
 enum TypeTag : uint8_t
@@ -741,6 +742,13 @@ private:
             for (size_t i = 0; i < inst->typeArguments.size; ++i)
                 writeType(inst->typeArguments.data[i].type);
             w.span(inst->location);
+            return;
+        }
+
+        if (expr->is<Luau::AstExprVarargs>())
+        {
+            w.u8(EXPR_VARARGS);
+            w.span(expr->location);
             return;
         }
 

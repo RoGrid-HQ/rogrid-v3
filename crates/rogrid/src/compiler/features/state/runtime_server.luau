@@ -4,1390 +4,711 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-
 local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
 
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 local STATE_REMOTE = "__ROGRID_STATE_REMOTE__"
 local MAX_RECOVERY_RETRIES = assert(tonumber("__ROGRID_STATE_MAX_RECOVERY_RETRIES__"))
+local READY_TIMEOUT = assert(tonumber("__ROGRID_READY_TIMEOUT__"))
+local DIFF_BUDGET = assert(tonumber("__ROGRID_DIFF_BUDGET_SECS__"))
+local MAX_PASSES = assert(tonumber("__ROGRID_MAX_PASSES__"))
 
--- Structured wire patch opcodes: every change travels as `{ key, op, payload? }` so
--- string/number/Player/Team keys never need escaping and user values can never collide.
-local OP_REMOVE = 0
-local OP_SET = 1
-local OP_REPLACE = 2
-local OP_EDIT = 3
-
+local OP_REMOVE = __ROGRID_OP_REMOVE__
+local OP_SET = __ROGRID_OP_SET__
+local OP_REPLACE = __ROGRID_OP_REPLACE__
+local OP_EDIT = __ROGRID_OP_EDIT__
 local GLOBAL_KEY: unknown = newproxy(false)
-local EMPTY_PLAYERS: { Player } = table.freeze({} :: { Player })
 
-export type function ReadOnly(ty: type): type
-	local seen: { [type]: type } = {}
-	local function ro(t: type): type
-		local cached = seen[t]
-		if cached ~= nil then
-			return cached
-		end
-		if t:is("union") then
-			local comps = {}
-			for _, c in t:components() do
-				table.insert(comps, ro(c))
-			end
-			local res = types.unionof(table.unpack(comps))
-			seen[t] = res
-			return res
-		end
-		if t:is("intersection") then
-			local comps = {}
-			for _, c in t:components() do
-				table.insert(comps, ro(c))
-			end
-			local res = types.intersectionof(table.unpack(comps))
-			seen[t] = res
-			return res
-		end
-		if not t:is("table") then
-			return t
-		end
-		local out = types.newtable()
-		seen[t] = out
-		local idx = t:indexer()
-		if idx ~= nil then
-			out:setindexer(idx.index, ro(idx.readresult))
-		end
-		for key, prop in t:properties() do
-			if prop.read then
-				out:setreadproperty(key, ro(prop.read))
-			end
-		end
-		return out
-	end
-	return ro(ty)
-end
-
-export type function Present(ty: type): type
-	if not ty:is("union") then
-		return ty
-	end
-	local comps = {}
-	for _, c in ty:components() do
-		if not c:is("nil") then
-			table.insert(comps, c)
-		end
-	end
-	if #comps == 1 then
-		return comps[1]
-	end
-	return types.unionof(table.unpack(comps))
-end
-
-export type StateOptions = {
-	read public: boolean?,
-}
-
-export type ViewerTarget = Player | { Player }
-export type DictKey = string | number | Team
-
-export type Global<T> = {
-	read get: () -> ReadOnly<T>,
-	read edit: () -> T,
-	read set: (value: T) -> (),
-	read show: (target: ViewerTarget) -> (),
-	read hide: (target: ViewerTarget) -> (),
-	read viewers: () -> { Player },
-}
-
-export type PlayerState<T> = {
-	read get: (player: Player) -> ReadOnly<T>,
-	read edit: (player: Player) -> Present<T>,
-	read set: (player: Player, value: T) -> (),
-	read all: () -> { [Player]: ReadOnly<T> },
-}
-
-export type Dict<K, V> = {
-	read get: (key: K) -> ReadOnly<V>?,
-	read edit: (key: K) -> V,
-	read set: (key: K, value: V) -> (),
-	read remove: (key: K) -> (),
-	read clear: () -> (),
-	read all: () -> { [K]: ReadOnly<V> },
-	read show: (key: K, target: ViewerTarget) -> (),
-	read hide: (key: K, target: ViewerTarget) -> (),
-	read viewers: (key: K) -> { Player },
-}
-
-export type WatchConnection = {
-	read Connected: boolean,
-	Disconnect: (self: WatchConnection) -> (),
-}
+-- __SERVER_TYPES__
 
 type Map = { [unknown]: unknown }
 type Patch = { unknown }
-
--- Private stores store explicitly allowed players in `players`;
--- public stores store explicitly hidden players in `players`.
-type ViewerSet = {
-	defaultPublic: boolean,
-	players: { [Player]: boolean },
-}
-
-type StoreRecord = {
+type Keys = { [unknown]: boolean }
+type Access = { row: unknown, players: { [Player]: boolean } }
+type Store = {
 	name: string,
-	kind: "global" | "player" | "dict",
+	kind: string,
 	public: boolean,
 	template: unknown,
 	live: Map,
-	base: Map,
-	dirty: { [unknown]: boolean },
-	thawed: { [unknown]: boolean },
-	globalViewers: ViewerSet?,
-	keyViewers: { [unknown]: ViewerSet }?,
-	globalSeen: { [Player]: boolean }?,
-	privateSeen: { [Player]: boolean }?,
-	seenByKey: { [unknown]: { [Player]: boolean } }?,
-	initializedPlayers: { [Player]: boolean }?,
+	shadow: Map,
+	shadowSize: number,
+	access: { [unknown]: Access },
+	hints: Keys,
+	cursor: unknown,
+	deleting: boolean,
+	patches: { [unknown]: Patch },
+	visibility: Keys,
+	invalid: Keys,
+}
+type Subscription = {
+	initial: boolean,
+	failures: number,
+	seen: { [Store]: Keys },
 }
 
-local storesByName: { [string]: StoreRecord } = {}
-local storeByHandle: { [unknown]: StoreRecord } = {}
-local subscribedPlayers: { [Player]: boolean } = {}
+local stores: { Store } = {}
+local byName: { [string]: Store } = {}
+local storeMetaByTable: { [Map]: Store } =
+	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [Map]: Store }
+-- A departing player remains readable until deferred cleanup. Afterwards
+-- discard even late writes made through references outside compiled modules.
+local departing: { [Player]: boolean } = {}
 local removedPlayers: { [Player]: boolean } =
 	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [Player]: boolean }
+local subscribers: { [Player]: Subscription } = {}
+local pending: { [Player]: boolean } = {}
+local late: { [Store]: boolean } = {}
+local remaining = 0
+local started = false
+local flushing = false
+local causal = false
+local probed = false
+local cascadeWarned = false
 
--- Weak-keyed cache of tables known to be *recursively* frozen so deepFreeze stays O(1)
--- on RoGrid-owned snapshots while still recursing into shallow-frozen user tables.
-local deeplyFrozenTables: { [Map]: boolean } =
-	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [Map]: boolean }
+-- Immutable shadow snapshots never alias user tables. Allocate a new path only
+-- after finding a change. Share unchanged branches across successive snapshots.
+local snapCounts: { [Map]: number } =
+	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [Map]: number }
+local visiting: { [Map]: boolean } = {}
 
--- Event queues checked on Heartbeat (all O(1) empty checks when idle).
-local dirtyStores: { [StoreRecord]: boolean } = {}
-local dirtyVisibility: { [StoreRecord]: { [unknown]: boolean } } = {}
-local pendingSubscribers: { [Player]: boolean } = {}
-local recoveringPlayers: { [Player]: boolean } = {}
-local recoveryFailures: { [Player]: number } = {}
-local pausedRecovery: { [Player]: boolean } = {}
-local pendingStores: { [StoreRecord]: boolean } = {}
+local function diff(key: unknown, prev: unknown, value: unknown, observing: boolean?): (unknown, Patch?)
+	if prev == value or (prev ~= prev and value ~= value) then
+		return prev, nil
+	end
+	if value == nil then
+		return nil, { key, OP_REMOVE }
+	end
+	local kind = typeof(value)
+	if kind ~= "table" then
+		if not observing and (kind == "function" or kind == "thread" or kind == "buffer" or kind == "userdata") then
+			error("__ROGRID_UNSUPPORTED_VALUE__" .. kind)
+		end
+		return value, { key, OP_SET, value }
+	end
+	local current = value :: Map
+	if visiting[current] then
+		error("__ROGRID_CYCLE__")
+	end
+	if not observing and getmetatable(current) ~= nil then
+		error("__ROGRID_METATABLE__")
+	end
+	visiting[current] = true
+	local old = if typeof(prev) == "table" then prev :: Map else nil
+	local copy: Map? = if old then nil else {}
+	local children: { Patch }? = nil
+	local count = 0
+	local addedKey = false
+	for field, child in current do
+		if not observing and type(field) ~= "string" and type(field) ~= "number" then
+			error("__ROGRID_UNSUPPORTED_KEY__" .. typeof(field))
+		end
+		count += 1
+		local prior: unknown = nil
+		if old then
+			prior = old[field]
+		end
+		if prior ~= child then
+			local nextChild, patch = diff(field, prior, child, observing)
+			if patch then
+				if old then
+					copy = copy or table.clone(old)
+					children = children or {}
+					table.insert(children, patch)
+					addedKey = addedKey or prior == nil
+				end
+				(copy :: Map)[field] = nextChild
+			end
+		end
+	end
+	-- Pigeonhole check: if every current key existed and counts match,
+	-- no previous key can have disappeared.
+	if old and (addedKey or count ~= snapCounts[old]) then
+		for field in old do
+			if rawget(current, field) == nil then
+				copy = copy or table.clone(old)
+				rawset(copy :: Map, field, nil)
+				children = children or {}
+				table.insert(children, { field, OP_REMOVE })
+			end
+		end
+	end
+	visiting[current] = nil
+	if copy then
+		snapCounts[copy] = count
+		table.freeze(copy)
+		if old then
+			return copy, { key, OP_EDIT, children }
+		end
+		return copy, { key, OP_SET, copy }
+	end
+	return prev, nil
+end
 
-local serverStarted = false
+local function snapshotValue(prev: unknown, value: unknown, observing: boolean): unknown
+	local ok, snapshot = pcall(diff, GLOBAL_KEY, prev, value, observing)
+	if not ok then
+		table.clear(visiting)
+		error(snapshot)
+	end
+	return snapshot
+end
 
-local function thawInner(value: unknown, visiting: { [Map]: boolean }): unknown
+local function captureValue(prev: unknown, value: unknown): unknown
+	return snapshotValue(prev, value, true)
+end
+
+-- __REACTIVE__
+
+local function cloneData(value: unknown): unknown
 	if typeof(value) ~= "table" then
 		return value
 	end
-	local tbl = value :: Map
-	if visiting[tbl] then
-		error("RoGrid: cyclic tables cannot be stored in state")
+	local copy: Map = {}
+	for key, child in value :: Map do
+		copy[key] = cloneData(child)
 	end
-	visiting[tbl] = true
-	local copy = table.clone(tbl)
-	for k, v in copy do
-		if typeof(v) == "table" then
-			copy[k] = thawInner(v, visiting)
-		end
-	end
-	visiting[tbl] = nil
 	return copy
 end
 
-local function thaw(value: unknown): unknown
-	if typeof(value) ~= "table" then
-		return value
+local function initPlayer(store: Store, player: Player): unknown
+	local value = rawget(store.live, player)
+	if value == nil and store.template ~= nil and not departing[player] and not removedPlayers[player] and player.Parent ~= nil then
+		value = cloneData(store.template)
+		rawset(store.live, player, value)
+		store.hints[player] = true
 	end
-	return thawInner(value, {})
+	return value
 end
 
-local function deepFreezeInner(value: unknown, visiting: { [Map]: boolean }): unknown
-	if typeof(value) ~= "table" then
-		return value
-	end
-	local tbl = value :: Map
-	if deeplyFrozenTables[tbl] then
-		return tbl
-	end
-	if visiting[tbl] then
-		error("RoGrid: cyclic tables cannot be stored in state")
-	end
-	visiting[tbl] = true
-	for _, v in tbl do
-		if typeof(v) == "table" then
-			deepFreezeInner(v, visiting)
-		end
-	end
-	visiting[tbl] = nil
-	if not table.isfrozen(tbl) then
-		table.freeze(tbl)
-	end
-	deeplyFrozenTables[tbl] = true
-	return tbl
-end
-
-local function deepFreeze(value: unknown): unknown
-	if typeof(value) ~= "table" then
-		return value
-	end
-	local tbl = value :: Map
-	if deeplyFrozenTables[tbl] then
-		return tbl
-	end
-	return deepFreezeInner(tbl, {})
-end
-
-local function cloneFrozen(value: unknown): unknown
-	return deepFreeze(thaw(value))
-end
-
-local function valuesEqual(a: unknown, b: unknown): boolean
-	if a == b then
-		return true
-	end
-	return a ~= a and b ~= b
-end
-
--- Single-pass diff + deep freeze: computes the minimal wire patch from `old` to `new`
--- while recursively freezing every mutable table reachable from `new` (even nested
--- tables inside a user-supplied shallow-frozen table) and rejecting cyclic tables.
-local function diffSealInner(
-	key: unknown,
-	old: unknown,
-	new: unknown,
-	visiting: { [Map]: boolean }
-): Patch?
-	if valuesEqual(old, new) then
-		if typeof(new) == "table" and not deeplyFrozenTables[new :: Map] then
-			deepFreezeInner(new, visiting)
-		end
-		return nil
-	end
-	if new == nil then
-		return { key, OP_REMOVE }
-	end
-	if typeof(new) ~= "table" then
-		return { key, OP_SET, new }
-	end
-
-	local newTbl = new :: Map
-	if visiting[newTbl] then
-		error("RoGrid: cyclic tables cannot be stored in state")
-	end
-	if typeof(old) ~= "table" then
-		return { key, OP_SET, deepFreezeInner(newTbl, visiting) }
-	end
-
-	visiting[newTbl] = true
-	local oldTbl = old :: Map
-	local children: { Patch }? = nil
-
-	for field, v in newTbl do
-		local ov = oldTbl[field]
-		if ov ~= v or (typeof(v) == "table" and not deeplyFrozenTables[v :: Map]) then
-			local childPatch = diffSealInner(field, ov, v, visiting)
-			if childPatch ~= nil then
-				local list = children or {}
-				children = list
-				table.insert(list, childPatch)
-			end
-		end
-	end
-
-	for field in oldTbl do
-		if newTbl[field] == nil then
-			local list = children or {}
-			children = list
-			table.insert(list, { field, OP_REMOVE })
-		end
-	end
-
-	visiting[newTbl] = nil
-
-	if not table.isfrozen(newTbl) then
-		table.freeze(newTbl)
-	end
-	deeplyFrozenTables[newTbl] = true
-
-	if children == nil then
-		return nil
-	end
-	return { key, OP_EDIT, children }
-end
-
-local function diffSeal(key: unknown, old: unknown, new: unknown): Patch?
-	return diffSealInner(key, old, new, {})
-end
-
-local function makeFullPatch(store: StoreRecord, rowKey: unknown, patchKey: unknown): Patch
-	local value = store.live[rowKey]
-	if value == nil then
-		return { patchKey, OP_REMOVE }
-	end
-	return { patchKey, OP_SET, value }
-end
-
-local function makeViewerSet(defaultPublic: boolean): ViewerSet
-	return {
-		defaultPublic = defaultPublic,
-		players = {},
-	}
-end
-
-local function isViewerSetEmpty(viewers: ViewerSet): boolean
-	return next(viewers.players) == nil
-end
-
-local function canView(viewers: ViewerSet, player: Player): boolean
-	if viewers.defaultPublic then
-		return not viewers.players[player]
-	end
-	return viewers.players[player] == true
-end
-
-local function listViewers(viewers: ViewerSet): { Player }
-	local result: { Player } = {}
-	if viewers.defaultPublic then
-		for _, p in Players:GetPlayers() do
-			if not viewers.players[p] then
-				table.insert(result, p)
-			end
-		end
+local function createStore(kind: string, initial: unknown, options: StateOptions?): Map
+	local public = if options and options.public ~= nil then options.public else kind == "global"
+	local data: Map = {}
+	local template: unknown = nil
+	if kind == "player" then
+		template = snapshotValue(nil, initial, false)
 	else
-		for p in viewers.players do
-			if p.Parent ~= nil then
-				table.insert(result, p)
+		assert(typeof(initial) == "table", "__ROGRID_INITIAL_TABLE__")
+		data = initial :: Map
+	end
+	local store: Store = {
+		name = "", kind = kind, public = public, template = template,
+		live = if kind == "global" then { [GLOBAL_KEY] = data } else data,
+		shadow = {}, shadowSize = 0, access = {}, hints = {}, cursor = nil,
+		deleting = false, patches = {}, visibility = {},
+		invalid = (setmetatable({}, { __mode = "k" }) :: unknown) :: Keys,
+	}
+	if template ~= nil then
+		-- Roblox invokes PlayerAdded listeners in reverse registration order.
+		-- Backfill here and lazily on the first read from an earlier listener.
+		setmetatable(data, {
+			__index = function(_self: Map, key: unknown): unknown
+				if typeof(key) == "Instance" and (key :: Instance):IsA("Player") then
+					return initPlayer(store, key :: Player)
+				end
+				return nil
+			end,
+		})
+		for _, player in Players:GetPlayers() do
+			initPlayer(store, player)
+		end
+	end
+	storeMetaByTable[data] = store
+	return data
+end
+
+local function registerStore(name: string, data: Map)
+	local store = storeMetaByTable[data]
+	assert(store and store.name == "" and not byName[name], "__ROGRID_DUPLICATE_STORE__" .. name)
+	store.name = name
+	byName[name] = store
+	table.insert(stores, store)
+	late[store] = true
+	if store.kind == "player" then
+		for _, player in Players:GetPlayers() do
+			initPlayer(store, player)
+		end
+	end
+end
+
+-- Primitive edits keep the key's grants. A replacement table has a new
+-- identity even if its contents happen to match the previous row.
+local function accessFor(store: Store, key: unknown): Access?
+	local access = store.access[key]
+	if access then
+		local row = rawget(store.live, key)
+		if row == nil or (not rawequal(access.row, row) and (typeof(access.row) == "table" or typeof(row) == "table")) then
+			store.access[key] = nil
+			store.visibility[key] = true
+			return nil
+		end
+		access.row = row
+	end
+	return access
+end
+
+local function visible(store: Store, key: unknown, player: Player): boolean
+	if store.kind == "player" then
+		return store.public or key == player
+	end
+	local access = store.access[key]
+	if access and access.players[player] then
+		return not store.public
+	end
+	return store.public
+end
+
+local function visibilityStore(data: Map, key: unknown): (Store, unknown)
+	local store = storeMetaByTable[data]
+	assert(store and store.kind ~= "player", "__ROGRID_VISIBILITY_STORE__")
+	if store.kind == "global" then
+		return store, GLOBAL_KEY
+	end
+	assert(key ~= nil, "__ROGRID_EXPECTED_KEY__")
+	return store, key
+end
+
+local function changeAccess(allow: boolean, data: Map, first: unknown, second: unknown?)
+	local store, key = visibilityStore(data, first)
+	local target = if store.kind == "global" then first else second
+	local list: { unknown } = if typeof(target) == "table" then target :: { unknown } else { target }
+	assert(target ~= nil, "__ROGRID_EXPECTED_PLAYERS__")
+	for _, item in list do
+		assert(typeof(item) == "Instance" and (item :: Instance):IsA("Player"), "__ROGRID_INVALID_VIEWER__")
+	end
+	local row = rawget(store.live, key)
+	local access = accessFor(store, key)
+	if row == nil then
+		return
+	end
+	local record: Access = access or { row = row, players = {} }
+	for _, item in list do
+		local player = item :: Player
+		if player.Parent ~= nil and not departing[player] and not removedPlayers[player] and allow ~= store.public then
+			record.players[player] = true
+		else
+			record.players[player] = nil
+		end
+	end
+	store.access[key] = if next(record.players) then record else nil
+	store.visibility[key] = true
+	store.hints[key] = true
+end
+
+local function listViewers(data: Map, arg: unknown?): { Player }
+	local store, key = visibilityStore(data, arg)
+	local result: { Player } = {}
+	accessFor(store, key)
+	if rawget(store.live, key) ~= nil then
+		for _, player in Players:GetPlayers() do
+			if not departing[player] and not removedPlayers[player] and visible(store, key, player) then
+				table.insert(result, player)
 			end
 		end
 	end
 	return table.freeze(result)
 end
 
-local function canViewKey(store: StoreRecord, key: unknown, player: Player): boolean
-	local keyViewers = store.keyViewers
-	if keyViewers ~= nil then
-		local kv = keyViewers[key]
-		if kv ~= nil then
-			return canView(kv, player)
+local function hint(data: Map, key: unknown?)
+	local store = storeMetaByTable[data]
+	if store then
+		if store.kind == "global" then
+			store.hints[GLOBAL_KEY] = true
+		elseif key ~= nil then
+			if store.kind == "player" and removedPlayers[key :: Player] then
+				rawset(store.live, key, nil)
+			end
+			store.hints[key] = true
+			accessFor(store, key)
 		end
 	end
-	return store.public
 end
 
-local function setPlayerAccess(viewers: ViewerSet, player: Player, allow: boolean)
-	-- Private stores hold an allow-list (`show` adds, `hide` removes);
-	-- public stores hold a block-list (`hide` adds, `show` removes).
-	local insert = if viewers.defaultPublic then not allow else allow
-	if insert then
-		if player.Parent ~= nil then
-			viewers.players[player] = true
-		end
-	else
-		viewers.players[player] = nil
-	end
+local function keyed(store: Store): boolean
+	return store.kind == "dict" or (store.kind == "player" and store.public)
 end
 
-local function applyViewerChange(viewers: ViewerSet, target: ViewerTarget, allow: boolean)
-	if typeof(target) == "Instance" then
-		if target:IsA("Player") then
-			setPlayerAccess(viewers, target, allow)
-		else
-			error("RoGrid: state viewer target must be a Player or { Player }")
-		end
-	elseif typeof(target) == "table" then
-		local validated: { Player } = {}
-		for _, item in target :: { unknown } do
-			if typeof(item) == "Instance" and (item :: Instance):IsA("Player") then
-				table.insert(validated, item :: Player)
-			else
-				error("RoGrid: state viewer list must contain Player instances")
+local function fullPatch(key: unknown, value: unknown): Patch
+	return if value == nil then { key, OP_REMOVE } else { key, OP_SET, value }
+end
+
+local function scanRow(store: Store, key: unknown)
+	if store.kind == "dict" then
+		local kind = typeof(key)
+		if kind ~= "number" and kind ~= "string" and not (kind == "Instance" and (key :: Instance):IsA("Team")) then
+			if not store.invalid[key] then
+				warn("__ROGRID_INVALID_DICT_KEY__" .. store.name)
+				store.invalid[key] = true
 			end
-		end
-		for _, player in validated do
-			setPlayerAccess(viewers, player, allow)
-		end
-	else
-		error("RoGrid: state viewer target must be a Player or { Player }")
-	end
-end
-
-local function getRemotesFolder(): Folder
-	local existing = ReplicatedStorage:FindFirstChild(REMOTES_FOLDER)
-	if existing and existing:IsA("Folder") then
-		return existing
-	end
-	local folder = Instance.new("Folder")
-	folder.Name = REMOTES_FOLDER
-	folder.Parent = ReplicatedStorage
-	return folder
-end
-
-local function ensureStateRemote(): RemoteEvent
-	local folder = getRemotesFolder()
-	local existing = folder:FindFirstChild(STATE_REMOTE)
-	if existing and existing:IsA("RemoteEvent") then
-		return existing
-	end
-	local ev = Instance.new("RemoteEvent")
-	ev.Name = STATE_REMOTE
-	ev.Parent = folder
-	return ev
-end
-
-local function assertServer(methodName: string)
-	if not RunService:IsServer() then
-		error("RoGrid: `State." .. methodName .. "` can only be called on the server")
-	end
-end
-
-local function markDirty(store: StoreRecord, key: unknown)
-	if not store.dirty[key] then
-		store.dirty[key] = true
-		store.base[key] = store.live[key]
-		dirtyStores[store] = true
-	end
-end
-
-local function markVisibilityDirty(store: StoreRecord, key: unknown)
-	local set = dirtyVisibility[store]
-	if set == nil then
-		set = {}
-		dirtyVisibility[store] = set
-	end
-	set[key] = true
-end
-
-local function readRow(store: StoreRecord, key: unknown): unknown
-	local value = store.live[key]
-	if value ~= nil and store.thawed[key] then
-		return cloneFrozen(value)
-	end
-	return value
-end
-
-local function readAllRows(store: StoreRecord): Map
-	local snapshot: Map = {}
-	for k, v in store.live do
-		snapshot[k] = if store.thawed[k] then cloneFrozen(v) else v
-	end
-	return table.freeze(snapshot)
-end
-
-local function editRow(store: StoreRecord, key: unknown): unknown
-	local row = store.live[key]
-	if typeof(row) ~= "table" then
-		local label = if store.name ~= "" then store.name else store.kind
-		error("RoGrid: `" .. label .. ".edit` requires an existing table row; use `.set`", 3)
-	end
-	if not store.thawed[key] then
-		markDirty(store, key)
-		row = thaw(row)
-		store.live[key] = row
-		store.thawed[key] = true
-	end
-	return row
-end
-
-local function setRow(store: StoreRecord, key: unknown, value: unknown)
-	markDirty(store, key)
-	store.live[key] = value
-	store.thawed[key] = nil
-end
-
-local function initPlayerRow(store: StoreRecord, player: Player)
-	if store.kind ~= "player" or store.template == nil then
-		return
-	end
-	if store.live[player] == nil and player.Parent ~= nil and not removedPlayers[player] then
-		setRow(store, player, cloneFrozen(store.template))
-	end
-end
-
-local function registerStore(id: string, handle: unknown)
-	assertServer("_rogridRegister")
-	local store = storeByHandle[handle]
-	if store == nil then
-		error("RoGrid: cannot register unknown state handle for `" .. id .. "`")
-	end
-	if store.name ~= "" then
-		error("RoGrid: state handle already registered as `" .. store.name .. "`")
-	end
-	if storesByName[id] ~= nil then
-		error("RoGrid: duplicate state `" .. id .. "`")
-	end
-	store.name = id
-	storesByName[id] = store
-	for _, existingPlayer in Players:GetPlayers() do
-		initPlayerRow(store, existingPlayer)
-	end
-	if next(subscribedPlayers) ~= nil then
-		pendingStores[store] = true
-	end
-end
-
-local function globalImpl(initial: unknown, options: StateOptions?): unknown
-	assertServer("global")
-	if typeof(initial) ~= "table" then
-		error("RoGrid: `State.global` requires an initial table")
-	end
-	local isPublic = options == nil or options.public ~= false
-	local viewers = makeViewerSet(isPublic)
-	local live: Map = {}
-	live[GLOBAL_KEY] = cloneFrozen(initial)
-
-	local store: StoreRecord = {
-		name = "",
-		kind = "global",
-		public = isPublic,
-		template = nil,
-		live = live,
-		base = {},
-		dirty = {},
-		thawed = {},
-		globalViewers = viewers,
-		keyViewers = nil,
-		globalSeen = {},
-		privateSeen = nil,
-		seenByKey = nil,
-		initializedPlayers = nil,
-	}
-
-	local handle = {
-		get = function(): unknown
-			return readRow(store, GLOBAL_KEY)
-		end,
-		edit = function(): unknown
-			return editRow(store, GLOBAL_KEY)
-		end,
-		set = function(value: unknown)
-			if typeof(value) ~= "table" then
-				error("RoGrid: `global.set` requires a table")
-			end
-			setRow(store, GLOBAL_KEY, cloneFrozen(value))
-		end,
-		show = function(target: ViewerTarget)
-			applyViewerChange(viewers, target, true)
-			markVisibilityDirty(store, GLOBAL_KEY)
-		end,
-		hide = function(target: ViewerTarget)
-			applyViewerChange(viewers, target, false)
-			markVisibilityDirty(store, GLOBAL_KEY)
-		end,
-		viewers = function(): { Player }
-			return listViewers(viewers)
-		end,
-	}
-
-	storeByHandle[handle] = store
-	return table.freeze(handle)
-end
-
-local function global<T>(initial: T, options: StateOptions?): Global<T>
-	return (globalImpl(initial, options) :: unknown) :: Global<T>
-end
-
-local function playerImpl(initial: unknown, options: StateOptions?): unknown
-	assertServer("player")
-	local isPublic = options ~= nil and options.public == true
-	local frozenTemplate: unknown = if initial ~= nil then cloneFrozen(initial) else nil
-
-	local store: StoreRecord = {
-		name = "",
-		kind = "player",
-		public = isPublic,
-		template = frozenTemplate,
-		live = {},
-		base = {},
-		dirty = {},
-		thawed = {},
-		globalViewers = nil,
-		keyViewers = nil,
-		globalSeen = nil,
-		privateSeen = if isPublic then nil else {},
-		seenByKey = if isPublic then {} else nil,
-		initializedPlayers = if isPublic then {} else nil,
-	}
-
-	for _, existingPlayer in Players:GetPlayers() do
-		initPlayerRow(store, existingPlayer)
-	end
-
-	local handle = {
-		get = function(targetPlayer: Player): unknown
-			initPlayerRow(store, targetPlayer)
-			return readRow(store, targetPlayer)
-		end,
-		edit = function(targetPlayer: Player): unknown
-			initPlayerRow(store, targetPlayer)
-			return editRow(store, targetPlayer)
-		end,
-		set = function(targetPlayer: Player, value: unknown)
-			if targetPlayer.Parent == nil and store.live[targetPlayer] == nil then
-				return
-			end
-			setRow(store, targetPlayer, cloneFrozen(value))
-		end,
-		all = function(): unknown
-			for _, existingPlayer in Players:GetPlayers() do
-				initPlayerRow(store, existingPlayer)
-			end
-			return readAllRows(store)
-		end,
-	}
-
-	storeByHandle[handle] = store
-	return table.freeze(handle)
-end
-
-local function player<T>(initial: T, options: StateOptions?): PlayerState<T>
-	return (playerImpl(initial, options) :: unknown) :: PlayerState<T>
-end
-
-local function dictImpl(initial: unknown, options: StateOptions?): unknown
-	assertServer("dict")
-	if typeof(initial) ~= "table" then
-		error("RoGrid: `State.dict` requires an initial dictionary table")
-	end
-	local isPublic = options ~= nil and options.public == true
-	local live: Map = {}
-	for k, v in initial :: Map do
-		live[k] = cloneFrozen(v)
-	end
-	local keyViewers: { [unknown]: ViewerSet } = {}
-
-	local store: StoreRecord = {
-		name = "",
-		kind = "dict",
-		public = isPublic,
-		template = nil,
-		live = live,
-		base = {},
-		dirty = {},
-		thawed = {},
-		globalViewers = nil,
-		keyViewers = keyViewers,
-		globalSeen = nil,
-		privateSeen = nil,
-		seenByKey = {},
-		initializedPlayers = {},
-	}
-
-	local function removeKey(key: unknown)
-		if keyViewers[key] ~= nil then
-			keyViewers[key] = nil
-			markVisibilityDirty(store, key)
-		end
-		if store.live[key] ~= nil or store.dirty[key] then
-			setRow(store, key, nil)
-		end
-	end
-
-	local handle = {
-		get = function(key: unknown): unknown
-			return readRow(store, key)
-		end,
-		edit = function(key: unknown): unknown
-			return editRow(store, key)
-		end,
-		set = function(key: unknown, value: unknown)
-			if value == nil then
-				removeKey(key)
-				return
-			end
-			setRow(store, key, cloneFrozen(value))
-		end,
-		remove = function(key: unknown)
-			removeKey(key)
-		end,
-		clear = function()
-			for key in keyViewers do
-				markVisibilityDirty(store, key)
-			end
-			table.clear(keyViewers)
-			for key in store.live do
-				setRow(store, key, nil)
-			end
-		end,
-		all = function(): unknown
-			return readAllRows(store)
-		end,
-		show = function(key: unknown, target: ViewerTarget)
-			local viewers = keyViewers[key]
-			if viewers == nil then
-				if isPublic then
-					return
-				end
-				viewers = makeViewerSet(isPublic)
-				keyViewers[key] = viewers
-			end
-			applyViewerChange(viewers, target, true)
-			if isViewerSetEmpty(viewers) then
-				keyViewers[key] = nil
-			end
-			markVisibilityDirty(store, key)
-		end,
-		hide = function(key: unknown, target: ViewerTarget)
-			local viewers = keyViewers[key]
-			if viewers == nil then
-				if not isPublic then
-					return
-				end
-				viewers = makeViewerSet(isPublic)
-				keyViewers[key] = viewers
-			end
-			applyViewerChange(viewers, target, false)
-			if isViewerSetEmpty(viewers) then
-				keyViewers[key] = nil
-			end
-			markVisibilityDirty(store, key)
-		end,
-		viewers = function(key: unknown): { Player }
-			if store.live[key] == nil then
-				return EMPTY_PLAYERS
-			end
-			local viewers = keyViewers[key]
-			if viewers ~= nil then
-				return listViewers(viewers)
-			end
-			if isPublic then
-				return table.freeze(table.clone(Players:GetPlayers()))
-			end
-			return EMPTY_PLAYERS
-		end,
-	}
-
-	storeByHandle[handle] = store
-	return table.freeze(handle)
-end
-
-local function dict<K, V>(initial: { [K]: V }, options: StateOptions?): Dict<K, V>
-	return (dictImpl(initial, options) :: unknown) :: Dict<K, V>
-end
-
-type PendingPlayerOutput = {
-	stores: { [StoreRecord]: Patch },
-	keyed: { [StoreRecord]: { replace: boolean, children: { [unknown]: Patch } } },
-}
-
-local function getOutputFor(
-	outputs: { [Player]: PendingPlayerOutput },
-	targetPlayer: Player
-): PendingPlayerOutput
-	local out = outputs[targetPlayer]
-	if out == nil then
-		out = { stores = {}, keyed = {} }
-		outputs[targetPlayer] = out
-	end
-	return out
-end
-
-local function queueStorePatch(
-	outputs: { [Player]: PendingPlayerOutput },
-	targetPlayer: Player,
-	store: StoreRecord,
-	patch: Patch
-)
-	getOutputFor(outputs, targetPlayer).stores[store] = patch
-end
-
-local function queueKeyedChild(
-	outputs: { [Player]: PendingPlayerOutput },
-	targetPlayer: Player,
-	store: StoreRecord,
-	key: unknown,
-	childPatch: Patch,
-	isReplace: boolean
-)
-	local out = getOutputFor(outputs, targetPlayer)
-	local entry = out.keyed[store]
-	if entry == nil then
-		entry = { replace = isReplace, children = {} }
-		out.keyed[store] = entry
-	elseif isReplace then
-		entry.replace = true
-	end
-	entry.children[key] = childPatch
-end
-
-local function syncInitialStoreForPlayer(
-	outputs: { [Player]: PendingPlayerOutput },
-	store: StoreRecord,
-	targetPlayer: Player,
-	isRecovery: boolean
-)
-	if store.kind == "global" then
-		local viewers = store.globalViewers
-		local seen = store.globalSeen
-		assert(viewers ~= nil and seen ~= nil, "RoGrid: invalid global store")
-		if not seen[targetPlayer] then
-			if canView(viewers, targetPlayer) then
-				seen[targetPlayer] = true
-				queueStorePatch(
-					outputs,
-					targetPlayer,
-					store,
-					makeFullPatch(store, GLOBAL_KEY, store.name)
-				)
-			elseif isRecovery then
-				queueStorePatch(outputs, targetPlayer, store, { store.name :: unknown, OP_REMOVE })
-			end
-		end
-	elseif store.kind == "player" and not store.public then
-		local seen = store.privateSeen
-		assert(seen ~= nil, "RoGrid: invalid private player store")
-		if not seen[targetPlayer] then
-			if store.live[targetPlayer] ~= nil then
-				seen[targetPlayer] = true
-				queueStorePatch(
-					outputs,
-					targetPlayer,
-					store,
-					makeFullPatch(store, targetPlayer, store.name)
-				)
-			elseif isRecovery then
-				queueStorePatch(outputs, targetPlayer, store, { store.name :: unknown, OP_REMOVE })
-			end
-		end
-	else
-		local seenByKey = store.seenByKey
-		local initPlayers = store.initializedPlayers
-		assert(seenByKey ~= nil and initPlayers ~= nil, "RoGrid: invalid keyed store")
-		if initPlayers[targetPlayer] then
 			return
 		end
-		initPlayers[targetPlayer] = true
-
-		local out = getOutputFor(outputs, targetPlayer)
-		local entry = out.keyed[store]
-		if entry == nil then
-			entry = { replace = true, children = {} }
-			out.keyed[store] = entry
-		else
-			entry.replace = true
-		end
-
-		for key in store.live do
-			if canViewKey(store, key, targetPlayer) then
-				local seenSet = seenByKey[key]
-				if seenSet == nil then
-					seenSet = {}
-					seenByKey[key] = seenSet
-				end
-				seenSet[targetPlayer] = true
-				entry.children[key] = makeFullPatch(store, key, key)
-			end
-		end
+		accessFor(store, key)
+	elseif store.kind == "player" and removedPlayers[key :: Player] then
+		rawset(store.live, key, nil)
 	end
-end
-
-local function reconcileGlobalViewer(
-	outputs: { [Player]: PendingPlayerOutput },
-	store: StoreRecord,
-	targetPlayer: Player
-)
-	local viewers = store.globalViewers
-	local seen = store.globalSeen
-	assert(viewers ~= nil and seen ~= nil, "RoGrid: invalid global store")
-	local visible = canView(viewers, targetPlayer)
-	local wasVisible = seen[targetPlayer] == true
-	if visible and not wasVisible then
-		seen[targetPlayer] = true
-		queueStorePatch(outputs, targetPlayer, store, makeFullPatch(store, GLOBAL_KEY, store.name))
-	elseif not visible and wasVisible then
-		seen[targetPlayer] = nil
-		queueStorePatch(outputs, targetPlayer, store, { store.name :: unknown, OP_REMOVE })
-	end
-end
-
-local function reconcileKeyViewer(
-	outputs: { [Player]: PendingPlayerOutput },
-	store: StoreRecord,
-	key: unknown,
-	targetPlayer: Player
-)
-	if store.live[key] == nil then
+	local patchKey = if keyed(store) then key else store.name
+	local ok, snapshot, patch = pcall(diff, patchKey, store.shadow[key], rawget(store.live, key), false)
+	if not ok then
+		table.clear(visiting)
+		if not store.invalid[key] then
+			warn(string.format("__ROGRID_INVALID_STATE__", store.name, tostring(snapshot)))
+			store.invalid[key] = true
+		end
+		-- Never expose a previous owner's snapshot to a replacement row's viewers.
+		if store.kind == "dict" and store.shadow[key] ~= nil then
+			store.shadow[key] = nil
+			store.shadowSize -= 1
+			store.patches[key] = { key, OP_REMOVE }
+		end
 		return
 	end
-	local seenByKey = store.seenByKey
-	assert(seenByKey ~= nil, "RoGrid: invalid keyed store")
-	local seenSet = seenByKey[key]
-	local visible = canViewKey(store, key, targetPlayer)
-	local wasVisible = seenSet ~= nil and seenSet[targetPlayer] == true
-	if visible and not wasVisible then
-		if seenSet == nil then
-			seenSet = {}
-			seenByKey[key] = seenSet
+	store.invalid[key] = nil
+	if patch then
+		if snapshot == nil then
+			store.shadowSize -= 1
+		elseif store.shadow[key] == nil then
+			store.shadowSize += 1
 		end
-		seenSet[targetPlayer] = true
-		queueKeyedChild(outputs, targetPlayer, store, key, makeFullPatch(store, key, key), false)
-	elseif not visible and wasVisible then
-		if seenSet ~= nil then
-			seenSet[targetPlayer] = nil
-			if next(seenSet) == nil then
-				seenByKey[key] = nil
-			end
-		end
-		queueKeyedChild(outputs, targetPlayer, store, key, { key, OP_REMOVE }, false)
+		store.shadow[key] = snapshot
+		-- More than one change before dispatch (a derived update or a queued
+		-- RPC) needs a full row, not a delta against an unsent intermediate.
+		store.patches[key] = if store.patches[key] then fullPatch(patchKey, snapshot) else patch
 	end
 end
 
--- Resets a player's replication tracking state so the next Heartbeat sends a clean full
--- snapshot (used for automatic recovery if `FireClient` fails mid-delivery).
-local function resetPlayerSyncState(targetPlayer: Player)
-	for _, store in storeByHandle do
-		if store.globalSeen ~= nil then
-			store.globalSeen[targetPlayer] = nil
-		end
-		if store.privateSeen ~= nil then
-			store.privateSeen[targetPlayer] = nil
-		end
-		if store.initializedPlayers ~= nil then
-			store.initializedPlayers[targetPlayer] = nil
-		end
-		if store.seenByKey ~= nil then
-			local emptySeen: { unknown }? = nil
-			for key, seenSet in store.seenByKey do
-				seenSet[targetPlayer] = nil
-				if next(seenSet) == nil then
-					local list = emptySeen or {}
-					emptySeen = list
-					table.insert(list, key)
-				end
-			end
-			if emptySeen ~= nil then
-				for _, key in emptySeen do
-					store.seenByKey[key] = nil
-				end
-			end
-		end
+-- Resume a large map at the next key, never calling next with a removed key.
+-- Live and shadow are separate passes so deletes through held aliases are seen.
+local function scanStore(store: Store, deadline: number?): boolean
+	if not deadline then
+		store.cursor = nil
+		store.deleting = false
 	end
+	-- Only a single uninterrupted pass can prove that every shadow key was
+	-- visited. A resumed pass may have crossed a resize or a clear.
+	local uninterrupted = store.cursor == nil
+	local present = 0
+	repeat
+		local source = if store.deleting then store.shadow else store.live
+		local key = store.cursor
+		if key == nil or rawget(source, key) == nil then
+			key = next(source)
+		end
+		while key ~= nil do
+			local following = next(source, key)
+			if not store.deleting or rawget(store.live, key) == nil then
+				scanRow(store, key)
+				if store.shadow[key] ~= nil then
+					present += 1
+				end
+			end
+			key = following
+			if deadline and key ~= nil and os.clock() >= deadline then
+				store.cursor = key
+				return false
+			end
+		end
+		store.cursor = nil
+		if uninterrupted and not store.deleting and present == store.shadowSize then
+			return true
+		end
+		store.deleting = not store.deleting
+	until not store.deleting
+	return true
 end
 
-local function cleanupPlayer(leavingPlayer: Player)
-	removedPlayers[leavingPlayer] = true
-	subscribedPlayers[leavingPlayer] = nil
-	pendingSubscribers[leavingPlayer] = nil
-	recoveringPlayers[leavingPlayer] = nil
-	recoveryFailures[leavingPlayer] = nil
-	pausedRecovery[leavingPlayer] = nil
-
-	for _, store in storeByHandle do
-		if store.globalViewers ~= nil then
-			store.globalViewers.players[leavingPlayer] = nil
-		end
-		if store.keyViewers ~= nil then
-			local emptyKeys: { unknown }? = nil
-			for key, kv in store.keyViewers do
-				kv.players[leavingPlayer] = nil
-				if isViewerSetEmpty(kv) then
-					local list = emptyKeys or {}
-					emptyKeys = list
-					table.insert(list, key)
-				end
+local function scanHints(): boolean
+	local hinted = false
+	for _, store in stores do
+		if next(store.hints) ~= nil then
+			hinted = true
+			for key in store.hints do
+				scanRow(store, key)
 			end
-			if emptyKeys ~= nil then
-				for _, key in emptyKeys do
-					store.keyViewers[key] = nil
-				end
+			table.clear(store.hints)
+		end
+	end
+	return hinted
+end
+
+local scanIndex = 1
+local function scan(force: boolean): boolean
+	local deadline = if force then nil else os.clock() + DIFF_BUDGET
+	local complete = true
+	for i = 1, #stores do
+		local store = stores[scanIndex]
+		-- A paused store keeps its own cursor, but yields the next time slice
+		-- to its sibling. A partial pass cannot prove a clean RPC snapshot.
+		scanIndex = scanIndex % #stores + 1
+		if not force and store.cursor ~= nil then
+			complete = false
+		end
+		if not scanStore(store, deadline) then
+			return false
+		end
+		if deadline and i < #stores and os.clock() >= deadline then
+			return false
+		end
+	end
+	return complete
+end
+
+local function changed(): boolean
+	for _, store in stores do
+		if next(store.patches) or next(store.visibility) then
+			return true
+		end
+	end
+	return false
+end
+
+local function initialStore(store: Store, player: Player, sub: Subscription): Patch?
+	local seen: Keys = {}
+	sub.seen[store] = seen
+	if not keyed(store) then
+		local key = if store.kind == "global" then GLOBAL_KEY else player
+		if store.shadow[key] ~= nil and visible(store, key, player) then
+			seen[key] = true
+			return fullPatch(store.name, store.shadow[key])
+		end
+		if sub.failures > 0 then
+			return { store.name, OP_REMOVE }
+		end
+		return nil
+	end
+	local children: { Patch } = {}
+	for key, row in store.shadow do
+		if visible(store, key, player) then
+			seen[key] = true
+			table.insert(children, fullPatch(key, row))
+		end
+	end
+	return { store.name, OP_REPLACE, children }
+end
+
+local function reconcile(store: Store, key: unknown, player: Player, seen: Keys): Patch?
+	local patchKey = if keyed(store) then key else store.name
+	local row = store.shadow[key]
+	if row ~= nil and visible(store, key, player) then
+		if not seen[key] then
+			seen[key] = true
+			return fullPatch(patchKey, row)
+		end
+		return store.patches[key]
+	elseif seen[key] then
+		seen[key] = nil
+		-- Disconnected Player instances serialize as nil. Clients also listen
+		-- to PlayerRemoving so public maps are pruned even without a wire key.
+		if store.kind ~= "player" or (key :: Player).Parent ~= nil then
+			return { patchKey, OP_REMOVE }
+		end
+	end
+	return nil
+end
+
+local function delta(store: Store, player: Player, seen: Keys): Patch?
+	if not keyed(store) then
+		local key = if store.kind == "global" then GLOBAL_KEY else player
+		return reconcile(store, key, player, seen)
+	end
+	local children: { Patch } = {}
+	for key in store.patches do
+		local patch = reconcile(store, key, player, seen)
+		if patch then
+			table.insert(children, patch)
+		end
+	end
+	for key in store.visibility do
+		if not store.patches[key] then
+			local patch = reconcile(store, key, player, seen)
+			if patch then
+				table.insert(children, patch)
 			end
 		end
 	end
-	resetPlayerSyncState(leavingPlayer)
+	if #children > 0 then
+		return { store.name, OP_EDIT, children }
+	end
+	return nil
+end
 
-	-- Defer clearing `live[leavingPlayer]` until after synchronous `PlayerRemoving`
-	-- listeners run so DataStore save hooks can read final state via `.get(player)`.
-	task.defer(function()
-		for _, store in storeByHandle do
-			if store.kind == "player" then
-				if store.live[leavingPlayer] ~= nil or store.dirty[leavingPlayer] then
-					setRow(store, leavingPlayer, nil)
-				end
+local function deliver(remote: RemoteEvent, player: Player, sub: Subscription)
+	local batch: { Patch } = {}
+	for _, store in stores do
+		local patch: Patch? = nil
+		if sub.initial or late[store] then
+			patch = initialStore(store, player, sub)
+		elseif next(store.patches) or next(store.visibility) then
+			patch = delta(store, player, sub.seen[store])
+		end
+		if patch then
+			table.insert(batch, patch)
+		end
+	end
+	-- An empty initial envelope still resolves the client's startup barrier.
+	if #batch > 0 or sub.initial then
+		local ok, err = pcall(remote.FireClient, remote, player, batch, sub.initial)
+		if ok then
+			sub.initial = false
+			sub.failures = 0
+		else
+			sub.initial = true
+			sub.failures += 1
+			if sub.failures <= MAX_RECOVERY_RETRIES then
+				pending[player] = true
+			else
+				warn(string.format("__ROGRID_DELIVERY_FAILED__", player.Name, tostring(err)))
 			end
 		end
-	end)
+	end
 end
 
 local function flushReplication(remote: RemoteEvent)
-	if
-		next(dirtyStores) == nil
-		and next(dirtyVisibility) == nil
-		and next(pendingSubscribers) == nil
-		and next(pendingStores) == nil
-	then
+	if remaining > 0 then
 		return
 	end
-
-	-- Resume players whose repeated recovery retries were paused once new state edits arrive.
-	if next(pausedRecovery) ~= nil and (next(dirtyStores) ~= nil or next(dirtyVisibility) ~= nil) then
-		for targetPlayer in pausedRecovery do
-			if targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
-				recoveryFailures[targetPlayer] = 0
-				recoveringPlayers[targetPlayer] = true
-				pendingSubscribers[targetPlayer] = true
-			end
+	scanHints()
+	scan(causal or next(pending) ~= nil or next(late) ~= nil)
+	for pass = 1, MAX_PASSES do
+		local callbacks = stepJobs(false)
+		local hinted = scanHints()
+		if not callbacks and not hinted then
+			break
 		end
-		table.clear(pausedRecovery)
-	end
-
-	-- 1. Diff and freeze ONLY dirty rows in O(size_of_dirty_rows). Isolate per-row
-	--    sealing errors (e.g. locked metatable or cyclic table) so one bad row can
-	--    never stall replication for other stores or block reliable net traffic.
-	local patchesByStore: { [StoreRecord]: { [unknown]: Patch } } = {}
-	for store in dirtyStores do
-		local storePatches: { [unknown]: Patch } = {}
-		for key in store.dirty do
-			local patchKey = if store.kind == "global"
-					or (store.kind == "player" and not store.public)
-				then store.name
-				else key
-			local ok, patchOrErr = pcall(diffSeal, patchKey, store.base[key], store.live[key])
-			if ok then
-				if patchOrErr ~= nil then
-					storePatches[key] = patchOrErr :: Patch
-				end
-			else
-				local label = if store.name ~= "" then store.name else store.kind
-				warn("RoGrid: failed to seal state `" .. label .. "`: " .. tostring(patchOrErr))
-				store.live[key] = store.base[key]
-			end
+		-- Signal callbacks may have written through held references. A live
+		-- property update alone requires no further store traversal.
+		if callbacks then
+			scan(true)
 		end
-		table.clear(store.dirty)
-		table.clear(store.base)
-		table.clear(store.thawed)
-		if store.name ~= "" and next(storePatches) ~= nil then
-			patchesByStore[store] = storePatches
+		if pass == MAX_PASSES and not cascadeWarned then
+			cascadeWarned = true
+			warn("__ROGRID_CASCADE_WARNING__")
 		end
 	end
-	table.clear(dirtyStores)
-
-	if next(subscribedPlayers) == nil and next(pendingSubscribers) == nil then
-		table.clear(dirtyVisibility)
-		table.clear(pendingStores)
-		table.clear(recoveringPlayers)
+	if not changed() and next(pending) == nil and next(late) == nil then
 		return
 	end
-
-	local outputs: { [Player]: PendingPlayerOutput } = {}
-
-	-- 2a. Snapshot newly subscribed (or recovering) players across all registered stores.
-	local newSubs: { [Player]: boolean } = {}
-	for targetPlayer in pendingSubscribers do
-		local isRecovery = recoveringPlayers[targetPlayer] == true
-		recoveringPlayers[targetPlayer] = nil
-		if targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
-			subscribedPlayers[targetPlayer] = true
-			newSubs[targetPlayer] = true
-			for _, store in storesByName do
-				syncInitialStoreForPlayer(outputs, store, targetPlayer, isRecovery)
-			end
+	table.clear(pending)
+	for player, sub in subscribers do
+		if player.Parent ~= nil then
+			deliver(remote, player, sub)
 		end
 	end
-	table.clear(pendingSubscribers)
-	table.clear(recoveringPlayers)
-
-	-- 2b. Snapshot late-registered stores only for already-subscribed players,
-	--     without suppressing same-frame patches/hides on other stores.
-	local snapshottedStores: { [StoreRecord]: boolean } = {}
-	for store in pendingStores do
-		snapshottedStores[store] = true
-		for targetPlayer in subscribedPlayers do
-			if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-				syncInitialStoreForPlayer(outputs, store, targetPlayer, false)
-			end
-		end
-	end
-	table.clear(pendingStores)
-
-	-- 3. Route dirty row patches only to affected viewers.
-	for store, storePatches in patchesByStore do
-		if snapshottedStores[store] then
-			continue
-		end
-		if store.kind == "global" then
-			local patch = storePatches[GLOBAL_KEY]
-			local viewers = store.globalViewers
-			local seen = store.globalSeen
-			if patch ~= nil and viewers ~= nil and seen ~= nil then
-				local toRemove: { Player }? = nil
-				for targetPlayer in seen do
-					if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-						if canView(viewers, targetPlayer) then
-							queueStorePatch(outputs, targetPlayer, store, patch)
-						else
-							local list = toRemove or {}
-							toRemove = list
-							table.insert(list, targetPlayer)
-							queueStorePatch(
-								outputs,
-								targetPlayer,
-								store,
-								{ store.name :: unknown, OP_REMOVE }
-							)
-						end
-					end
-				end
-				if toRemove ~= nil then
-					for _, p in toRemove do
-						seen[p] = nil
-					end
-				end
-			end
-		elseif store.kind == "player" and not store.public then
-			local seen = store.privateSeen
-			assert(seen ~= nil, "RoGrid: invalid private player store")
-			for key, patch in storePatches do
-				local owner = key :: Player
-				if subscribedPlayers[owner] and not newSubs[owner] and owner.Parent ~= nil then
-					if store.live[owner] ~= nil then
-						if seen[owner] then
-							queueStorePatch(outputs, owner, store, patch)
-						else
-							seen[owner] = true
-							queueStorePatch(
-								outputs,
-								owner,
-								store,
-								makeFullPatch(store, owner, store.name)
-							)
-						end
-					elseif seen[owner] then
-						seen[owner] = nil
-						queueStorePatch(outputs, owner, store, { store.name :: unknown, OP_REMOVE })
-					end
-				end
-			end
-		else
-			local seenByKey = store.seenByKey
-			assert(seenByKey ~= nil, "RoGrid: invalid keyed store")
-			for key, patch in storePatches do
-				local isLive = store.live[key] ~= nil
-				local seenSet = seenByKey[key]
-				if not isLive then
-					if seenSet ~= nil then
-						-- Disconnected Player instances serialize as nil over RemoteEvents;
-						-- clients remove leaving players directly via `Players.PlayerRemoving`.
-						local isDisconnectedPlayer = typeof(key) == "Instance"
-							and (key :: Instance):IsA("Player")
-							and (key :: Instance).Parent == nil
-						if not isDisconnectedPlayer then
-							for targetPlayer in seenSet do
-								if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-									queueKeyedChild(
-										outputs,
-										targetPlayer,
-										store,
-										key,
-										{ key, OP_REMOVE },
-										false
-									)
-								end
-							end
-						end
-						seenByKey[key] = nil
-					end
-				else
-					-- Notify existing viewers (or revoke if same-frame remove+set cleared access).
-					if seenSet ~= nil then
-						local toRemove: { Player }? = nil
-						for targetPlayer in seenSet do
-							if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-								if canViewKey(store, key, targetPlayer) then
-									queueKeyedChild(outputs, targetPlayer, store, key, patch, false)
-								else
-									local list = toRemove or {}
-									toRemove = list
-									table.insert(list, targetPlayer)
-									queueKeyedChild(
-										outputs,
-										targetPlayer,
-										store,
-										key,
-										{ key, OP_REMOVE },
-										false
-									)
-								end
-							end
-						end
-						if toRemove ~= nil then
-							for _, p in toRemove do
-								seenSet[p] = nil
-							end
-							if next(seenSet) == nil then
-								seenByKey[key] = nil
-								seenSet = nil
-							end
-						end
-					end
-
-					-- Send full row to newly eligible viewers (e.g. new row on a public store
-					-- or a row whose viewer list was pre-configured via `.show`).
-					local mightHaveNewViewers = store.public
-						or (store.keyViewers ~= nil and store.keyViewers[key] ~= nil)
-					if mightHaveNewViewers then
-						for targetPlayer in subscribedPlayers do
-							if
-								not newSubs[targetPlayer]
-								and targetPlayer.Parent ~= nil
-								and (seenSet == nil or not seenSet[targetPlayer])
-								and canViewKey(store, key, targetPlayer)
-							then
-								if seenSet == nil then
-									seenSet = {}
-									seenByKey[key] = seenSet
-								end
-								(seenSet :: { [Player]: boolean })[targetPlayer] = true
-								queueKeyedChild(
-									outputs,
-									targetPlayer,
-									store,
-									key,
-									makeFullPatch(store, key, key),
-									false
-								)
-							end
-						end
-					end
-				end
-			end
-		end
-	end
-
-	-- 4. Reconcile explicit `.show()` / `.hide()` visibility changes (overwriting any
-	--    same-frame diff patch so hidden players never receive secret edits).
-	for store, keySet in dirtyVisibility do
-		if store.name ~= "" and not snapshottedStores[store] then
-			if store.kind == "global" then
-				for targetPlayer in subscribedPlayers do
-					if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-						reconcileGlobalViewer(outputs, store, targetPlayer)
-					end
-				end
-			elseif store.kind == "dict" then
-				for key in keySet do
-					for targetPlayer in subscribedPlayers do
-						if not newSubs[targetPlayer] and targetPlayer.Parent ~= nil then
-							reconcileKeyViewer(outputs, store, key, targetPlayer)
-						end
-					end
-				end
-			end
-		end
-	end
-	table.clear(dirtyVisibility)
-
-	-- 5. Emit one atomic batch per affected client; if delivery fails for a live client,
-	--    reset their sync state and schedule a full snapshot recovery on the next Heartbeat.
-	for targetPlayer, out in outputs do
-		if targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
-			local batch: { Patch } = {}
-			for _, patch in out.stores do
-				table.insert(batch, patch)
-			end
-			for store, keyedEntry in out.keyed do
-				local childList: { Patch } = {}
-				for _, childPatch in keyedEntry.children do
-					table.insert(childList, childPatch)
-				end
-				if keyedEntry.replace or #childList > 0 then
-					table.insert(
-						batch,
-						{ store.name, if keyedEntry.replace then OP_REPLACE else OP_EDIT, childList }
-					)
-				end
-			end
-			if #batch > 0 then
-				local ok, sendErr = pcall(remote.FireClient, remote, targetPlayer, batch)
-				if ok then
-					recoveryFailures[targetPlayer] = nil
-					pausedRecovery[targetPlayer] = nil
-				elseif targetPlayer.Parent ~= nil and not removedPlayers[targetPlayer] then
-					resetPlayerSyncState(targetPlayer)
-					local attempts = (recoveryFailures[targetPlayer] or 0) + 1
-					recoveryFailures[targetPlayer] = attempts
-					if attempts <= MAX_RECOVERY_RETRIES then
-						recoveringPlayers[targetPlayer] = true
-						pendingSubscribers[targetPlayer] = true
-					else
-						pausedRecovery[targetPlayer] = true
-						warn(
-							"RoGrid: state replication to "
-								.. targetPlayer.Name
-								.. " failed repeatedly: "
-								.. tostring(sendErr)
-						)
-					end
-				end
-			end
-		end
+	table.clear(late)
+	for _, store in stores do
+		table.clear(store.patches)
+		table.clear(store.visibility)
 	end
 end
 
 local function hasPendingState(): boolean
-	if not serverStarted then
+	if causal or flushing or remaining > 0 or next(pending) ~= nil or next(late) ~= nil then
+		causal = true
+		return true
+	end
+	if #stores == 0 then
 		return false
 	end
-	return next(dirtyStores) ~= nil
-		or next(dirtyVisibility) ~= nil
-		or next(pendingSubscribers) ~= nil
-		or next(pendingStores) ~= nil
+	-- A clean probe only proves the current call is safe. Later handlers
+	-- may mutate held references without hints. Queue the rest of the burst
+	-- behind one causal flush instead of repeating a scan per reply.
+	scanHints()
+	if probed or changed() then
+		causal = true
+	else
+		probed = true
+		causal = not scan(false) or changed()
+	end
+	return causal
 end
 
-local function startServer()
-	if serverStarted or not RunService:IsServer() then
+local function cleanupPlayer(player: Player)
+	departing[player] = true
+	subscribers[player] = nil
+	pending[player] = nil
+	for _, store in storeMetaByTable do
+		for key, access in store.access do
+			access.players[player] = nil
+			if next(access.players) == nil then
+				store.access[key] = nil
+			end
+		end
+	end
+	task.defer(function()
+		departing[player] = nil
+		removedPlayers[player] = true
+		for _, store in storeMetaByTable do
+			if store.kind == "player" then
+				rawset(store.live, player, nil)
+				store.hints[player] = true
+			end
+		end
+	end)
+end
+
+local function ensureStateRemote(): RemoteEvent
+	local folder = ReplicatedStorage:FindFirstChild(REMOTES_FOLDER)
+	if folder == nil then
+		folder = Instance.new("Folder")
+		folder.Name = REMOTES_FOLDER
+		folder.Parent = ReplicatedStorage
+	end
+	local existing = (folder :: Instance):FindFirstChild(STATE_REMOTE)
+	if existing and existing:IsA("RemoteEvent") then
+		return existing
+	end
+	local remote = Instance.new("RemoteEvent")
+	remote.Name = STATE_REMOTE
+	remote.Parent = folder
+	return remote
+end
+
+local function moduleDone(count: number, ok: boolean, err: unknown)
+	if not ok then
+		warn("__ROGRID_REGISTRATION_FAILED__" .. tostring(err))
+	end
+	remaining = math.max(0, remaining - count)
+end
+
+local function startServer(expected: number)
+	if started then
 		return
 	end
-	serverStarted = true
-
-	Flush.registerState(hasPendingState)
-
+	started = true
+	remaining = expected
 	local remote = ensureStateRemote()
-
-	Players.PlayerAdded:Connect(function(joinedPlayer: Player)
-		removedPlayers[joinedPlayer] = nil
-		for _, store in storeByHandle do
-			initPlayerRow(store, joinedPlayer)
+	Flush.registerState(hasPendingState)
+	task.delay(READY_TIMEOUT, function()
+		if remaining > 0 then
+			warn(string.format("__ROGRID_EXPORT_TIMEOUT__", tostring(remaining)))
+			remaining = 0
 		end
 	end)
-
-	-- Backfill any players who joined while server modules were loading.
-	for _, existingPlayer in Players:GetPlayers() do
-		removedPlayers[existingPlayer] = nil
-		for _, store in storeByHandle do
-			initPlayerRow(store, existingPlayer)
+	Players.PlayerAdded:Connect(function(player: Player)
+		removedPlayers[player] = nil
+		for _, store in storeMetaByTable do
+			initPlayer(store, player)
 		end
-	end
-
+	end)
 	Players.PlayerRemoving:Connect(cleanupPlayer)
-
-	remote.OnServerEvent:Connect(function(sender: Player)
-		if
-			sender.Parent == nil
-			or removedPlayers[sender]
-			or subscribedPlayers[sender]
-			or pendingSubscribers[sender]
-		then
-			return
+	remote.OnServerEvent:Connect(function(player: Player)
+		if player.Parent ~= nil and not departing[player] and not removedPlayers[player] and not subscribers[player] then
+			subscribers[player] = { initial = true, failures = 0, seen = {} }
+			pending[player] = true
 		end
-		for _, store in storeByHandle do
-			initPlayerRow(store, sender)
-		end
-		pendingSubscribers[sender] = true
 	end)
-
 	RunService.Heartbeat:Connect(function()
+		flushing = true
 		local ok, err = pcall(flushReplication, remote)
+		flushing = false
+		causal = false
+		probed = false
 		if not ok then
-			warn("RoGrid: state replication flush failed: " .. tostring(err))
+			warn("__ROGRID_FLUSH_FAILED__" .. tostring(err))
+		elseif remaining == 0 and next(pending) == nil then
+			-- Hold reliable traffic through a transient snapshot delivery failure.
+			Flush.notifyStateFlushed()
 		end
-		Flush.notifyStateFlushed()
 	end)
 end
 
-local function watch(_effect: () -> (() -> ())?): WatchConnection
-	error("RoGrid: `State.watch` can only be called on the client")
-end
-
-return {
-	global = global,
-	player = player,
-	dict = dict,
-	watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
-		& ((effect: () -> ()) -> WatchConnection),
-	_rogridRegister = registerStore,
-	_rogridStartServer = startServer,
-}
+-- __RUNTIME_API__

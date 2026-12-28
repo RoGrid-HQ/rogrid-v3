@@ -422,6 +422,7 @@ fn validate_check_expr(expr: &Expr) -> Option<usize> {
         | Expr::Call { .. }
         | Expr::IfElse { .. }
         | Expr::Instantiate { .. }
+        | Expr::Varargs { .. }
         | Expr::Other { .. } => Some(1),
         Expr::Group { .. } => unreachable!("unwrap_group stripped Group"),
     }

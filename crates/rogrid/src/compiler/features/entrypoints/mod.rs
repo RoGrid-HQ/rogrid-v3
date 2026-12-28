@@ -22,6 +22,7 @@ pub struct EntrypointsIr {
 #[derive(Debug, Clone)]
 pub struct EntrypointMeta {
     pub first_stmt_begin: Option<Position>,
+    pub last_stmt_end: Option<Position>,
 }
 
 pub struct EntrypointsFeature;
@@ -45,7 +46,10 @@ impl Feature for EntrypointsFeature {
         let ir = project.features.get_or_default::<EntrypointsIr>();
         ir.by_module.insert(
             file.source.relative_path.clone(),
-            EntrypointMeta { first_stmt_begin },
+            EntrypointMeta {
+                first_stmt_begin,
+                last_stmt_end: file.ast.root.body.last().map(|s| s.span().end),
+            },
         );
     }
 
@@ -66,47 +70,30 @@ impl Feature for EntrypointsFeature {
             let Some(meta) = ir.by_module.get(&module.relative_path) else {
                 continue;
             };
-            let eof = eof_position(&module.source);
-            let eof_span = Span {
-                begin: eof,
-                end: eof,
-            };
-
-            if let Some(first_pos) = meta.first_stmt_begin {
+            let mut insert = |pos, text: &str| {
                 emit_plan.add_source_edit(
                     module.relative_path.clone(),
                     TextEdit {
                         span: Span {
-                            begin: first_pos,
-                            end: first_pos,
+                            begin: pos,
+                            end: pos,
                         },
-                        replacement: "return function(...: unknown): () ".to_string(),
+                        replacement: text.to_string(),
                     },
-                );
-                let suffix = if module.source.ends_with('\n') {
-                    "end\n"
-                } else {
-                    "\nend\n"
-                };
-                emit_plan.add_source_edit(
-                    module.relative_path.clone(),
-                    TextEdit {
-                        span: eof_span,
-                        replacement: suffix.to_string(),
-                    },
-                );
+                )
+            };
+            if let (Some(first), Some(last)) = (meta.first_stmt_begin, meta.last_stmt_end) {
+                insert(first, "return function(...: unknown): () ");
+                insert(last, " end");
             } else {
-                let replacement = if module.source.is_empty() || module.source.ends_with('\n') {
-                    "return function(...: unknown): () end\n"
-                } else {
-                    "\nreturn function(...: unknown): () end\n"
-                };
-                emit_plan.add_source_edit(
-                    module.relative_path.clone(),
-                    TextEdit {
-                        span: eof_span,
-                        replacement: replacement.to_string(),
+                // Retain a leading directive and keep the empty thunk outside line comments.
+                let after_header = module.source.starts_with("--!") && module.source.contains('\n');
+                insert(
+                    Position {
+                        line: u32::from(after_header),
+                        column: 0,
                     },
+                    "return function(...: unknown): () end ",
                 );
             }
         }
@@ -349,11 +336,4 @@ fn emit_preload_wait_children(
             out.push_str(&format!("{tabs}end\n"));
         }
     }
-}
-
-fn eof_position(source: &str) -> Position {
-    let line = source.bytes().filter(|&b| b == b'\n').count() as u32;
-    let last_line_start = source.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
-    let column = (source.len() - last_line_start) as u32;
-    Position { line, column }
 }

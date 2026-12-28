@@ -25,7 +25,7 @@ These are ready to use in every project:
 | `@net/client/*` | Remotes from a client module | Server |
 | `@state/server/*` | Synced state from a server module | Client |
 | `@rogrid/net` | The tools for creating remotes | Server, client, shared |
-| `@rogrid/state` | The tools for creating and watching state | Server, client |
+| `@rogrid/state` | Create state on the server and react to changes on either side | Server, client |
 
 Shared modules can import `@rogrid/net`, but you can only create remotes in `server/` and `client/`.
 
@@ -75,7 +75,7 @@ local Shop = require("@net/server/Shop")
 local ShopState = require("@state/server/Shop")
 ```
 
-Both lines refer to `src/server/Shop.luau`. The first gives you its [remotes](/networking/remotes/), and the second gives you its [synced state](/state/scopes/).
+Both lines refer to `src/server/Shop.luau`. The first gives you its [remotes](/networking/remotes/), and the second gives you its [synced state](/state/scopes/). Your client starts with the first values already in place. Read them directly or use [`State.live`](/state/watchers/) to keep a label up to date.
 
 To create remotes or state in the first place, use the modules that come with RoGrid. You don't have to install anything:
 

@@ -526,6 +526,9 @@ impl<'a> BinReader<'a> {
             18 => Ok(Expr::Other {
                 span: self.read_span()?,
             }),
+            19 => Ok(Expr::Varargs {
+                span: self.read_span()?,
+            }),
             other => Err(DecodeError::InvalidTag("Expr", other)),
         };
         self.leave();

@@ -109,7 +109,7 @@ end
         lines[3].starts_with("return function(...: unknown): () require(game:GetService(\"ReplicatedStorage\").RoGrid.core.Log).push(\"root\")"),
         "expected thunk prefix before rewritten require on line 4:\n{root_main}"
     );
-    assert_eq!(lines.last().copied(), Some("end"));
+    assert_eq!(lines.last().copied(), Some("end end"));
     assert!(!rogrid_luau::parse(&root_main).has_errors());
 
     // Comment-only entrypoint wraps cleanly.
@@ -119,7 +119,7 @@ end
     )
     .unwrap();
     assert!(
-        alpha_main.ends_with("return function(...: unknown): () end\n"),
+        alpha_main.contains("return function(...: unknown): () end"),
         "{alpha_main}"
     );
     assert!(!rogrid_luau::parse(&alpha_main).has_errors());
@@ -130,7 +130,7 @@ end
             .join(".rogrid/places/arena/out/ServerScriptService/RoGrid/arena/main.luau"),
     )
     .unwrap();
-    assert!(arena_main.ends_with("\nend\n"), "{arena_main}");
+    assert!(arena_main.ends_with(") end"), "{arena_main}");
     assert!(!rogrid_luau::parse(&arena_main).has_errors());
 
     // 2. Verify deterministic boot order: root -> zeta -> alpha -> arena (config order, NOT alpha first).

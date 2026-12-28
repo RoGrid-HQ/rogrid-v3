@@ -47,22 +47,21 @@ local function shadowed()
 end
 
 local function tick(player: Player, team: Team)
-	match.edit().timeLeft -= 1
-	wallet.edit(player).coins -= 50
-	stats.edit(player).kills += 1
-	save.set(player, { level = 2, coins = 500 })
-	plots.set("A", { level = 1, locked = false })
-	scores.set(team, { points = 10 })
-	slots.set(1, { item = "Sword" })
-	inlineGlobal.edit().ok = false
-
-	plots.show("A", player)
-	plots.show("A", { player })
-	plots.hide("A", player)
-	admin.show(player)
-	admin.hide(player)
-	local _viewers = admin.viewers()
-	local _plotViewers = plots.viewers("A")
+	match.timeLeft -= 1
+	wallet[player].coins -= 50
+	stats[player].kills += 1
+	save[player] = { level = 2, coins = 500 }
+	plots.A = { level = 1, locked = false }
+	scores[team] = { points = 10 }
+	slots[1] = { item = "Sword" }
+	inlineGlobal.ok = false
+	State.show(plots, "A", player)
+	State.show(plots, "A", { player })
+	State.hide(plots, "A", player)
+	State.show(admin, player)
+	State.hide(admin, player)
+	local _viewers = State.viewers(admin)
+	local _plotViewers = State.viewers(plots, "A")
 	local _ = shadowed()
 end
 
@@ -88,7 +87,7 @@ return {
 local Game = require("@server/Game")
 
 local function charge(player: Player, amount: number)
-	Game.wallet.edit(player).coins -= amount
+	Game.wallet[player].coins -= amount
 end
 
 return { charge = charge }
@@ -103,7 +102,7 @@ local State = require("@rogrid/state")
 local Game = require("@state/server/Game")
 
 local function render(otherPlayer: Player, team: Team)
-	local conn = State.watch(function()
+	local conn = State.on(Game.match.timeLeft):Connect(function()
 		if Game.match then
 			print(Game.match.arena, Game.match.timeLeft)
 		end
@@ -171,43 +170,36 @@ return { render = render }
     assert!(!dir.path().join("src/server/.luaurc").exists());
     assert!(!dir.path().join("src/client/.luaurc").exists());
 
-    // Single `@rogrid/state` stub exposes typed store handles (`Global`, `PlayerState`, `Dict`).
     let api_stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/state.luau")).unwrap();
-    assert!(api_stub.contains("export type WatchConnection = {"));
-    assert!(api_stub.contains("export type Global<T> = {"));
-    assert!(api_stub.contains("export type PlayerState<T> = {"));
-    assert!(api_stub.contains("export type Dict<K, V> = {"));
-    assert!(
-        api_stub
-            .contains("local function global<T>(initial: T, options: StateOptions?): Global<T>")
-    );
-    assert!(
-        api_stub.contains(
-            "local function player<T>(initial: T, options: StateOptions?): PlayerState<T>"
-        )
-    );
-    assert!(api_stub.contains(
-        "local function dict<K, V>(initial: { [K]: V }, options: StateOptions?): Dict<K, V>"
-    ));
-    assert!(api_stub.contains("watch = (watch :: unknown) ::"));
-    assert!(!api_stub.contains("showAll"));
-    assert!(!api_stub.contains("hideAll"));
+    for signature in [
+        "export type Connection",
+        "type function Seal(",
+        "type function PlayerMap(",
+        "type function DictMap(",
+        "PlayerMap<Player, T>",
+        "local State: StateModule",
+    ] {
+        assert!(api_stub.contains(signature), "{signature}");
+    }
+    assert!(!api_stub.contains("watch"));
+    assert!(!api_stub.contains("read edit:"));
 
     // Generated read-only `@state/server/Game` client stub exposes every exported store.
     let module_stub =
         fs::read_to_string(dir.path().join(".rogrid/stubs/state/server/Game.luau")).unwrap();
-    assert!(module_stub.contains("read match: { read arena: string, read timeLeft: number }?"));
-    assert!(module_stub.contains("read admin: { read logs: { string } }?"));
-    assert!(module_stub.contains("read wallet: { read coins: number }?"));
-    assert!(module_stub.contains("read stats: { [Player]: { read kills: number } }?"));
+    assert!(module_stub.contains("read admin: { read logs: { read [number]: string } }?"));
+    assert!(module_stub.contains("read wallet: { read coins: number },"));
+    assert!(module_stub.contains("read match: { read arena: string, read timeLeft: number },"));
+    assert!(module_stub.contains("read stats: { read [Player]: { read kills: number }? }"));
     assert!(module_stub.contains("read save: { read level: number, read coins: number }?"));
     assert!(
-        module_stub
-            .contains("read plots: { [string]: { read level: number, read locked: boolean } }?")
+        module_stub.contains(
+            "read plots: { read [string]: { read level: number, read locked: boolean }? }"
+        )
     );
-    assert!(module_stub.contains("read scores: { [Team]: { read points: number } }?"));
-    assert!(module_stub.contains("read slots: { [number]: { read item: string } }?"));
-    assert!(module_stub.contains("read inlineGlobal: { read ok: boolean }?"));
+    assert!(module_stub.contains("read scores: { read [Team]: { read points: number }? }"));
+    assert!(module_stub.contains("read slots: { read [number]: { read item: string }? }"));
+    assert!(module_stub.contains("read inlineGlobal: { read ok: boolean }"));
     assert!(!module_stub.contains("notARealState"));
     assert!(!module_stub.contains("tick"));
 
@@ -233,13 +225,15 @@ return { render = render }
     assert!(server_runtime_src.contains(constants::ROBLOX_STATE_REMOTE));
     assert!(server_runtime_src.contains("local OP_REMOVE = 0"));
     assert!(server_runtime_src.contains("local OP_EDIT = 3"));
-    assert!(!server_runtime_src.contains("scanAllStores"));
-    assert!(server_runtime_src.contains("diffSeal"));
+    assert!(server_runtime_src.contains("snapCounts"));
+    assert!(server_runtime_src.contains("scanRow"));
     assert!(server_runtime_src.contains("listViewers"));
     assert!(!server_runtime_src.contains("GetPropertyChangedSignal(\"Team\")"));
-    assert!(server_runtime_src.contains("isViewerSetEmpty"));
+    assert!(server_runtime_src.contains("storeMetaByTable"));
+    assert!(server_runtime_src.contains("invalid = (setmetatable({}, { __mode = \"k\" })"));
+    assert!(!server_runtime_src.contains("scanAll"));
     assert!(server_runtime_src.contains("task.defer"));
-    assert!(server_runtime_src.contains("keyViewers[key] = nil"));
+    assert!(server_runtime_src.contains("store.access[key] = nil"));
 
     let client_runtime_src = fs::read_to_string(
         dir.path()
@@ -253,7 +247,7 @@ return { render = render }
             .contains("Players.PlayerRemoving:Connect(function(leavingPlayer: Player)")
     );
     assert!(!client_runtime_src.contains("flushReplication"));
-    assert!(!client_runtime_src.contains("diffSeal"));
+    assert!(!client_runtime_src.contains("scanRow"));
 
     let server_boot = fs::read_to_string(
         dir.path()
@@ -270,7 +264,7 @@ return { render = render }
     )));
     assert!(!server_boot.contains("RoGrid.Shop"));
     assert!(server_boot.contains(&format!(
-        "Runtime.{}()",
+        "Runtime.{}(9)",
         constants::STATE_INTERNAL_START_SERVER
     )));
 
@@ -405,7 +399,7 @@ end
     )
     .unwrap();
     assert!(lobby_stub.contains("read lobbyQueue:"));
-    assert!(lobby_stub.contains("read round: { read stage: string }?"));
+    assert!(lobby_stub.contains("read round: { read stage: string }"));
 
     let group_stub = fs::read_to_string(
         dir.path()
@@ -420,7 +414,7 @@ end
     )
     .unwrap();
     assert!(arena_stub.contains("read arenaMatch:"));
-    assert!(arena_stub.contains("read round: { read roundNum: number }?"));
+    assert!(arena_stub.contains("read round: { read roundNum: number }"));
 
     // Arena boot script requires core + gameplay + arena state modules ONLY.
     let arena_boot = fs::read_to_string(
@@ -625,10 +619,10 @@ local State = require("@rogrid/state")
 local wallet = State.player({ coins = 100 })
 
 local buy = Net.remote(function(player: Player, cost: number): boolean
-	if wallet.get(player).coins < cost then
+	if wallet[player].coins < cost then
 		return false
 	end
-	wallet.edit(player).coins -= cost
+	wallet[player].coins -= cost
 	return true
 end)
 
@@ -710,62 +704,174 @@ return { buyItem = buyItem }
 }
 
 #[test]
-fn validates_state_watch_realm_and_args_and_allows_former_reserved_names() {
-    let dir = TempDir::new("state-watch-validation");
+fn rejects_invalid_visibility_reassignment_and_reactive_sites() {
+    let dir = TempDir::new("state-invalid-uses");
     write_file(
         &dir.path().join("rogrid.toml"),
-        "[project]\nname = \"watch-val\"\n",
+        "[project]\nname = \"bad-state\"\n",
     );
-    // Exporting a state named `watch` is now completely valid because states are module-scoped.
     write_file(
-        &dir.path().join("src/server/Good.luau"),
-        r#"--!strict
-local State = require("@rogrid/state")
-local watch = State.global({ ok = true })
-return { watch = watch }
+        &dir.path().join("src/server/Game.luau"),
+        r#"local State = require("@rogrid/state")
+local wallet = State.player({ coins = 1 })
+local plots = State.dict({} :: { [string]: number })
+local round = State.global({ status = "Lobby" })
+local function bad(p: Player)
+	State.show(wallet, p)
+	State.hide(plots, p)
+	State.viewers(round, "wrong")
+	State.show({}, p)
+	round = { status = "Playing" }
+end
+return { wallet = wallet, plots = plots, round = round, bad = bad }
 "#,
     );
     write_file(
-        &dir.path().join("src/server/Bad.luau"),
-        r#"--!strict
-local State = require("@rogrid/state")
-State.watch(function() end)
-return {}
+        &dir.path().join("src/client/main.luau"),
+        r#"local S = require("@rogrid/state")
+local a = S.live(1)
+print(S.live(2))
+a = S.live(3)
+a.Text = S.live(1) + 2
+a.Text = S.live()
+a[key] = S.live(4)
+S.on()
+S.added(1)
+S.removed({}, {})
+S.viewers(a)
 "#,
     );
-    write_file(
-        &dir.path().join("src/client/Hud.luau"),
-        r#"--!strict
-local State = require("@rogrid/state")
-local conn = State.watch(function() end)
-conn:Disconnect()
-State.watch()
-return {}
-"#,
-    );
-
     let out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
-        out_dir: None,
         ..Default::default()
     })
     .unwrap();
-    assert!(out.diagnostics.has_errors());
-    let codes: Vec<&str> = out
-        .diagnostics
-        .items()
-        .iter()
-        .map(|d| d.code.as_str())
-        .collect();
-    assert_eq!(codes.len(), 2, "{codes:?}");
-    assert!(
-        codes.contains(&constants::DIAG_STATE_INVALID_REALM),
-        "{codes:?}"
+    for (code, count) in [
+        (constants::DIAG_STATE_INVALID_VISIBILITY, 4),
+        (constants::DIAG_STATE_REASSIGNED_STORE, 1),
+        (constants::DIAG_STATE_INVALID_LIVE, 6),
+        (constants::DIAG_STATE_INVALID_SIGNAL, 3),
+        (constants::DIAG_STATE_INVALID_REALM, 1),
+    ] {
+        assert_eq!(
+            out.diagnostics
+                .items()
+                .iter()
+                .filter(|d| d.code == code)
+                .count(),
+            count,
+            "{code}: {:?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn rewrites_lexical_reads_and_preserves_every_source_line() {
+    let dir = TempDir::new("state-rewrites");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"rewrites\"\n",
     );
+    let server = r#"local S = require("@rogrid/state")
+local round = S.global({ status = "Lobby" })
+local wallet = S.player({ coins = 100 })
+local plots = S.dict({} :: { [string]: { level: number } })
+local function spend(p)
+	wallet[p].coins -= 1
+	round.status = "Playing"; print(round.status)
+	do local wallet = {} wallet[p] = 4 end
+end
+return { round = round, wallet = wallet, plots = plots, spend = spend }"#;
+    let other = r#"local S = require("@rogrid/state")
+local Game = require("./Game")
+local function hide(p)
+	S.hide(Game.round, p)
+	Game.wallet[p].coins += 1
+end
+return hide"#;
+    let client = r#"--!strict
+local S = require(
+	"@rogrid/state"
+)
+local Game = require("@state/server/Game")
+local _rg_t = 0
+local function getRow() return { Label = Instance.new("TextLabel") } end
+S.added(Game.plots):Once(function(id, plot)
+	getRow().Label["Text"] =
+		S.live(
+			`{id}: {plot.level}`
+		)
+	local function clicked() print(plot.level) end
+	S.added(Game.plots):Connect(function(other, nested: { read level: number })
+		print(plot.level, nested.level)
+	end)
+	do local plot = {level = 0} print(plot.level) end
+	S.on(plot.level):Connect(clicked)
+end)
+S.removed(
+	Game.plots
+):Connect(print)
+local label = getRow().Label
+local observe = S.on
+observe(Game.wallet.coins):Connect(print)
+label.Text = S.live("Coins " .. Game.wallet.coins) -- tail"#;
+    for (name, src) in [
+        ("server/Game", server),
+        ("server/Other", other),
+        ("client/main", client),
+    ] {
+        write_file(&dir.path().join(format!("src/{name}.luau")), src);
+    }
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/state/server/Game.luau")).unwrap();
     assert!(
-        codes.contains(&constants::DIAG_STATE_INVALID_CALL),
-        "{codes:?}"
+        stub.contains("read round: { read status: string }?"),
+        "{stub}"
     );
+    for (name, src) in [
+        ("ServerScriptService/RoGrid/Game", server),
+        ("ServerScriptService/RoGrid/Other", other),
+        ("StarterPlayer/StarterPlayerScripts/RoGrid/main", client),
+    ] {
+        let compiled =
+            fs::read_to_string(dir.path().join(format!(".rogrid/out/{name}.luau"))).unwrap();
+        assert_eq!(compiled.lines().count(), src.lines().count(), "{compiled}");
+        let parsed = rogrid_luau::parse(&compiled);
+        assert!(!parsed.has_errors(), "{:?}\n{compiled}", parsed.errors);
+        if src == server {
+            assert!(
+                compiled.contains("wallet[p].coins -= 1; S._hint(wallet, p)"),
+                "{compiled}"
+            );
+            assert!(compiled.contains("S._hint(round)"));
+            assert_eq!(compiled.matches("._hint(").count(), 2);
+        } else if src == other {
+            assert!(compiled.contains("S._hint(Game.wallet, p)"));
+        } else {
+            assert_eq!(compiled.matches("getRow().Label").count(), 2, "{compiled}");
+            assert!(
+                compiled.contains("S._live(label, \"Text\", function() return ("),
+                "{compiled}"
+            );
+            assert!(compiled.contains("S._removed(function() return ("));
+            assert!(compiled.contains("print(_rg_v().level)"));
+            assert!(
+                compiled.contains("print(_rg_v().level, _rg_v_"),
+                "{compiled}"
+            );
+            assert!(compiled.contains("local observe = S._on"));
+            assert!(compiled.contains("observe(function() return (Game.wallet.coins) end)"));
+            assert!(compiled.contains("print(plot.level)"));
+            assert!(compiled.contains("S._on(function() return (_rg_v().level)"));
+        }
+    }
 }
 
 #[test]
@@ -826,7 +932,182 @@ return {
     let shop_stub =
         fs::read_to_string(dir.path().join(".rogrid/stubs/state/server/Shop.luau")).unwrap();
     assert!(
-        shop_stub.contains("data: { read featured: string }?"),
+        shop_stub.contains("data: { read featured: string }"),
         "{shop_stub}"
+    );
+}
+
+#[test]
+fn rejects_live_store_writes_entry_rebinding_and_lifted_varargs() {
+    let dir = TempDir::new("state-expression-diagnostics");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"signals\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Store.luau"),
+        r#"local State = require("@rogrid/state")
+local round = State.global({ status = "Lobby" })
+local bids = State.dict({} :: {[string]: number})
+round.status = State.live("Playing")
+State.added(bids):Connect(function(k, v) v = 2 end)
+State.added(bids):Once(function(k, v)
+    local function bump() v += 1 end
+end)
+State.added(bids):Connect(function(k, v)
+    do local v = 1 v += 1 end
+    print(v)
+end)
+return { round = round, bids = bids }"#,
+    );
+    write_file(
+        &dir.path().join("src/server/main.luau"),
+        r#"local State = require("@rogrid/state")
+local Store = require("./Store")
+Store.round.status = State.live("Paused")
+local alias = Store.round
+alias.status = State.live("Playing")"#,
+    );
+    write_file(
+        &dir.path().join("src/client/main.luau"),
+        r#"local State = require("@rogrid/state")
+local Store = require("@state/server/Store")
+Store.round.status = State.live("Lobby")
+local function bad(label, ...)
+    label.Text = State.live(tostring(...))
+    State.on(select(1, ...))
+    State.added({ ... })
+    State.removed(if true then (...) else {})
+end
+State.added(Store.bids):Once(function(_, v) v = 0 end)"#,
+    );
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+    let ds = out.diagnostics.items();
+    for (code, message, count) in [
+        (
+            constants::DIAG_STATE_INVALID_LIVE,
+            constants::STATE_LIVE_TARGET_ERROR,
+            4,
+        ),
+        (
+            constants::DIAG_STATE_INVALID_SIGNAL,
+            constants::STATE_ENTRY_ASSIGNMENT_ERROR,
+            3,
+        ),
+        (
+            constants::DIAG_STATE_INVALID_LIVE,
+            constants::STATE_VARARGS_ERROR,
+            1,
+        ),
+        (
+            constants::DIAG_STATE_INVALID_SIGNAL,
+            constants::STATE_VARARGS_ERROR,
+            3,
+        ),
+    ] {
+        assert_eq!(
+            ds.iter()
+                .filter(|d| d.code == code && d.message == message)
+                .count(),
+            count,
+            "{ds:?}"
+        );
+    }
+    assert_eq!(ds.len(), 11, "{ds:?}");
+}
+
+#[test]
+fn keeps_hint_boundaries_method_aliases_and_snapshot_read_scheduling() {
+    let dir = TempDir::new("state-expression-rewrites");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"signals\"\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Store.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+local round = State.global({ status = "Lobby" })
+local plots = State.dict({} :: {[number]: number})
+local other = State.dict({} :: {[number]: number})
+local function run(part: Instance, p: Player, getKey: () -> number)
+    local active = plots
+    active = other
+    active[p.UserId] = 4
+    active = {}
+    active[1] = 7
+    plots[getKey()] = 3
+    round.status = "Playing"
+    (part :: BasePart).Name = "x"
+    plots[1], other[1] = 1, 2;
+    (part :: BasePart).Name = "y"
+end
+return { round = round, plots = plots, other = other, run = run }"#,
+    );
+    write_file(
+        &dir.path().join("src/client/main.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+local Store = require("@state/server/Store")
+local round = Store.round
+local label = Instance.new("TextLabel")
+local active = round
+State.on(active.status):Connect(print)
+active = { status = "Changed locally" }
+local f; f = State.live; label.Text = f(round.status)
+local observe; observe = State.on
+observe(round.status):Connect(print)
+require("@rogrid/state").on<<string>>(round.status):Connect(print)
+State.on((function(...) return ... end)("ok")):Connect(print)"#,
+    );
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+    let output = dir.path().join(".rogrid/out");
+    let server = fs::read_to_string(output.join("ServerScriptService/RoGrid/Store.luau")).unwrap();
+    let client =
+        fs::read_to_string(output.join("StarterPlayer/StarterPlayerScripts/RoGrid/main.luau"))
+            .unwrap();
+    for text in [&server, &client] {
+        let parsed = rogrid_luau::parse(text);
+        assert!(!parsed.has_errors(), "{:?}\n{text}", parsed.errors);
+    }
+    assert!(server.contains("State._hint(round);\n"), "{server}");
+    assert!(
+        server
+            .contains("local _rg_k = p.UserId; active[_rg_k] = 4; State._hint(active, _rg_k); end"),
+        "{server}"
+    );
+    assert!(
+        server.contains("State._hint(plots, 1); State._hint(other, 1);"),
+        "{server}"
+    );
+    assert_eq!(server.matches("._hint(").count(), 4, "{server}");
+    assert_eq!(server.matches("getKey()").count(), 1);
+    assert!(
+        client
+            .contains("f = State._live; f(label, \"Text\", function() return (round.status) end)"),
+        "{client}"
+    );
+    assert!(client.contains("observe = State._on"), "{client}");
+    assert!(
+        client.contains("State._on(function() return (active.status) end, true):Connect"),
+        "{client}"
+    );
+    assert!(
+        client.contains("observe(function() return (round.status) end):Connect"),
+        "{client}"
+    );
+    assert!(
+        client.contains("._on(function() return (round.status) end):Connect"),
+        "{client}"
     );
 }

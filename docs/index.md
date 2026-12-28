@@ -49,18 +49,18 @@ local wallet = State.player({ coins = 250 })
 
 local buy = Net.remote(function(player: Player, item: string): boolean
 	local price = PRICES[item]
-	if not price or wallet.get(player).coins < price then
+	if not price or wallet[player].coins < price then
 		return false
 	end
 
-	wallet.edit(player).coins -= price
+	wallet[player].coins -= price
 	return true
 end)
 
 return { wallet = wallet, buy = buy }
 ```
 
-On the client, import that server module through `@net/` and `@state/` to keep your HUD in sync with `State.watch` and call `Shop.buy` when a player clicks a button. (`ShopGui` is a `ScreenGui` you've made in Studio with `ResetOnSpawn` turned off.)
+In Studio, add a `ScreenGui` called `ShopGui` to `StarterGui` and turn off `ResetOnSpawn`. Give it a `TextLabel` called `CoinsLabel` and a `TextButton` called `BuySword`. The client can read the wallet as soon as it starts. Use `State.live` to keep the label up to date.
 
 ```luau title="src/client/main.luau"
 local Players = game:GetService("Players")
@@ -72,11 +72,7 @@ local ui = Players.LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("ShopGui")
 local coinsLabel = ui:WaitForChild("CoinsLabel") :: TextLabel
 local buyButton = ui:WaitForChild("BuySword") :: TextButton
 
-State.watch(function()
-	if ShopState.wallet then
-		coinsLabel.Text = `Coins: {ShopState.wallet.coins}`
-	end
-end)
+coinsLabel.Text = State.live(`Coins: {ShopState.wallet.coins}`)
 
 buyButton.Activated:Connect(function()
 	local ok = Shop.buy("sword")
@@ -88,7 +84,7 @@ A lot happens quietly behind those two files:
 
 - **Autocomplete from server to client.** Your editor knows that `Shop.buy` takes a `string` and returns a `boolean`. Roblox fills in the `player` for you, so the client never passes it.
 - **Bad input never reaches your code.** If an exploiter sends `nil` or a number instead of an item name, RoGrid rejects it before `buy` runs. Tables and unions are checked the same way.
-- **State that stays private and up to date.** Each player only receives their own wallet, and only the fields that changed. It's `nil` until the first sync arrives, which is why the example checks for it. When `coins` changes on the server, `State.watch` runs again and updates the label.
+- **A private wallet for each player.** Only the owner receives the balance. When the server deducts the price, the label updates automatically.
 
 :::tip[Get autocomplete in your editor]
 RoGrid writes a `.luaurc` file with strict mode and all of your `@` aliases, and keeps it up to date for you. Add the two `luau-lsp` settings from [Editor setup](/tooling/editor/) to get full autocomplete, including synced state.
@@ -117,4 +113,4 @@ When you want to verify a project in CI or produce a release build, run `rogrid 
 - **[Your first project](/getting-started/first-project/):** Create a project, sync it into Roblox Studio, and run your first Play test.
 - **[Project structure](/concepts/project-structure/):** Learn how server/client boundaries, `main.luau` entrypoints, and multi-place layouts work.
 - **[Typed remotes](/networking/remotes/):** Build client-to-server requests, server-to-client events, unreliable remotes, and [server checks](/networking/checks/).
-- **[State scopes](/state/scopes/):** Sync global, per-player, and keyed state and respond to updates with [watchers](/state/watchers/).
+- **[State scopes](/state/scopes/):** Sync global, per-player, and keyed state and [react to changes](/state/watchers/).

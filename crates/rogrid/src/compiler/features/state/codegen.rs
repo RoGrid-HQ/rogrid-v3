@@ -17,6 +17,11 @@ pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut
     };
 
     stubs::emit_stubs(project, state_ir, emit_plan);
+    for (path, file) in &state_ir.files {
+        for edit in &file.edits {
+            emit_plan.add_source_edit(path, edit.clone());
+        }
+    }
 
     for target in project.config.place_targets() {
         emit_place_state_runtime(
@@ -85,6 +90,22 @@ fn emit_place_state_runtime(
     emit_plan.insert(client_runtime_path, state_client_runtime_source());
 
     if active_state_modules.is_empty() {
+        // Standalone server expressions still need a Heartbeat scheduler.
+        if project.modules.iter().any(|m| {
+            m.realm == Realm::Server
+                && project.config.includes_scope(&m.scope, place_name)
+                && state_ir
+                    .files
+                    .get(&m.relative_path)
+                    .is_some_and(|f| !f.edits.is_empty())
+        }) {
+            emit_plan.add_boot_block(
+                realm_rogrid_dir(&out_dir, Realm::Server)
+                    .join(constants::GENERATED_SERVER_BOOT_FILE),
+                BootPhase::Prepare,
+                build_server_prepare_block(0),
+            );
+        }
         return;
     }
 
@@ -113,13 +134,18 @@ fn emit_place_state_runtime(
     //    - `Prepare` starts server listeners & Heartbeat on frame 1 before any user
     //      module can yield, so client initial-subscribe handshakes are never dropped.
     //    - `Modules` loads each declaring server module in its own `task.spawn` and
-    //      registers each exported state handle under its canonical wire ID.
+    //      registers each exported state table under its canonical wire ID.
     let server_boot_path =
         realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_SERVER_BOOT_FILE);
     emit_plan.add_boot_block(
         &server_boot_path,
         BootPhase::Prepare,
-        build_server_prepare_block(),
+        build_server_prepare_block(
+            active_state_modules
+                .iter()
+                .map(|(_, m)| m.decls.len())
+                .sum(),
+        ),
     );
     emit_plan.add_boot_block(
         server_boot_path,
@@ -162,7 +188,7 @@ fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
     out
 }
 
-fn build_server_prepare_block() -> String {
+fn build_server_prepare_block(count: usize) -> String {
     let mut out = String::from("do\n\t");
     out.push_str(
         luau::server_runtime_require_line(constants::GENERATED_STATE_SERVER_RUNTIME_MODULE)
@@ -170,7 +196,7 @@ fn build_server_prepare_block() -> String {
     );
     out.push('\n');
     out.push_str(&format!(
-        "\tRuntime.{}()\n",
+        "\tRuntime.{}({count})\n",
         constants::STATE_INTERNAL_START_SERVER
     ));
     out.push_str("end\n");
@@ -190,18 +216,22 @@ fn build_server_modules_block(
 
     for (module, state_mod) in active_modules {
         let req_expr = luau::server_module_instance_expr(module, is_multi_place);
-        out.push_str("\ttask.spawn(function()\n");
-        out.push_str(&format!("\t\tlocal _m = require({req_expr})\n"));
+        out.push_str("\ttask.spawn(function()\n\t\tlocal ok, err = pcall(function()\n");
+        out.push_str(&format!("\t\t\tlocal _m = require({req_expr})\n"));
         for decl in &state_mod.decls {
             let wire_id = luau::escape_string(&state_wire_id(state_mod, &decl.name));
-            let mut handle_expr = String::from("_m");
-            luau::append_index(&mut handle_expr, &decl.name);
+            let mut field = String::from("_m");
+            luau::append_index(&mut field, &decl.name);
             out.push_str(&format!(
-                "\t\tRuntime.{}(\"{wire_id}\", {handle_expr})\n",
+                "\t\t\tRuntime.{}(\"{wire_id}\", {field})\n",
                 constants::STATE_INTERNAL_REGISTER
             ));
         }
-        out.push_str("\tend)\n");
+        out.push_str(&format!(
+            "\t\tend)\n\t\tRuntime.{}({}, ok, err)\n\tend)\n",
+            constants::STATE_INTERNAL_MODULE_DONE,
+            state_mod.decls.len()
+        ));
     }
 
     out.push_str("end\n");
@@ -222,35 +252,162 @@ fn build_client_prepare_block() -> String {
     out
 }
 
-fn state_server_runtime_source() -> String {
-    let max_recovery_retries = constants::STATE_MAX_RECOVERY_RETRIES.to_string();
-    luau::render_template(
-        STATE_SERVER_RUNTIME_TEMPLATE,
-        &[
-            (
-                "__ROGRID_REMOTES_FOLDER__",
-                constants::ROBLOX_REMOTES_FOLDER,
+fn runtime_api(server: bool) -> String {
+    use constants::*;
+    let (api, implementation) = if server {
+        (
+            format!(
+                r#"{api}    {hint}: (unknown, unknown?) -> (),
+    {register}: (string, unknown) -> (),
+    {start}: (number) -> (),
+    {done}: (number, boolean, unknown) -> (),
+"#,
+                api = stubs::server_api(),
+                hint = STATE_INTERNAL_HINT,
+                register = STATE_INTERNAL_REGISTER,
+                start = STATE_INTERNAL_START_SERVER,
+                done = STATE_INTERNAL_MODULE_DONE
             ),
-            ("__ROGRID_STATE_REMOTE__", constants::ROBLOX_STATE_REMOTE),
-            (
-                "__ROGRID_STATE_MAX_RECOVERY_RETRIES__",
-                max_recovery_retries.as_str(),
+            format!(
+                r#"    {global} = function(value: unknown, options: StateOptions?) return createStore("{global}", value, options) end,
+    {player} = function(value: unknown, options: StateOptions?) return createStore("{player}", value, options) end,
+    {dict} = function(value: unknown, options: StateOptions?) return createStore("{dict}", value, options) end,
+    {show} = function(data: Map, a: unknown, b: unknown?) changeAccess(true, data, a, b) end,
+    {hide} = function(data: Map, a: unknown, b: unknown?) changeAccess(false, data, a, b) end,
+    {viewers} = listViewers,
+    {hint} = hint,
+    {register} = registerStore,
+    {start} = startServer,
+    {done} = moduleDone,
+"#,
+                global = STATE_METHOD_GLOBAL,
+                player = STATE_METHOD_PLAYER,
+                dict = STATE_METHOD_DICT,
+                show = STATE_METHOD_SHOW,
+                hide = STATE_METHOD_HIDE,
+                viewers = STATE_METHOD_VIEWERS,
+                hint = STATE_INTERNAL_HINT,
+                register = STATE_INTERNAL_REGISTER,
+                start = STATE_INTERNAL_START_SERVER,
+                done = STATE_INTERNAL_MODULE_DONE
             ),
-        ],
+        )
+    } else {
+        (
+            format!(
+                "    {}: () -> (),\n    {}: ({{ [string]: string }}) -> unknown,\n",
+                STATE_INTERNAL_START_CLIENT, STATE_INTERNAL_MAKE_CLIENT_MODULE
+            ),
+            format!(
+                "    {} = startClient,\n    {} = makeClientModule,\n",
+                STATE_INTERNAL_START_CLIENT, STATE_INTERNAL_MAKE_CLIENT_MODULE
+            ),
+        )
+    };
+    format!(
+        r#"type StateModule = {{
+{api}    {live}: (Instance, string, () -> unknown, boolean?) -> (),
+    {on}: <T>(() -> T, boolean?) -> ValueSignal<T>,
+    {added}: (<K, V>(() -> {{ read [K]: V? }}, boolean, true) -> EntrySignal<K, () -> V>)
+        & (<K, V>(() -> {{ read [K]: V? }}, boolean?) -> EntrySignal<K, V>),
+    {removed}: <K, V>(() -> {{ read [K]: V? }}, boolean?) -> EntrySignal<K, V>,
+}}
+
+return ({{
+{implementation}    {live} = live,
+    {on} = on,
+    {added} = added,
+    {removed} = removed,
+}} :: unknown) :: StateModule"#,
+        live = STATE_INTERNAL_LIVE,
+        on = STATE_INTERNAL_ON,
+        added = STATE_INTERNAL_ADDED,
+        removed = STATE_INTERNAL_REMOVED
     )
 }
 
-fn state_client_runtime_source() -> String {
-    luau::render_template(
-        STATE_CLIENT_RUNTIME_TEMPLATE,
+fn runtime_source(template: &str, server: bool) -> String {
+    let scheduler = luau::render_template(
+        include_str!("reactive.luau").trim_start_matches("--!strict\n"),
+        &[
+            ("__CONNECT__", constants::STATE_SIGNAL_CONNECT),
+            ("__ONCE__", constants::STATE_SIGNAL_ONCE),
+            ("__WAIT__", constants::STATE_SIGNAL_WAIT),
+            (
+                "__ROGRID_LIVE_TARGET_ERROR__",
+                constants::STATE_LIVE_TARGET_ERROR,
+            ),
+        ],
+    );
+    let scheduler = luau::render_template(&scheduler, constants::STATE_REACTIVE_MESSAGES);
+    let source = luau::render_template(
+        template,
         &[
             (
                 "__ROGRID_REMOTES_FOLDER__",
                 constants::ROBLOX_REMOTES_FOLDER,
             ),
             ("__ROGRID_STATE_REMOTE__", constants::ROBLOX_STATE_REMOTE),
+            (
+                "__ROGRID_OP_REMOVE__",
+                &constants::STATE_OP_REMOVE.to_string(),
+            ),
+            ("__ROGRID_OP_SET__", &constants::STATE_OP_SET.to_string()),
+            ("__ROGRID_OP_EDIT__", &constants::STATE_OP_EDIT.to_string()),
         ],
-    )
+    );
+    source
+        .replace(
+            "-- __REACTIVE__",
+            &(stubs::signal_types() + "\n" + &scheduler),
+        )
+        .replace("-- __RUNTIME_API__", &runtime_api(server))
+}
+
+fn state_server_runtime_source() -> String {
+    let src = luau::render_template(
+        STATE_SERVER_RUNTIME_TEMPLATE,
+        &[
+            (
+                "__ROGRID_OP_REPLACE__",
+                &constants::STATE_OP_REPLACE.to_string(),
+            ),
+            (
+                "__ROGRID_STATE_MAX_RECOVERY_RETRIES__",
+                &constants::STATE_MAX_RECOVERY_RETRIES.to_string(),
+            ),
+            (
+                "__ROGRID_DIFF_BUDGET_SECS__",
+                &constants::STATE_SERVER_DIFF_BUDGET_SECS.to_string(),
+            ),
+            (
+                "__ROGRID_READY_TIMEOUT__",
+                &constants::STATE_BOOT_READY_TIMEOUT_SECS.to_string(),
+            ),
+            (
+                "__ROGRID_CASCADE_WARNING__",
+                constants::STATE_CASCADE_WARNING,
+            ),
+            (
+                "__ROGRID_MAX_PASSES__",
+                &constants::STATE_MAX_CASCADE_PASSES.to_string(),
+            ),
+        ],
+    );
+    let src = luau::render_template(&src, constants::STATE_SERVER_MESSAGES);
+    runtime_source(&src, true).replace("-- __SERVER_TYPES__", &stubs::server_types())
+}
+
+fn state_client_runtime_source() -> String {
+    let src = luau::render_template(
+        STATE_CLIENT_RUNTIME_TEMPLATE,
+        &[(
+            "__ROGRID_CLIENT_READY_TIMEOUT__",
+            &constants::STATE_CLIENT_BOOT_READY_TIMEOUT_SECS.to_string(),
+        )],
+    );
+    let src = luau::render_template(&src, constants::STATE_CLIENT_MESSAGES);
+    runtime_source(&src, false)
 }
 
 #[cfg(test)]
@@ -288,7 +445,7 @@ mod tests {
         // Client runtime must never contain server replication or viewer code.
         let client_src = state_client_runtime_source();
         assert!(!client_src.contains("flushReplication"));
-        assert!(!client_src.contains("globalViewers"));
+        assert!(!client_src.contains("listViewers"));
         assert!(!client_src.contains("_rogridStartServer"));
     }
 }

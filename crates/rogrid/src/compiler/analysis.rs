@@ -97,7 +97,17 @@ struct TrackedCall {
 /// Performs lexical binding, require, type-alias, and export analysis over a parsed Luau module.
 pub fn analyze_module(root: &Block) -> ModuleAnalysis {
     let mut requires = Vec::new();
-    collect_requires_in_block(root, &mut requires);
+    visit_block(root, &mut |node| {
+        if let Node::Expr(expr @ Expr::Call { span, .. }) = node
+            && let Some((target, arg_span)) = try_extract_require_target(expr)
+        {
+            requires.push(RequireCall {
+                call_span: *span,
+                arg_span,
+                target: target.to_string(),
+            });
+        }
+    });
 
     let mut analyzer = ModuleAnalyzer::new();
     analyzer.analyze_root(root);
@@ -141,65 +151,72 @@ pub fn try_extract_require_target(expr: &Expr) -> Option<(&str, Span)> {
     }
 }
 
-fn collect_requires_in_block(block: &Block, out: &mut Vec<RequireCall>) {
+/// Preorder walk of executable syntax, including expressions inside nested functions.
+pub(crate) enum Node<'a> {
+    Stat(&'a Stat),
+    Expr(&'a Expr),
+}
+
+pub(crate) fn visit_block(block: &Block, out: &mut impl FnMut(Node<'_>)) {
     for stat in &block.body {
-        collect_requires_in_stat(stat, out);
+        visit_stat(stat, out);
     }
 }
 
-fn collect_requires_in_stat(stat: &Stat, out: &mut Vec<RequireCall>) {
+fn visit_stat(stat: &Stat, out: &mut impl FnMut(Node<'_>)) {
+    out(Node::Stat(stat));
     match stat {
         Stat::Local { values, .. } => {
             for val in values {
-                collect_requires_in_expr(val, out);
+                visit_expr(val, out);
             }
         }
-        Stat::LocalFunction { func, .. } => collect_requires_in_block(&func.body, out),
+        Stat::LocalFunction { func, .. } => visit_block(&func.body, out),
         Stat::Function { name, func, .. } => {
-            collect_requires_in_expr(name, out);
-            collect_requires_in_block(&func.body, out);
+            visit_expr(name, out);
+            visit_block(&func.body, out);
         }
         Stat::Assign { vars, values, .. } => {
             for var in vars {
-                collect_requires_in_expr(var, out);
+                visit_expr(var, out);
             }
             for val in values {
-                collect_requires_in_expr(val, out);
+                visit_expr(val, out);
             }
         }
         Stat::CompoundAssign { var, value, .. } => {
-            collect_requires_in_expr(var, out);
-            collect_requires_in_expr(value, out);
+            visit_expr(var, out);
+            visit_expr(value, out);
         }
         Stat::Return { values, .. } => {
             for val in values {
-                collect_requires_in_expr(val, out);
+                visit_expr(val, out);
             }
         }
-        Stat::Expr { expr, .. } => collect_requires_in_expr(expr, out),
+        Stat::Expr { expr, .. } => visit_expr(expr, out),
         Stat::If {
             condition,
             then_body,
             else_body,
             ..
         } => {
-            collect_requires_in_expr(condition, out);
-            collect_requires_in_block(then_body, out);
+            visit_expr(condition, out);
+            visit_block(then_body, out);
             if let Some(else_stat) = else_body {
-                collect_requires_in_stat(else_stat, out);
+                visit_stat(else_stat, out);
             }
         }
         Stat::While {
             condition, body, ..
         } => {
-            collect_requires_in_expr(condition, out);
-            collect_requires_in_block(body, out);
+            visit_expr(condition, out);
+            visit_block(body, out);
         }
         Stat::Repeat {
             body, condition, ..
         } => {
-            collect_requires_in_block(body, out);
-            collect_requires_in_expr(condition, out);
+            visit_block(body, out);
+            visit_expr(condition, out);
         }
         Stat::For {
             from,
@@ -208,69 +225,78 @@ fn collect_requires_in_stat(stat: &Stat, out: &mut Vec<RequireCall>) {
             body,
             ..
         } => {
-            collect_requires_in_expr(from, out);
-            collect_requires_in_expr(to, out);
+            visit_expr(from, out);
+            visit_expr(to, out);
             if let Some(step_expr) = step {
-                collect_requires_in_expr(step_expr, out);
+                visit_expr(step_expr, out);
             }
-            collect_requires_in_block(body, out);
+            visit_block(body, out);
         }
         Stat::ForIn { values, body, .. } => {
             for val in values {
-                collect_requires_in_expr(val, out);
+                visit_expr(val, out);
             }
-            collect_requires_in_block(body, out);
+            visit_block(body, out);
         }
-        Stat::Block { block } => collect_requires_in_block(block, out),
+        Stat::Block { block } => visit_block(block, out),
         Stat::TryCatch {
             try_body,
             catch_body,
             ..
         } => {
-            collect_requires_in_block(try_body, out);
-            collect_requires_in_block(catch_body, out);
+            visit_block(try_body, out);
+            visit_block(catch_body, out);
         }
         Stat::TypeAlias { .. } | Stat::TypeFunction { .. } | Stat::Other { .. } => {}
     }
 }
 
-fn collect_requires_in_expr(expr: &Expr, out: &mut Vec<RequireCall>) {
+fn visit_expr(expr: &Expr, out: &mut impl FnMut(Node<'_>)) {
+    out(Node::Expr(expr));
+    if let Expr::Function { func } = expr {
+        visit_block(&func.body, out);
+    } else {
+        visit_expr_children(expr, |child| visit_expr(child, out));
+    }
+}
+
+/// Explicit type arguments do not change the function called at runtime.
+pub(crate) fn unwrap_callee(func: &Expr) -> &Expr {
+    match func.unwrap_group() {
+        Expr::Instantiate { expr, .. } => expr.unwrap_group(),
+        other => other,
+    }
+}
+
+/// Visit direct expression children without crossing into a nested function body.
+pub(crate) fn visit_expr_children(expr: &Expr, mut visit: impl FnMut(&Expr)) {
     match expr {
-        Expr::Call {
-            func, args, span, ..
-        } => {
-            if let Some((target, arg_span)) = try_extract_require_target(expr) {
-                out.push(RequireCall {
-                    call_span: *span,
-                    arg_span,
-                    target: target.to_string(),
-                });
-            }
-            collect_requires_in_expr(func, out);
+        Expr::Call { func, args, .. } => {
+            visit(func);
             for arg in args {
-                collect_requires_in_expr(arg, out);
+                visit(arg);
             }
         }
         Expr::Group { expr, .. }
         | Expr::Unary { expr, .. }
         | Expr::IndexName { expr, .. }
         | Expr::TypeAssertion { expr, .. }
-        | Expr::Instantiate { expr, .. } => collect_requires_in_expr(expr, out),
+        | Expr::Instantiate { expr, .. } => visit(expr),
         Expr::Binary { left, right, .. } => {
-            collect_requires_in_expr(left, out);
-            collect_requires_in_expr(right, out);
+            visit(left);
+            visit(right);
         }
         Expr::IndexExpr { expr, index, .. } => {
-            collect_requires_in_expr(expr, out);
-            collect_requires_in_expr(index, out);
+            visit(expr);
+            visit(index);
         }
-        Expr::Function { func } => collect_requires_in_block(&func.body, out),
+        Expr::Function { .. } => {}
         Expr::Table { items, .. } => {
             for item in items {
                 if let Some(key) = &item.key {
-                    collect_requires_in_expr(key, out);
+                    visit(key);
                 }
-                collect_requires_in_expr(&item.value, out);
+                visit(&item.value);
             }
         }
         Expr::IfElse {
@@ -279,15 +305,15 @@ fn collect_requires_in_expr(expr: &Expr, out: &mut Vec<RequireCall>) {
             else_expr,
             ..
         } => {
-            collect_requires_in_expr(condition, out);
-            collect_requires_in_expr(then_expr, out);
+            visit(condition);
+            visit(then_expr);
             if let Some(e) = else_expr {
-                collect_requires_in_expr(e, out);
+                visit(e);
             }
         }
         Expr::InterpString { expressions, .. } => {
             for e in expressions {
-                collect_requires_in_expr(e, out);
+                visit(e);
             }
         }
         Expr::Nil { .. }
@@ -296,6 +322,7 @@ fn collect_requires_in_expr(expr: &Expr, out: &mut Vec<RequireCall>) {
         | Expr::String { .. }
         | Expr::Local { .. }
         | Expr::Global { .. }
+        | Expr::Varargs { .. }
         | Expr::Other { .. } => {}
     }
 }
@@ -792,10 +819,7 @@ impl ModuleAnalyzer {
             return None;
         };
 
-        let func_unwrapped = match func.unwrap_group() {
-            Expr::Instantiate { expr: inner, .. } => inner.unwrap_group(),
-            other => other,
-        };
+        let func_unwrapped = unwrap_callee(func);
         let method = if let Some(m) = self.extract_member_method(func_unwrapped) {
             m
         } else if let Expr::Local { id, .. } = func_unwrapped
@@ -1185,6 +1209,7 @@ impl ModuleAnalyzer {
             | Expr::String { .. }
             | Expr::Local { .. }
             | Expr::Global { .. }
+            | Expr::Varargs { .. }
             | Expr::Other { .. } => {}
         }
     }

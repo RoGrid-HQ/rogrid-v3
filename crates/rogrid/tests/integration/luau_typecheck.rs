@@ -236,37 +236,42 @@ local plots = State.dict({} :: { [string]: { level: number } })
 local slots = State.dict({} :: { [number]: { item: string } })
 
 local function nextRound(player: Player, team: Team?)
-	match.edit().round += 1
-	wallet.edit(player).coins += 10
-	Rewards.grant(wallet.edit(player).items, "Medal")
-	for _, entry in wallet.get(player).bag do
+	local part: Instance = Instance.new("Part")
+	match.map = "Playing"
+	(part :: BasePart).Name = "x"
+	match.round += 1
+	wallet[player].coins += 10
+	Rewards.grant(wallet[player].items, "Medal")
+	for _, entry in wallet[player].bag do
 		local _itemName: string = entry.name
 		local _itemQty: number = entry.qty
 	end
-	badges.edit(player).stars += 1
-	save.set(player, { level = 2, coins = wallet.get(player).coins })
-	intel.show(player)
-	intel.hide(player)
-	local _intelViewers: { Player } = intel.viewers()
-	plots.set("A", { level = 1 })
-	plots.edit("A").level += 1
-	plots.show("A", player)
-	local _plotViewers: { Player } = plots.viewers("A")
-	plots.remove("A")
-	slots.set(1, { item = "Sword" })
+	badges[player].stars += 1
+	local profile = { Data = { level = 2, coins = wallet[player].coins } }
+	save[player] = profile.Data
+	State.show(intel, player)
+	State.hide(intel, player)
+	local _intelViewers: { Player } = State.viewers(intel)
+	plots.A = { level = 1 }
+	local plot = plots.A
+	if plot then plot.level += 1 end
+	State.show(plots, "A", player)
+	local _plotViewers: { Player } = State.viewers(plots, "A")
+	plots.A = nil
+	slots[1] = { item = "Sword" }
 	if team then
-		intel.show(team:GetPlayers())
-		local _c1 = team.PlayerAdded:Connect(intel.show)
-		local _c2 = team.PlayerRemoved:Connect(intel.hide)
-		_c1:Disconnect()
-		_c2:Disconnect()
-		scores.set(team, { points = 1 })
-		scores.edit(team).points += 1
-		for k, s in scores.all() do
+		State.show(intel, team:GetPlayers())
+		scores[team] = { points = 1 }
+		for k, score in scores do
 			local _name: string = k.Name
-			local _pts: number = s.points
+			if score then local _pts: number = score.points end
 		end
 	end
+	State.added(save):Connect(function(p, data)
+		local coins = Instance.new("IntValue")
+		coins.Value = State.live(data.coins)
+		coins.Parent = p
+	end)
 end
 
 return {
@@ -303,10 +308,10 @@ local function isVerifiedPlayer(player: Player): boolean
 end
 
 local buy = Net.remote({ check = isPositive }, function(player: Player, order: Types.Order): boolean
-	if Match.wallet.get(player).coins < order.qty then
+	if Match.wallet[player].coins < order.qty then
 		return false
 	end
-	Match.wallet.edit(player).coins -= order.qty
+	Match.wallet[player].coins -= order.qty
 	Hud.onBought.fire(player, order.item, order.qty)
 	Hud.onBought.fireAll(order.item, order.qty)
 	Hud.onBought.fireExcept(player, order.item, order.qty)
@@ -316,7 +321,7 @@ end)
 local bulkBuy = Net.remote(
 	{ check = { isVerifiedPlayer, isPositive, underCap } },
 	function(player: Player, order: Types.Order): boolean
-		Match.wallet.edit(player).coins -= order.qty
+		Match.wallet[player].coins -= order.qty
 		return true
 	end
 )
@@ -324,7 +329,7 @@ local bulkBuy = Net.remote(
 local adminBuy = Net.remote(
 	{ check = isVerifiedPlayer },
 	function(player: Player, order: Types.Order): boolean
-		Match.wallet.edit(player).coins -= order.qty
+		Match.wallet[player].coins -= order.qty
 		return true
 	end
 )
@@ -332,7 +337,7 @@ local adminBuy = Net.remote(
 local mixedOrderBuy = Net.remote(
 	{ check = { isPositive, isVerifiedPlayer } },
 	function(player: Player, order: Types.Order): boolean
-		Match.wallet.edit(player).coins -= order.qty
+		Match.wallet[player].coins -= order.qty
 		return true
 	end
 )
@@ -377,22 +382,38 @@ local onBought = Net.remote(function(item: string, qty: number)
 	local _ = qty
 end)
 
-local function mount(): State.WatchConnection
-	return State.watch(function()
-		if Match.match and Match.wallet then
-			local _round: number = Match.match.round
-			local _coins: number = Match.wallet.coins
-			local _hasTag = table.find(Match.match.tags, "vip")
-			if Match.scores then
-				for team, score in pairs(Match.scores) do
-					local _t: Team = team
-					local _p: number = score.points
-				end
-			end
-			local _ok: boolean = Shop.buy({ item = "Potion", qty = 1 })
-			local _bulk: boolean = Shop.bulkBuy({ item = "Arrow", qty = 5 })
-			Shop.ping(Vector3.new(1, 2, 3))
-		end
+local function mount(): State.Connection
+	local label = Instance.new("TextLabel")
+	local search = Instance.new("TextBox")
+	local tab = "Weapons"
+	local f
+	f = State.live
+	label.Text = f(Match.match.map)
+	require("@rogrid/state").on<<string>>(tab):Connect(function(value) print(value) end)
+	label.Visible = State.live(tab == "Weapons")
+	label.Text = State.live(`{Match.wallet.coins}: {Match.match.map}`)
+	local _round: number = Match.match.round
+	local _ok: boolean = Shop.buy({ item = "Potion", qty = 1 })
+	local _bulk: boolean = Shop.bulkBuy({ item = "Arrow", qty = 5 })
+	Shop.ping(Vector3.new(1, 2, 3))
+	State.added(Match.plots):Connect(function(id, plot)
+		local row = Instance.new("TextButton")
+		row.Name = id
+		row.LayoutOrder = State.live(-plot.level)
+		row.Visible = State.live(search.Text == "" or plot.level > 0)
+		row.Activated:Connect(function() print(plot.level) end)
+	end)
+	State.removed(Match.scores):Once(function(team, score)
+		local _team: Team = team
+		local _points: number = score.points
+	end)
+	local function handle(p: Player, badge: {read stars: number})
+		print(p.Name, badge.stars)
+	end
+	State.added(Match.badges):Connect(handle)
+	local observe = State.on
+	return observe(Match.wallet.coins):Connect(function(coins, previous)
+		local _gain: number = coins - previous
 	end)
 end
 
@@ -452,6 +473,42 @@ local _color: Color3 = Theme.accent
 "#,
     );
 
+    write_file(
+        &dir.path().join("src/client/Adapters.luau"),
+        r#"--!strict
+local State = require("@rogrid/state")
+
+type Source<T> = (() -> T) & ((T) -> ())
+type Value<T> = { set: (self: Value<T>, T) -> () }
+type Scope = { [number]: State.Connection, Value: <T>(self: Scope, T) -> Value<T> }
+local function adapters(
+	Vide: { source: <T>(T) -> Source<T>, cleanup: (State.Connection) -> () },
+	React: { useState: <T>(T) -> (T, (T) -> ()), useEffect: (() -> () -> (), { unknown }) -> () }
+)
+	local function vide<T>(read: () -> T): () -> T
+		local src = Vide.source(read())
+		Vide.cleanup(State.on(read()):Connect(function(v) src(v) end))
+		return src
+	end
+	local function fusion<T>(scope: Scope, read: () -> T): Value<T>
+		local val = scope:Value(read())
+		table.insert(scope, State.on(read()):Connect(function(v) val:set(v) end))
+		return val
+	end
+	local function useRoGrid<T>(read: () -> T, deps: { unknown }?): T
+		local value, setValue = React.useState(read())
+		React.useEffect(function()
+			setValue(read())
+			local conn = State.on(read()):Connect(function(v) setValue(v) end)
+			return function() conn:Disconnect() end
+		end, deps or {})
+		return value
+	end
+	return vide, fusion, useRoGrid
+end
+return adapters
+"#,
+    );
     let out = compile(&CompileOptions {
         root_dir: dir.path().to_path_buf(),
         out_dir: Some(dir.path().to_path_buf()),
@@ -461,6 +518,12 @@ local _color: Color3 = Theme.accent
     assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
 
     // 1. Typecheck editor `src/` (using `.luaurc` + `.rogrid/stubs/`) and `.rogrid/stubs/`.
+    for (path, content) in out.emit_plan.files() {
+        if path.extension().is_some_and(|ext| ext == "luau") {
+            assert!(content.starts_with("--!strict\n"), "{}", path.display());
+            assert!(!content.contains(": any"), "{}", path.display());
+        }
+    }
     run_luau_analyze(dir.path(), &env.defs_none, None, &["src", ".rogrid/stubs"]);
 
     // 2. Typecheck compiled `.rogrid/out/` (runtimes, typed `_Net`/`_State` proxies,
@@ -503,33 +566,50 @@ local _color: Color3 = Theme.accent
 
     run_luau_analyze(dir.path(), &env.defs_none, Some(&sm_path), &[".rogrid/out"]);
 
-    // 3. Negative check: ReadOnly<T> must reject mutating record fields nested inside arrays/maps.
-    write_file(
-        &dir.path().join("src/server/_BadMutation.luau"),
-        r#"--!strict
+    // Each line must independently fail under the same Solver V2 configuration.
+    let bad = r#"--!strict
 local Match = require("./Match")
+local Client = require("@state/server/Match")
+local State = require("@rogrid/state")
 local function bad(player: Player)
-	Match.wallet.get(player).bag[1].name = "hack"
+	Match.match.roudn = 0
+	Match.wallet[player].coisn = 0
+	Match.wallet[player].bag[1].nam = "typo"
+	Match.plots["X"].level = 1
+	Match.save[player].level = 1
+	Client.wallet.coins = 0
+	Client.wallet.bag[1].name = "hack"
+	table.insert(Client.wallet.items, "hack")
+	Client.plots["X"] = nil
+	Client.badges[player] = nil
+	print(Client.plots["Y"].level)
+	print(Client.intel.code)
+	print(Client.save.level)
+	Instance.new("TextLabel").Text = State.live(Client.wallet.coins)
 end
-return { bad = bad }
-"#,
-    );
+return bad
+"#;
+    write_file(&dir.path().join("src/server/_BadMutation.luau"), bad);
     let neg_out = Command::new("luau-lsp")
         .current_dir(dir.path())
-        .arg("analyze")
-        .arg("--flag:LuauSolverV2=true")
-        .arg("--base-luaurc=.luaurc")
-        .arg(format!("--definitions={}", env.defs_none.display()))
+        .args([
+            "analyze",
+            "--platform=roblox",
+            "--no-flags-enabled",
+            "--flag:LuauSolverV2=true",
+        ])
+        .arg(format!("--defs={}", env.defs_none.display()))
         .arg("src/server/_BadMutation.luau")
         .output()
-        .expect("failed to execute luau-lsp for negative ReadOnly check");
-    assert!(
-        !neg_out.status.success(),
-        "expected luau-lsp to reject mutating record inside ReadOnly array"
-    );
-    let neg_stderr = String::from_utf8_lossy(&neg_out.stderr);
-    assert!(
-        neg_stderr.contains("read-only") || neg_stderr.contains("TypeError"),
-        "expected read-only type error, got:\n{neg_stderr}"
-    );
+        .unwrap();
+    let errors = String::from_utf8_lossy(&neg_out.stderr);
+    for line in 6..=19 {
+        assert!(
+            errors
+                .lines()
+                .any(|e| e.contains(&format!("_BadMutation.luau({line},"))
+                    && e.contains("TypeError:")),
+            "expected a type error on line {line}:\n{errors}"
+        );
+    }
 }

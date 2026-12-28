@@ -1,6 +1,7 @@
 mod codegen;
 mod extract;
 mod ir;
+mod rewrite;
 mod stubs;
 mod validate;
 
@@ -11,10 +12,7 @@ use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::schema::{ProjectSchema, StateSchema, matching_places};
 use ir::{StateIr, StateKind, StateVisibility};
 
-/// Compiles module-scoped `@rogrid/state` declarations (`State.global`, `State.player`,
-/// `State.dict`), visibility controls (`State.show`, `State.hide`), and client `State.watch`:
-/// validates exported state handles, options, and value/key types, and emits the `--!strict`
-/// runtime, `@state/...` client proxies, server/client boot scripts, and editor stubs.
+/// Compiles state tables, visibility controls, reactive expressions and replication.
 pub struct StateFeature;
 
 impl Feature for StateFeature {

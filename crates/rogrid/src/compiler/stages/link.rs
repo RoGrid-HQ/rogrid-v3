@@ -558,30 +558,25 @@ pub(crate) fn apply_edits(source: &str, edits: &[TextEdit]) -> String {
         byte_edits.push((start, end, edit.replacement.as_str()));
     }
 
-    // Sort ascending first to detect and drop overlapping edits safely before applying in reverse.
+    // Stable ordering lets features wrap an expression with insertions at its boundaries.
+    // Copy unchanged slices once. Retain every original line boundary even when replacing
+    // a multiline call prefix or require with a single expression.
     byte_edits.sort_by_key(|&(start, end, _)| (start, end));
-    let mut non_overlapping: Vec<(usize, usize, &str)> = Vec::with_capacity(byte_edits.len());
-    let mut last_end = 0usize;
+    let mut output = String::with_capacity(source.len());
+    let mut cursor = 0;
     for (start, end, replacement) in byte_edits {
-        if start < last_end {
-            debug_assert!(
-                false,
-                "overlapping TextEdit {start}..{end} overlaps previous end {last_end}"
-            );
+        if start < cursor {
+            debug_assert!(false, "overlapping TextEdit {start}..{end} after {cursor}");
             continue;
         }
-        last_end = end;
-        non_overlapping.push((start, end, replacement));
+        output.push_str(&source[cursor..start]);
+        output.push_str(replacement);
+        for _ in source[start..end].matches('\n') {
+            output.push('\n');
+        }
+        cursor = end;
     }
-
-    // Sort descending by `(start, end)` so earlier offsets stay valid and any non-empty
-    // replacement starting at `pos` runs BEFORE a zero-length prefix insert at `(pos, pos)`.
-    non_overlapping.sort_by_key(|a| (std::cmp::Reverse(a.0), std::cmp::Reverse(a.1)));
-
-    let mut output = source.to_string();
-    for (start, end, replacement) in non_overlapping {
-        output.replace_range(start..end, replacement);
-    }
+    output.push_str(&source[cursor..]);
     output
 }
 
