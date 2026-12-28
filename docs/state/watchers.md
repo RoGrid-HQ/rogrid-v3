@@ -1,175 +1,167 @@
 ---
-title: Watching changes
-description: Keep your UI in sync with server state using State.watch on the client.
+title: Reacting to state
+description: Keep Roblox properties in sync, respond to changes, and build lists that follow your players' data.
 ---
 
-`State.watch` runs a function on the client, then runs it again whenever the state it uses changes. It's the easiest way to keep your UI in sync with the server.
+A timer should show the time left right away. A round-start sound should play only when the round begins. Use `State.live` for the label and `State.on` for the sound. Both work on the client and the server.
 
-## Your first watcher
+## Keeping a property up to date
 
-Say the server keeps a round timer in [global state](/state/scopes/#global-state). Read it inside `State.watch` to show it on screen:
+Start with the [round timer](/state/scopes/#global-state). In Studio, add a `ScreenGui` named `HUD` to `StarterGui` with a `TextLabel` named `Timer` and a `Sound` named `StartSound`. Turn off `ResetOnSpawn` on the HUD.
 
 ```luau title="src/client/main.luau"
 local Players = game:GetService("Players")
 local State = require("@rogrid/state")
-local RoundState = require("@state/server/Round")
+local Round = require("@state/server/Round")
 
-local ui = Players.LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("RoundGui")
-local statusLabel = ui:WaitForChild("StatusLabel") :: TextLabel
+local hud = Players.LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("HUD")
+local timer = hud:WaitForChild("Timer") :: TextLabel
+local sound = hud:WaitForChild("StartSound") :: Sound
 
-State.watch(function()
-	local round = RoundState.round
-	if round then
-		statusLabel.Text = `{round.status}: {round.timeLeft}`
-	else
-		statusLabel.Text = "Loading..."
+timer.Text = State.live(`{Round.round.timeLeft}s`)
+
+State.on(Round.round.status):Connect(function(status, previous)
+	if status == "Playing" then
+		sound:Play()
 	end
+	print(previous, "to", status)
 end)
 ```
 
-That's all you need. There's no event to connect and no list of values to subscribe to. RoGrid sees that the function reads `RoundState.round` and runs it again each time the round changes.
+`State.live` sets the property immediately and writes it again only when the result changes. Assign it directly to a property, with the whole expression inside the parentheses.
 
-:::tip
-Turn off `ResetOnSpawn` on any `ScreenGui` a long-lived watcher updates. Otherwise, Roblox replaces it when the player respawns, and your watcher keeps updating the old one.
-:::
+On the client, `local w = Shop.wallet` saves a one-time snapshot. Read `Shop.wallet.coins` inside `State.live(...)` to keep a balance up to date.
 
-`State.watch` only works on the client. On the server, you already know when state changes, because your own code changes it.
+Binding the same property again replaces the previous binding. Setting `Parent` to `nil` keeps it active, so you can move a menu between screens. Destroying the label stops its bindings automatically.
 
-## Handling `nil`
+## Responding to a change
 
-A watcher runs once right away, often before the first values have arrived from the server. At that point the state is still `nil`, which is why the example checks `if round then`.
+`State.on` gives you the new value and the previous one. It skips the initial value. In the example above, a tick of `timeLeft` leaves the sound alone because `status` hasn't changed.
 
-You don't need to wait for anything. When the values arrive, the watcher runs again. Use the `nil` case to show a loading message, or skip it and leave your UI as it is:
+All three signals, `State.on`, `State.added` and `State.removed`, work like Roblox events. Use `:Connect` to keep listening, `:Once` to listen once, or `:Wait()` to pause the current thread until the signal fires. Save the connection when you want to stop listening later.
 
 ```luau
-State.watch(function()
-	if PlayerState.wallet then
-		coinsLabel.Text = `Coins: {PlayerState.wallet.coins}`
+local connection = State.on(Round.round.timeLeft):Connect(function(seconds)
+	if seconds == 5 then
+		print("Five seconds left!")
 	end
+end)
+
+timer.Destroying:Once(function()
+	connection:Disconnect()
 end)
 ```
 
-State also goes back to `nil` if the server hides it from the player, so the same check covers that too.
+## Building a list
 
-## What a watcher follows
-
-A watcher follows every state it reads, and you can read as many as you like:
-
-```luau
-State.watch(function()
-	local round = RoundState.round
-	local wallet = PlayerState.wallet
-	if round and wallet then
-		infoLabel.Text = `{round.status} | {wallet.coins} coins`
-	end
-end)
-```
-
-This runs when either `round` or `wallet` changes. If the server changes both in the same frame, or changes one of them several times, the updates arrive together and the watcher runs once with the final values.
-
-For a watcher to notice a read, it has to happen inside the function itself. Two cases to look out for:
-
-- **Reading outside the watcher.** If you write `local wallet = PlayerState.wallet` at the top of your file, you keep whatever it was at that moment, which is usually `nil`. Read it inside the watcher instead.
-- **Reading later.** State you read inside a button's `Activated` handler or a `task.spawn` isn't followed, even if that code is inside the watcher.
-
-### Reacting to one field
-
-Watchers follow a whole state, not single fields. A watcher that only uses `round.status` still runs every second when `round.timeLeft` ticks down. That's fine for setting text, but not for something like playing a sound. Remember the last value and compare:
-
-```luau
-local lastStatus: string? = nil
-
-State.watch(function()
-	local round = RoundState.round
-	if round and round.status ~= lastStatus then
-		lastStatus = round.status
-		roundSound:Play()
-	end
-end)
-```
-
-## Cleaning up between runs
-
-If your watcher creates something, return a function that removes it. RoGrid calls it before the next run, and once more when you stop the watcher.
-
-This makes lists simple. Create a row for each entry, and clear the old rows before the new ones appear:
+Use `State.added` and `State.removed` to give each [plot](/state/scopes/#dict-state) a row. This example uses a `ScrollingFrame` with a `UIListLayout`, a button template, and a search box.
 
 ```luau title="src/client/PlotList.luau"
-local Players = game:GetService("Players")
 local State = require("@rogrid/state")
-local PlotState = require("@state/server/Plots")
+local Plots = require("@state/server/Plots")
 
-local function start()
-	local ui = Players.LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("PlotGui")
-	local list = ui:WaitForChild("List") :: ScrollingFrame
-	local template = ui:WaitForChild("RowTemplate") :: TextLabel
+local function mount(list: ScrollingFrame, template: TextButton, search: TextBox)
+	local added = State.added(Plots.plots):Connect(function(id, plot)
+		local row = template:Clone()
+		row.Name = id
+		row.Text = State.live(`{plot.owner} (Lv. {plot.level})`)
+		row.LayoutOrder = State.live(-plot.level)
+		row.Visible = State.live(
+			string.find(plot.owner:lower(), search.Text:lower(), 1, true) ~= nil
+		)
+		row.Activated:Connect(function()
+			print(id, plot.level)
+		end)
+		row.Parent = list
+	end)
 
-	State.watch(function()
-		local rows: { TextLabel } = {}
-
-		for plotId, plot in PlotState.plots or {} do
-			local row = template:Clone()
-			row.Text = `{plotId}: {plot.owner} (level {plot.level})`
-			row.Parent = list
-			table.insert(rows, row)
+	local removed = State.removed(Plots.plots):Connect(function(id, lastPlot)
+		print(lastPlot.owner, "left the list")
+		local row = list:FindFirstChild(id)
+		if row then
+			row:Destroy()
 		end
+	end)
 
-		return function()
-			for _, row in rows do
-				row:Destroy()
-			end
-		end
+	list.Destroying:Once(function()
+		added:Disconnect()
+		removed:Disconnect()
 	end)
 end
 
-return { start = start }
+return { mount = mount }
 ```
 
-Require it from `src/client/main.luau` and call `PlotList.start()`. When a plot is claimed, upgraded, or released, the list updates itself.
+`State.added` runs once for each visible entry when you connect, then once for each new or newly visible key. Changing a level updates the existing row.
 
-## Stopping a watcher
+Write the `:Connect` or `:Once` callback inline to keep `plot` live, even inside the button's click handler. If you pass a separate named function, it receives the entry's initial value. Use a new local if you need to reassign that value.
 
-A watcher for your main HUD can run for the whole game. For a menu that opens and closes, stop the watcher when the menu goes away. `State.watch` returns a connection with a `Disconnect` method, just like a Roblox event:
+`State.removed` runs when a key disappears or the server hides it. You get the key and its last visible value. It never replays earlier removals.
 
-```luau title="src/client/ShopMenu.luau"
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local State = require("@rogrid/state")
-local PlayerState = require("@state/server/PlayerData")
+## Local UI state
 
-local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
-local template = ReplicatedStorage:WaitForChild("ShopMenu") :: ScreenGui
+You can also use ordinary variables. A menu can switch tabs without sending anything to the server.
 
-local function open()
-	local menu = template:Clone()
-	local coinsLabel = menu:WaitForChild("CoinsLabel") :: TextLabel
-	local closeButton = menu:WaitForChild("CloseButton") :: TextButton
-	menu.Parent = playerGui
+```luau
+local tab = "Weapons"
+weaponsPage.Visible = State.live(tab == "Weapons")
+petsPage.Visible = State.live(tab == "Pets")
 
-	local watcher = State.watch(function()
-		if PlayerState.wallet then
-			coinsLabel.Text = `Coins: {PlayerState.wallet.coins}`
-		end
-	end)
+weaponsButton.Activated:Connect(function()
+	tab = "Weapons"
+end)
 
-	closeButton.Activated:Once(function()
-		watcher:Disconnect()
-		menu:Destroy()
-	end)
+petsButton.Activated:Connect(function()
+	tab = "Pets"
+end)
+```
+
+Keep these expressions quick. RoGrid checks local variables, time and properties like `search.Text` before each frame. Find your UI first and keep waits and remote calls out of expressions. A yielding expression disconnects and prints a warning.
+
+## Using a UI library
+
+You can keep your existing components. Pass a function that reads the latest value, such as `function() return Round.round.timeLeft end`, to a small helper in your client code.
+
+### Vide
+
+Give Vide a source and let it disconnect when the component goes away.
+
+```luau
+local function fromRoGrid<T>(read: () -> T): () -> T
+	local source = Vide.source(read())
+	Vide.cleanup(State.on(read()):Connect(function(value) source(value) end))
+	return source
 end
-
-return { open = open }
 ```
 
-`Disconnect` also runs the watcher's cleanup function if it returned one. You can check `watcher.Connected` to see whether it's still running.
+### Fusion
 
-## Tips for good watchers
+Keep the connection in the same scope as the value.
 
-- **Don't yield.** Avoid `task.wait`, `WaitForChild`, and remote calls inside a watcher. The first run would hold up the code after `State.watch`, and later runs could overlap. Find your UI before you create the watcher, and use `task.spawn` for slow work.
-- **Keep them small.** A watcher can run often, so stick to things like setting text or showing a frame. Several small watchers are better than one that updates your whole UI.
-- **Errors stay contained.** If a watcher errors during an update, you'll see it in the output and your other watchers keep running. The broken one tries again on the next change. An error on the very first run stops the code that called `State.watch`, like any other function call.
+```luau
+local function fromRoGrid<T>(scope: Fusion.Scope, read: () -> T): Fusion.Value<T>
+	local value = scope:Value(read())
+	table.insert(scope, State.on(read()):Connect(function(nextValue)
+		value:set(nextValue)
+	end))
+	return value
+end
+```
 
-## Next steps
+### React Lua
 
-- **[State scopes](/state/scopes/):** Choose between global, player, and dict state, and control who sees it.
-- **[Typed remotes](/networking/remotes/):** Send one-time messages, like announcements, instead of values that stay around.
+Read again when the effect starts so a change between rendering and connecting reaches the component. Return a cleanup function to disconnect on unmount.
+
+```luau
+local function useRoGrid<T>(read: () -> T, deps: { unknown }?): T
+	local value, setValue = React.useState(read())
+	React.useEffect(function()
+		setValue(read())
+		local connection = State.on(read()):Connect(function(nextValue)
+			setValue(nextValue)
+		end)
+		return function() connection:Disconnect() end
+	end, deps or {})
+	return value
+end
+```

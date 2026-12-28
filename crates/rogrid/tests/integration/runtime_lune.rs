@@ -31,7 +31,7 @@ fn run_lune_script(project_root: &Path, script_body: &str) {
         "local Harness = require(\"./_harness\")\n\
          local outDir = require(\"@lune/process\").args[1]\n\
          local world = Harness.new(outDir)\n\n\
-         {script_body}\n"
+         {script_body}\nprint(\"ROGRID_TEST_COMPLETE\")\n"
     );
     write_file(&script_path, &full_script);
 
@@ -44,7 +44,9 @@ fn run_lune_script(project_root: &Path, script_body: &str) {
         .expect("failed to execute `lune`");
 
     assert!(
-        output.status.success(),
+        // Lune exits successfully if the main coroutine yields forever.
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("ROGRID_TEST_COMPLETE"),
         "Lune runtime test failed (exit {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
@@ -160,8 +162,8 @@ local alice, aliceClient = world.addPlayer("Alice", nil)
 local bob, bobClient = world.addPlayer("Bob", nil)
 
 local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
-aliceClient.require(clientBoot)
-bobClient.require(clientBoot)
+aliceClient.boot(clientBoot)
+bobClient.boot(clientBoot)
 
 local aliceShop = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
 local serverShop = world.server.require(world.services.ServerScriptService.RoGrid.Shop)
@@ -287,7 +289,7 @@ return {
 	plots = plots,
 	secretDict = secretDict,
 	grantItem = function(player: Player, item: string)
-		Rewards.grant(wallet.edit(player).items, item)
+		Rewards.grant(wallet[player].items, item)
 	end,
 }
 "#,
@@ -314,8 +316,8 @@ local alice, aliceClient = world.addPlayer("Alice", redTeam)
 local bob, bobClient = world.addPlayer("Bob", blueTeam)
 
 local stateClientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
-aliceClient.require(stateClientBoot)
-bobClient.require(stateClientBoot)
+aliceClient.boot(stateClientBoot)
+bobClient.boot(stateClientBoot)
 
 local serverGame = world.server.require(world.services.ServerScriptService.RoGrid.GameState)
 local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
@@ -347,19 +349,17 @@ assert(table.isfrozen(aliceState.match), "client state tables must be frozen")
 assert(aliceState.wallet.coins == 100 and bobState.wallet.coins == 100)
 assert(aliceState.intel == nil and bobState.intel == nil, "private global hidden initially")
 
--- 1. Reads return frozen real tables; writing outside `.edit()` throws loudly.
-local frozenWallet = serverGame.wallet.get(alice)
-assert(table.isfrozen(frozenWallet), "server .get() must return a frozen table")
-local okBadMut = pcall(function()
-	(frozenWallet :: any).coins = 999
-end)
-assert(not okBadMut, "mutating a frozen .get() table must fail loudly")
+local State = world.server.require(world.services.ServerScriptService.RoGrid._StateServer)
+assert(getmetatable(serverGame.match) == nil and getmetatable(serverGame.wallet[alice]) == nil)
+assert(getmetatable(serverGame.plots) == nil and getmetatable(serverGame.wallet[alice].items) == nil)
+assert(not pcall(function() aliceState.wallet.coins = 0 end))
+assert(not pcall(function() table.insert(aliceState.wallet.items, "oops") end))
 
 -- Private player state mutation & cross-module helper `table.insert` only updates that player.
-local draft = serverGame.wallet.edit(alice)
+local draft = serverGame.wallet[alice]
 draft.coins -= 25
 serverGame.grantItem(alice, "Sword")
-serverGame.match.edit().round = 2
+serverGame.match.round = 2
 world.stepHeartbeat()
 
 -- Incremental edit still sends minimal OP_EDIT (3) with only changed fields (e.g. `round` only on `match`).
@@ -378,97 +378,93 @@ assert(#aliceState.wallet.items == 1 and aliceState.wallet.items[1] == "Sword")
 assert(bobState.wallet.coins == 100)
 assert(aliceState.match.round == 2 and bobState.match.round == 2)
 
--- Stale draft held past Heartbeat is frozen and rejects further writes loudly!
-assert(table.isfrozen(draft), "draft must freeze after Heartbeat flush")
-local okStaleMut = pcall(function()
-	draft.coins = 1
-end)
-assert(not okStaleMut, "mutating a stale draft after Heartbeat must fail loudly")
-
--- `.set()` clones and freezes its own copy: caller's table stays mutable before and after Heartbeat,
--- and `.get()` is immediately frozen even before Heartbeat.
+-- References retained by other modules stay live across frames.
+draft.coins = 1
+world.stepHeartbeat()
+assert(aliceState.wallet.coins == 1)
 local callerItems = { "Shield" }
 local callerData = { coins = 80, items = callerItems }
-serverGame.wallet.set(alice, callerData)
-assert(table.isfrozen(serverGame.wallet.get(alice)), ".get() must be frozen immediately after .set()")
-assert(table.isfrozen(serverGame.wallet.get(alice).items), "nested tables in .get() must be frozen immediately")
-callerData.coins = 999
-table.insert(callerItems, "MutatedAfterSet")
-table.insert(serverGame.wallet.edit(alice).items, "Bow")
+serverGame.wallet[alice] = callerData
+assert(serverGame.wallet[alice] == callerData)
 world.stepHeartbeat()
-assert(not table.isfrozen(callerData) and not table.isfrozen(callerItems), ".set() must never freeze caller's tables")
-callerData.coins = 1234
-assert(aliceState.wallet.coins == 80 and #aliceState.wallet.items == 2 and aliceState.wallet.items[1] == "Shield" and aliceState.wallet.items[2] == "Bow")
+local before = aliceState.wallet
+callerData.coins = 999
+world.stepHeartbeat()
+assert(before.coins == 80 and aliceState.wallet.coins == 999)
+assert(before.items == aliceState.wallet.items, "unchanged branches must share identity")
+table.insert(callerItems, "Bow")
+world.stepHeartbeat()
+assert(#aliceState.wallet.items == 2 and #before.items == 1)
 
 -- 2. Player-only show/hide + `.viewers()` + direct Team.PlayerAdded/PlayerRemoved wiring.
-assert(#serverGame.intel.viewers() == 0, "private global starts with 0 viewers")
-assert(#serverGame.match.viewers() == 2, "public global starts with all online players")
+assert(#State.viewers(serverGame.intel) == 0, "private global starts with 0 viewers")
+assert(#State.viewers(serverGame.match) == 2, "public global starts with all online players")
 
 -- Connect Roblox Team events directly to `.show` / `.hide` (zero override ambiguity!):
-serverGame.intel.show(redTeam:GetPlayers())
-local connAdd = redTeam.PlayerAdded:Connect(serverGame.intel.show)
-local connRem = redTeam.PlayerRemoved:Connect(serverGame.intel.hide)
+State.show(serverGame.intel, redTeam:GetPlayers())
+local connAdd = redTeam.PlayerAdded:Connect(function(p) State.show(serverGame.intel, p) end)
+local connRem = redTeam.PlayerRemoved:Connect(function(p) State.hide(serverGame.intel, p) end)
 world.stepHeartbeat()
 assert(aliceState.intel ~= nil and aliceState.intel.code == "red-secret")
 assert(bobState.intel == nil)
-local intelViewers = serverGame.intel.viewers()
+local intelViewers = State.viewers(serverGame.intel)
 assert(table.isfrozen(intelViewers) and #intelViewers == 1 and intelViewers[1] == alice)
 
--- Bob joins Red -> automatically receives intel via Team.PlayerAdded:Connect(intel.show).
+-- Bob joins Red -> automatically receives intel via Team.PlayerAdded.
 world.setPlayerTeam(bob, redTeam)
 world.stepHeartbeat()
 assert(bobState.intel ~= nil and bobState.intel.code == "red-secret")
-assert(#serverGame.intel.viewers() == 2)
+assert(#State.viewers(serverGame.intel) == 2)
 
--- Alice leaves Red -> automatically loses intel via Team.PlayerRemoved:Connect(intel.hide).
+-- Alice leaves Red -> automatically loses intel via Team.PlayerRemoved.
 world.setPlayerTeam(alice, blueTeam)
 world.stepHeartbeat()
 assert(aliceState.intel == nil)
-assert(#serverGame.intel.viewers() == 1 and serverGame.intel.viewers()[1] == bob)
+assert(#State.viewers(serverGame.intel) == 1 and State.viewers(serverGame.intel)[1] == bob)
 
 -- Hide always removes; show always adds (last call wins, no order surprises).
 connAdd:Disconnect()
 connRem:Disconnect()
-serverGame.intel.hide(bob)
-serverGame.intel.show(alice)
+State.hide(serverGame.intel, bob)
+State.show(serverGame.intel, alice)
 world.stepHeartbeat()
 assert(bobState.intel == nil and aliceState.intel ~= nil)
-assert(#serverGame.intel.viewers() == 1 and serverGame.intel.viewers()[1] == alice)
+assert(#State.viewers(serverGame.intel) == 1 and State.viewers(serverGame.intel)[1] == alice)
 
 -- Public global `.hide()` removes from `.viewers()` and `.show()` restores.
-serverGame.match.hide(bob)
+State.hide(serverGame.match, bob)
 world.stepHeartbeat()
 assert(bobState.match == nil)
-assert(#serverGame.match.viewers() == 1 and serverGame.match.viewers()[1] == alice)
-serverGame.match.show(bob)
+assert(#State.viewers(serverGame.match) == 1 and State.viewers(serverGame.match)[1] == alice)
+State.show(serverGame.match, bob)
 world.stepHeartbeat()
 assert(bobState.match ~= nil and bobState.match.round == 2)
-assert(#serverGame.match.viewers() == 2)
+assert(#State.viewers(serverGame.match) == 2)
 
 -- Passing a Team directly to `.show()` now fails loudly.
 local okTeamTarget = pcall(function()
-	(serverGame.intel.show :: any)(redTeam)
+	State.show(serverGame.intel, redTeam)
 end)
 assert(not okTeamTarget, "Team is no longer a valid ViewerTarget")
 
 -- Dict `.viewers(key)` returns `{}` for missing keys, allowed players for private, non-hidden for public.
-assert(#serverGame.plots.viewers("missing") == 0)
-serverGame.secretDict.set("k1", { note = "alice-only" })
-serverGame.secretDict.show("k1", { alice })
+assert(#State.viewers(serverGame.plots, "missing") == 0)
+serverGame.secretDict["k1"] = { note = "alice-only" }
+State.show(serverGame.secretDict, "k1", { alice })
 world.stepHeartbeat()
 assert(aliceState.secretDict["k1"] ~= nil and aliceState.secretDict["k1"].note == "alice-only")
-assert(#serverGame.secretDict.viewers("k1") == 1 and serverGame.secretDict.viewers("k1")[1] == alice)
+assert(#State.viewers(serverGame.secretDict, "k1") == 1 and State.viewers(serverGame.secretDict, "k1")[1] == alice)
 
--- 3. Dict create, `pairs(dict.all())`, per-key hide, edit, same-frame remove+set ACL reset, and delete.
-serverGame.plots.set("p1", { owner = "Alice", level = 1 })
-serverGame.plots.edit("p1").level = 2
-serverGame.plots.hide("p1", bob)
+-- 3. Dict create, `pairs(plots)`, per-key hide, edit, same-frame remove+set ACL reset, and delete.
+serverGame.plots["p1"] = { owner = "Alice", level = 1 }
+serverGame.plots["p1"].level = 2
+State.hide(serverGame.plots, "p1", bob)
 local seenPlotCount = 0
-for k, v in pairs(serverGame.plots.all()) do
+for k, v in pairs(serverGame.plots) do
 	assert(k == "p1" and v.level == 2)
 	seenPlotCount += 1
 end
-assert(seenPlotCount == 1, "pairs(dict.all()) must iterate natively")
+assert(seenPlotCount == 1, "pairs(plots) must iterate natively")
 world.stepHeartbeat()
 
 assert(aliceState.plots["p1"] ~= nil and aliceState.plots["p1"].owner == "Alice" and aliceState.plots["p1"].level == 2)
@@ -476,59 +472,60 @@ assert(bobState.plots["p1"] == nil, "hidden dict key must not replicate to Bob")
 
 -- Same-frame remove + set on private dict must NOT leak access to previous viewers,
 -- even when the replacement value is deeply equal to the removed value!
-serverGame.secretDict.set("k2", { note = "old-secret" })
-serverGame.secretDict.show("k2", alice)
+serverGame.secretDict["k2"] = { note = "old-secret" }
+State.show(serverGame.secretDict, "k2", alice)
 world.stepHeartbeat()
 assert(aliceState.secretDict["k2"] ~= nil and aliceState.secretDict["k2"].note == "old-secret")
 
-serverGame.secretDict.remove("k2")
-serverGame.secretDict.set("k2", { note = "old-secret" })
+serverGame.secretDict["k2"] = nil
+serverGame.secretDict["k2"] = { note = "old-secret" }
 world.stepHeartbeat()
 assert(aliceState.secretDict["k2"] == nil, "same-frame remove+equal-set must revoke previous viewers")
 
 -- Same-frame clear + equal-set on private dict must also revoke previous viewers!
-serverGame.secretDict.set("k3", { note = "clear-secret" })
-serverGame.secretDict.show("k3", alice)
+serverGame.secretDict["k3"] = { note = "clear-secret" }
+State.show(serverGame.secretDict, "k3", alice)
 world.stepHeartbeat()
 assert(aliceState.secretDict["k3"] ~= nil and aliceState.secretDict["k3"].note == "clear-secret")
 
-serverGame.secretDict.clear()
-serverGame.secretDict.set("k3", { note = "clear-secret" })
+table.clear(serverGame.secretDict)
+serverGame.secretDict["k3"] = { note = "clear-secret" }
 world.stepHeartbeat()
 assert(aliceState.secretDict["k3"] == nil, "same-frame clear+equal-set must revoke previous viewers")
 
 -- Same-frame remove + equal-set on public dict must clear old hide overrides!
-serverGame.plots.set("p2", { owner = "Alice", level = 1 })
-serverGame.plots.hide("p2", bob)
+serverGame.plots["p2"] = { owner = "Alice", level = 1 }
+State.hide(serverGame.plots, "p2", bob)
 world.stepHeartbeat()
 assert(bobState.plots["p2"] == nil)
 
-serverGame.plots.remove("p2")
-serverGame.plots.set("p2", { owner = "Alice", level = 1 })
+serverGame.plots["p2"] = nil
+serverGame.plots["p2"] = { owner = "Alice", level = 1 }
 world.stepHeartbeat()
 assert(bobState.plots["p2"] ~= nil and bobState.plots["p2"].owner == "Alice", "same-frame remove+equal-set must clear old hides on public dict")
 
-serverGame.plots.remove("p1")
+serverGame.plots["p1"] = nil
 world.stepHeartbeat()
 assert(aliceState.plots["p1"] == nil)
 
 -- 4. PlayerRemoving keeps server row alive synchronously for DataStore save hooks,
 --    clears it on deferred flush, ignores late writes for departed players,
 --    and removes leaving player from other clients' public state.
-serverGame.badges.edit(bob).stars = 7
+serverGame.badges[bob].stars = 7
 world.stepHeartbeat()
 assert(aliceState.badges[bob] ~= nil and aliceState.badges[bob].stars == 7)
 
 world.removePlayer(bob)
-assert(serverGame.wallet.get(bob) ~= nil and serverGame.wallet.get(bob).coins == 100, "wallet must remain readable during synchronous PlayerRemoving")
+assert(serverGame.wallet[bob] ~= nil and serverGame.wallet[bob].coins == 100, "wallet must remain readable during synchronous PlayerRemoving")
 assert(aliceState.badges[bob] == nil, "client removes leaving player from public player state")
 
 world.flushDeferred()
-assert(serverGame.wallet.get(bob) == nil, "wallet cleared after deferred cleanup")
+assert(serverGame.wallet[bob] == nil, "wallet cleared after deferred cleanup")
 
 -- Late write to departed player must be ignored (no memory leak).
-serverGame.wallet.set(bob, { coins = 999, items = {} })
-assert(serverGame.wallet.get(bob) == nil, "departed player write must not leak a row")
+serverGame.wallet[bob] = { coins = 999, items = {} }
+world.stepHeartbeat()
+assert(serverGame.wallet[bob] == nil, "departed player write must not leak a row")
 "#,
     );
 }
@@ -554,10 +551,10 @@ local Hud = require("@net/client/Hud")
 local wallet = State.player({ coins = 100 })
 
 local buy = Net.remote(function(player: Player, cost: number): boolean
-	if wallet.get(player).coins < cost then
+	if wallet[player].coins < cost then
 		return false
 	end
-	wallet.edit(player).coins -= cost
+	wallet[player].coins -= cost
 	Hud.onBought.fire(player, cost)
 	return true
 end)
@@ -615,7 +612,7 @@ world.server.require(world.services.ServerScriptService.RoGrid:WaitForChild("_Bo
 local alice, aliceClient = world.addPlayer("Alice", nil)
 
 -- Single unified client boot starts State sync and connects S->C remotes.
-aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
+aliceClient.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
 
 local aliceShop = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
 local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Shop)
@@ -624,206 +621,17 @@ local aliceHud = aliceClient.require(world.services.StarterPlayer.StarterPlayerS
 world.stepHeartbeat()
 assert(aliceState.wallet.coins == 100)
 
-local ok = aliceShop.buy(40)
-assert(ok == true)
+local ok
+world.failNextFireClient(alice)
+assert(coroutine.resume(coroutine.create(function() ok = aliceShop.buy(40) end)))
+world.stepHeartbeat()
+assert(ok == nil and #aliceHud.receipts == 0, "queued replies wait for recovery")
+world.stepHeartbeat()
+assert(ok == true and aliceState.wallet.coins == 60)
 assert(#aliceHud.receipts == 1 and aliceHud.receipts[1] == 40)
 
 world.stepHeartbeat()
 assert(aliceState.wallet.coins == 60)
-"#,
-    );
-}
-
-#[test]
-fn lune_executes_state_watch_atomic_batches_cleanup_disconnect_and_isolation() {
-    if !require_lune() {
-        return;
-    }
-
-    let dir = TempDir::new("lune-state-watch");
-    write_file(
-        &dir.path().join("rogrid.toml"),
-        "[project]\nname = \"lune-watch\"\n",
-    );
-    write_file(
-        &dir.path().join("src/server/GameState.luau"),
-        r#"--!strict
-local State = require("@rogrid/state")
-
-local match = State.global({ round = 1 })
-local wallet = State.player({ coins = 100 })
-local badges = State.player({ stars = 0 }, { public = true })
-
-return {
-	match = match,
-	wallet = wallet,
-	badges = badges,
-}
-"#,
-    );
-
-    let out = compile(&CompileOptions {
-        root_dir: dir.path().to_path_buf(),
-        out_dir: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
-
-    run_lune_script(
-        dir.path(),
-        r#"
-world.server.require(world.services.ServerScriptService.RoGrid:WaitForChild("_Boot"))
-
-local alice, aliceClient = world.addPlayer("Alice", nil)
-local bob, bobClient = world.addPlayer("Bob", nil)
-
-aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
-bobClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot"))
-
-local serverGame = world.server.require(world.services.ServerScriptService.RoGrid.GameState)
-local aliceRuntime = aliceClient.require(world.services.ReplicatedStorage.RoGrid._StateClient)
-local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.GameState)
-
--- 1. Client state module proxy is read-only.
-local okWrite = pcall(function()
-	aliceState.match = { round = 999 }
-end)
-assert(not okWrite, "client state must reject direct writes")
-
--- 2. Single watcher reading both `match` and `wallet` runs immediately (before sync)
---    and tracks conditional dependencies cleanly.
-local hudRuns = 0
-local cleanups = 0
-local lastText = ""
-
-local hudConn = aliceRuntime.watch(function()
-	hudRuns += 1
-	if aliceState.match and aliceState.wallet then
-		lastText = "R" .. tostring(aliceState.match.round) .. ":" .. tostring(aliceState.wallet.coins)
-	else
-		lastText = "loading"
-	end
-	return function()
-		cleanups += 1
-	end
-end)
-
-assert(hudConn.Connected == true)
-assert(hudRuns == 1 and lastText == "loading" and cleanups == 0)
-
--- Initial Heartbeat delivers both `match` and `wallet` in one batch -> runs ONCE atomically!
-world.stepHeartbeat()
-assert(hudRuns == 2, "expected single atomic run on initial batch, got " .. tostring(hudRuns))
-assert(cleanups == 1, "expected cleanup before re-run")
-assert(lastText == "R1:100")
-
--- Mutate BOTH `match` and `wallet` in the same Heartbeat -> still runs ONCE with both new values!
-serverGame.match.edit().round = 2
-serverGame.wallet.edit(alice).coins = 250
-world.stepHeartbeat()
-assert(hudRuns == 3, "expected single atomic run on multi-store batch, got " .. tostring(hudRuns))
-assert(lastText == "R2:250")
-
--- Mutate an UNRELATED store (`badges`) -> `hudConn` must NOT re-run!
-serverGame.badges.edit(bob).stars = 5
-world.stepHeartbeat()
-assert(hudRuns == 3, "unrelated store update must not re-run watcher")
-
--- 3. Public player store watcher updates immediately when a player leaves.
-local badgeCount = 0
-local badgeConn = aliceRuntime.watch(function()
-	badgeCount = 0
-	if aliceState.badges then
-		for _ in aliceState.badges do
-			badgeCount += 1
-		end
-	end
-end)
-assert(badgeCount == 2)
-
-world.removePlayer(bob)
-assert(badgeCount == 1, "PlayerRemoving must notify watchers of public player stores")
-badgeConn:Disconnect()
-
--- 4. Fault isolation & recovery: a buggy watcher logs an error without stopping sibling
---    watchers, keeps its tracked stores intact, and recovers on subsequent updates.
-local shouldFail = false
-local recoveredCoins = 0
-local brokenConn = aliceRuntime.watch(function()
-	if shouldFail then
-		error("boom before reading state")
-	end
-	if aliceState.wallet then
-		recoveredCoins = aliceState.wallet.coins
-	end
-end)
-
-shouldFail = true
-serverGame.wallet.edit(alice).coins = 300
-world.stepHeartbeat()
-assert(#world.spawnedErrors == 1, "expected broken watcher error to be reported")
-assert(brokenConn.Connected == true)
-assert(hudRuns == 4 and lastText == "R2:300", "sibling watcher must still update after another watcher errors")
-
-shouldFail = false
-serverGame.wallet.edit(alice).coins = 350
-world.stepHeartbeat()
-assert(recoveredCoins == 350, "watcher must keep subscriptions and recover after a transient error")
-assert(hudRuns == 5 and lastText == "R2:350")
-brokenConn:Disconnect()
-
--- 5. Yielding watcher must NOT block sibling watchers, and stale cleanups returned
---    after a superseded yield are immediately disposed.
-local shouldYield = false
-local yieldedThread: thread? = nil
-local staleCleanupCount = 0
-local siblingCoins = 0
-local yieldConn = aliceRuntime.watch(function()
-	if aliceState.wallet then
-		local _ = aliceState.wallet.coins
-	end
-	if shouldYield then
-		shouldYield = false
-		yieldedThread = coroutine.running()
-		coroutine.yield()
-		return function()
-			staleCleanupCount += 1
-		end
-	end
-	return nil
-end)
-local siblingConn = aliceRuntime.watch(function()
-	if aliceState.wallet then
-		siblingCoins = aliceState.wallet.coins
-	end
-end)
-
-shouldYield = true
-serverGame.wallet.edit(alice).coins = 400
-world.stepHeartbeat()
-assert(yieldedThread ~= nil, "expected yielding watcher to suspend")
-assert(siblingCoins == 400, "yielding watcher must not block sibling watcher")
-assert(hudRuns == 6 and lastText == "R2:400", "hud watcher must not be blocked by yielding watcher")
-
--- A newer update supersedes the suspended run; resuming the old thread must dispose its stale cleanup immediately.
-serverGame.wallet.edit(alice).coins = 450
-world.stepHeartbeat()
-assert(siblingCoins == 450)
-local okResume, resumeErr = coroutine.resume(yieldedThread :: thread)
-assert(okResume, tostring(resumeErr))
-assert(staleCleanupCount == 1, "superseded yielding watcher's stale cleanup must run immediately")
-yieldConn:Disconnect()
-siblingConn:Disconnect()
-
--- 6. Disconnect runs final cleanup, flips Connected = false, and stops future runs.
-hudConn:Disconnect()
-assert(hudConn.Connected == false)
-assert(cleanups == 7, "Disconnect must run final cleanup")
-
-serverGame.wallet.edit(alice).coins = 999
-world.stepHeartbeat()
-assert(hudRuns == 7, "disconnected watcher must never re-run")
 "#,
     );
 }
@@ -851,7 +659,7 @@ end
 local ran = false
 
 -- Simulates a typo like `check = Checks.isAdmim` that evaluates to `nil` at runtime.
-local nuke = Net.remote({ check = Checks.isAdmim :: any }, function(_player: Player)
+local nuke = Net.remote({ check = Checks.isAdmim }, function(_player: Player)
 	ran = true
 end)
 
@@ -875,7 +683,7 @@ end
 local ran = false
 
 -- Simulates a trailing nil in a check list (`{ isAlive, Checks.isAdmim }`) that Luau shrinks to 1 element.
-local nukeList = Net.remote({ check = { isAlive, Checks.isAdmim :: any } }, function(_player: Player)
+local nukeList = Net.remote({ check = { isAlive, Checks.isAdmim } }, function(_player: Player)
 	ran = true
 end)
 
@@ -966,8 +774,8 @@ return {
         r#"--!strict
 local Trace = require("@shared/Trace")
 local Game = require("./Game")
-Trace.push("main:root:round=" .. tostring(Game.match.get().round))
-Game.match.edit().round = 2
+Trace.push("main:root:round=" .. tostring(Game.match.round))
+Game.match.round = 2
 "#,
     );
     write_file(
@@ -994,7 +802,7 @@ error("isolated alpha boom")
         r#"--!strict
 local Trace = require("@shared/Trace")
 local Game = require("@server/Game")
-Trace.push("main:arena:round=" .. tostring(Game.match.get().round))
+Trace.push("main:arena:round=" .. tostring(Game.match.round))
 "#,
     );
     write_file(
@@ -1139,7 +947,7 @@ return {
         dir.path(),
         r#"
 local StateRuntime = world.server.require(world.services.ServerScriptService.RoGrid._StateServer)
-StateRuntime._rogridStartServer()
+StateRuntime._rogridStartServer(0)
 
 local redTeam = world.makeTeam("Red")
 local blueTeam = world.makeTeam("Blue")
@@ -1151,9 +959,9 @@ StateRuntime._rogridRegister("@state/server/Economy:secret", economyServer.secre
 StateRuntime._rogridRegister("@state/server/Economy:teamIntel", economyServer.teamIntel)
 
 local alice, aliceClient = world.addPlayer("Alice", redTeam)
-economyServer.teamIntel.show(alice)
+StateRuntime.show(economyServer.teamIntel, alice)
 local stateClientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
-aliceClient.require(stateClientBoot)
+aliceClient.boot(stateClientBoot)
 
 local aliceEconomy = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Economy)
 local aliceQuests = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Quests)
@@ -1167,17 +975,17 @@ assert(aliceQuests.board == nil and aliceQuests.progress == nil)
 
 -- Same frame: mutate Economy, hide secret & teamIntel from Alice,
 -- load & register late Quests module, AND join a brand-new player Bob.
-economyServer.wallet.edit(alice).coins = 500
-economyServer.secret.hide(alice)
-economyServer.teamIntel.hide(alice)
+economyServer.wallet[alice].coins = 500
+StateRuntime.hide(economyServer.secret, alice)
+StateRuntime.hide(economyServer.teamIntel, alice)
 
 local questsServer = world.server.require(world.services.ServerScriptService.RoGrid.Quests)
 StateRuntime._rogridRegister("@state/server/Quests:board", questsServer.board)
 StateRuntime._rogridRegister("@state/server/Quests:progress", questsServer.progress)
-questsServer.progress.edit(alice).done = 3
+questsServer.progress[alice].done = 3
 
 local bob, bobClient = world.addPlayer("Bob", blueTeam)
-bobClient.require(stateClientBoot)
+bobClient.boot(stateClientBoot)
 local bobEconomy = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Economy)
 local bobQuests = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Quests)
 
@@ -1201,8 +1009,7 @@ assert(bobQuests.progress ~= nil and bobQuests.progress.done == 0)
 }
 
 #[test]
-fn lune_state_handles_lifo_player_added_frozen_same_frame_get_nested_freeze_and_fireclient_recovery()
- {
+fn lune_state_handles_lifo_player_added_held_references_and_fireclient_recovery() {
     let dir = TempDir::new("lune-state-hardening");
     write_file(
         &dir.path().join("rogrid.toml"),
@@ -1237,7 +1044,7 @@ local Wallet = require("./Wallet")
 -- Registered AFTER _rogridStartServer: under real Roblox LIFO firing order, this
 -- callback runs BEFORE RoGrid's own PlayerAdded listener!
 Players.PlayerAdded:Connect(function(player: Player)
-	Wallet.wallet.edit(player).coins += 40
+	Wallet.wallet[player].coins += 40
 end)
 "#,
     );
@@ -1261,44 +1068,27 @@ local walletServer = world.server.require(world.services.ServerScriptService.RoG
 local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
 
 -- 1. LIFO PlayerAdded: user listener in server/main.luau runs BEFORE RoGrid's listener
---    and calls `wallet.edit(player).coins += 40` -> must lazy-init to 10 + 40 = 50 without crashing!
+--    and calls `wallet[player].coins += 40` -> must lazy-init to 10 + 40 = 50 without crashing!
 local alice, aliceClient = world.addPlayer("Alice", nil)
-assert(walletServer.wallet.get(alice).coins == 50, "LIFO PlayerAdded edit must work via lazy init")
+assert(walletServer.wallet[alice].coins == 50, "LIFO PlayerAdded edit must work via lazy init")
 
--- 2. Same-frame `.get()` after `.edit()` returns BOTH the fresh value AND a frozen table.
-walletServer.wallet.edit(alice).coins = 75
-local sameFrameSnap = walletServer.wallet.get(alice)
-assert(sameFrameSnap.coins == 75, "same-frame .get() must reflect latest .edit()")
-local mutateSnapOk = pcall(function()
-	(sameFrameSnap :: any).coins = 999
-end)
-assert(not mutateSnapOk, "same-frame .get() snapshot must be strictly frozen")
-
-local allSnap = walletServer.wallet.all()
-local mutateAllOk = pcall(function()
-	(allSnap[alice] :: any).coins = 999
-end)
-assert(not mutateAllOk, "same-frame .all() snapshot must also freeze edited rows")
-
--- 3. Inserting a shallow-frozen table with mutable nested table must deeply freeze on commit.
-local inner = { tag = "v2" }
-local shallow = table.freeze({ level = 2, nested = inner })
-walletServer.wallet.edit(alice).meta = shallow
+local held = walletServer.wallet[alice]
+held.coins = 75
+local inner = { tag = "v1" }
+held.meta = table.freeze({ level = 2, nested = inner })
 world.stepHeartbeat()
-local mutateNestedOk = pcall(function()
-	inner.tag = "mutated"
-end)
-assert(not mutateNestedOk, "nested tables inside a shallow-frozen table must be deeply frozen on commit")
+inner.tag = "v2"
+assert(walletServer.wallet[alice] == held)
 
 -- 4. Simulated FireClient failure must automatically recover on the next Heartbeat.
-aliceClient.require(clientBoot)
+aliceClient.boot(clientBoot)
 local aliceWallet = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Wallet)
 world.stepHeartbeat()
 assert(aliceWallet.wallet ~= nil and aliceWallet.wallet.coins == 75 and aliceWallet.wallet.meta.nested.tag == "v2")
 
 -- Fail the next FireClient delivery to Alice while mutating `coins`.
 world.failNextFireClient(alice)
-walletServer.wallet.edit(alice).coins = 123
+walletServer.wallet[alice].coins = 123
 world.stepHeartbeat()
 assert(aliceWallet.wallet.coins == 75, "failed FireClient should not have delivered 123 yet")
 
@@ -1362,7 +1152,7 @@ local function allowPositive(_player: Player, price: number): boolean
 end
 
 local buy = Net.remote({ check = allowPositive }, function(player: Player, price: number): boolean
-	local w = wallet.edit(player)
+	local w = wallet[player]
 	if w.coins < price then
 		return false
 	end
@@ -1376,7 +1166,7 @@ local buy = Net.remote({ check = allowPositive }, function(player: Player, price
 end)
 
 local pingCoins = Net.remote(function(player: Player): number
-	return wallet.get(player).coins
+	return wallet[player].coins
 end)
 
 local multiNil = Net.remote(function(_player: Player): (string?, string, number?)
@@ -1384,7 +1174,7 @@ local multiNil = Net.remote(function(_player: Player): (string?, string, number?
 end)
 
 local editThenThrow = Net.remote(function(player: Player): boolean
-	wallet.edit(player).coins -= 7
+	wallet[player].coins -= 7
 	error("intentional server boom")
 end)
 
@@ -1417,7 +1207,7 @@ local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:Wait
 
 -- 1. Frame-1 startup RPC: Alice boots and immediately calls `Shop.buy(10)` BEFORE any Heartbeat.
 local alice, aliceClient = world.addPlayer("Alice", nil)
-aliceClient.require(clientBoot)
+aliceClient.boot(clientBoot)
 local aliceShopNet = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
 local aliceShopState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Shop)
 local aliceHud = aliceClient.require(world.services.StarterPlayer.StarterPlayerScripts.RoGrid.Hud)
@@ -1455,15 +1245,21 @@ local immediateCoins = aliceShopNet.pingCoins()
 assert(immediateCoins == 90, "fast-path read-only RPC must return immediately")
 
 -- 3. Multiple return values with interior & trailing nils are preserved accurately.
-local r1, r2, r3 = aliceShopNet.multiNil()
+local r1, r2, r3
+local multi = coroutine.create(function() r1, r2, r3 = aliceShopNet.multiNil() end)
+assert(coroutine.resume(multi))
+assert(coroutine.status(multi) == "suspended", "second call shares the frame's causal flush")
+world.stepHeartbeat()
+assert(coroutine.status(multi) == "dead")
 assert(r1 == nil and r2 == "ok" and r3 == nil, "nil-preserving multi-return failed")
 
 -- 4. Validation failure & failed check deliver clean client errors (never hang).
 local badArgOk, badArgErr = pcall(function()
-	(aliceShopNet.buy :: any)("not-a-number")
+	aliceShopNet.buy("not-a-number")
 end)
 assert(not badArgOk and string.find(tostring(badArgErr), "invalid arguments", 1, true) ~= nil, "expected validation error, got: " .. tostring(badArgErr))
 
+world.stepHeartbeat()
 local badCheckOk, badCheckErr = pcall(function()
 	aliceShopNet.buy(-5)
 end)
@@ -1525,7 +1321,7 @@ local serverBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot
 world.server.require(serverBoot)
 local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
 local alice, aliceClient = world.addPlayer("Alice", nil)
-aliceClient.require(clientBoot)
+aliceClient.boot(clientBoot)
 local aliceShopNet = aliceClient.require(world.services.ReplicatedStorage.RoGrid._Net.server.Shop)
 world.stepHeartbeat()
 
@@ -1570,11 +1366,11 @@ local reqWithThrowingCheck = Net.remote({ check = throwingCheck }, function(_pla
 end)
 
 local evWithThrowingCheck = Net.remote({ check = throwingCheck }, function(_player: Player, _x: number)
-	healthy.edit().tick = 999
+	healthy.tick = 999
 end)
 
 local ping = Net.remote(function(_player: Player): number
-	return healthy.get().tick
+	return healthy.tick
 end)
 
 return {
@@ -1604,12 +1400,13 @@ world.server.require(serverBoot)
 assert(#world.spawnedErrors == 0, "server boot errored: " .. tostring(world.spawnedErrors[1]))
 
 local gameServer = world.server.require(world.services.ServerScriptService.RoGrid.Game)
+local State = world.server.require(world.services.ServerScriptService.RoGrid._StateServer)
 local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
 
 local alice, aliceClient = world.addPlayer("Alice", nil)
 local bob, bobClient = world.addPlayer("Bob", nil)
-aliceClient.require(clientBoot)
-bobClient.require(clientBoot)
+aliceClient.boot(clientBoot)
+bobClient.boot(clientBoot)
 
 local aliceState = aliceClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Game)
 local bobState = bobClient.require(world.services.ReplicatedStorage.RoGrid._State.server.Game)
@@ -1630,27 +1427,27 @@ assert(aliceState.healthy.tick == 1, "throwing event check must fail closed")
 
 -- 2. Partial bad list on `hide` must not partially mutate earlier valid players.
 local badListOk = pcall(function()
-	(gameServer.secret.hide :: any)({ alice, "not-a-player" })
+	State.hide(gameServer.secret, { alice, "not-a-player" })
 end)
 assert(not badListOk, "expected bad viewer list to error")
-gameServer.secret.edit().code = "beta"
+gameServer.secret.code = "beta"
 world.stepHeartbeat()
 assert(aliceState.secret ~= nil and aliceState.secret.code == "beta", "alice must remain visible after failed hide() call")
 
 -- 3. Failed FireClient delivery right after `hide()` must remove the hidden store on recovery!
 world.failNextFireClient(alice)
-gameServer.secret.hide(alice)
+State.hide(gameServer.secret, alice)
 world.stepHeartbeat()
 assert(aliceState.secret ~= nil and aliceState.secret.code == "beta", "failed hide delivery should not have reached alice yet")
 world.stepHeartbeat()
 assert(aliceState.secret == nil, "recovery snapshot must remove hidden global store from alice")
 assert(bobState.secret ~= nil and bobState.secret.code == "beta", "bob still sees global store")
 
--- 4. Poison pill (locked metatable table in `.edit()`) must NOT freeze other stores or RPC replies!
+-- 4. Poison pill (table with a locked metatable) must NOT freeze other stores or RPC replies!
 local locked = setmetatable({ bad = true }, { __metatable = "locked" })
-local fragileDraft: any = gameServer.fragile.edit()
+local fragileDraft = gameServer.fragile
 fragileDraft.payload = locked
-gameServer.healthy.edit().tick = 42
+gameServer.healthy.tick = 42
 
 local pingResult: number? = nil
 local pingCo = coroutine.create(function()
@@ -1662,14 +1459,792 @@ world.stepHeartbeat()
 assert(aliceState.healthy.tick == 42, "healthy store must keep replicating despite locked-metatable poison pill")
 assert(pingResult == 42, "RPC replies must still flush despite poison pill, got: " .. tostring(pingResult))
 
--- 5. Cyclic table inserted via `.edit()` must be quarantined without breaking subsequent frames.
+-- 5. A cyclic table must be quarantined without breaking subsequent frames.
 local cyc: { [string]: unknown } = {}
 cyc.self = cyc
-local fragileDraft2: any = gameServer.fragile.edit()
+local fragileDraft2 = gameServer.fragile
 fragileDraft2.payload = cyc
-gameServer.healthy.edit().tick = 43
+gameServer.healthy.tick = 43
 world.stepHeartbeat()
 assert(aliceState.healthy.tick == 43, "healthy store must replicate even if another store inserts a cyclic table")
+"#,
+    );
+}
+
+fn state_world(files: &[(&str, &str)], script: &str) {
+    if !require_lune() {
+        return;
+    }
+    let dir = TempDir::new("state-world");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname = \"state-world\"\n",
+    );
+    for (path, source) in files {
+        write_file(&dir.path().join(format!("src/{path}.luau")), source);
+    }
+    let out = compile(&CompileOptions {
+        root_dir: dir.path().to_path_buf(),
+        out_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+    run_lune_script(dir.path(), script);
+}
+
+#[test]
+fn lune_state_boot_waits_for_empty_envelope_and_survives_failed_and_yielding_modules() {
+    state_world(
+        &[
+            (
+                "server/Secrets",
+                r#"local S = require("@rogrid/state")
+return { code = S.global({secret = 42}, {public = false}) }"#,
+            ),
+            (
+                "server/Broken",
+                r#"local S = require("@rogrid/state")
+error("broken module")
+return { broken = S.global({value = 1}) }"#,
+            ),
+            (
+                "server/Slow",
+                r#"local S = require("@rogrid/state")
+coroutine.yield()
+return { slow = S.global({value = 2}) }"#,
+            ),
+            ("client/Log", "return {}"),
+            (
+                "client/main",
+                r#"local log = require("./Log")
+local Secrets = require("@state/server/Secrets")
+assert(Secrets.code == nil)
+log.started = true"#,
+            ),
+            (
+                "preload/main",
+                r#"game:GetService("Players").LocalPlayer.Name = "Preloaded""#,
+            ),
+        ],
+        r#"
+local server = world.services.ServerScriptService.RoGrid
+world.server.require(server._Boot)
+local alice, client = world.addPlayer("Alice")
+local ui = world.services.StarterPlayer.StarterPlayerScripts.RoGrid
+client.boot(world.services.ReplicatedFirst.RoGrid._Boot)
+assert(alice.Name == "Preloaded")
+local log = client.require(ui.Log)
+local boot = client.boot(ui._Boot)
+local received = 0
+world.services.ReplicatedStorage.RoGridRemotes.RoGridState:_clientSignalFor(alice):Connect(function(batch, initial)
+	assert(initial and #batch == 0)
+	received += 1
+end)
+world.stepHeartbeat()
+assert(not log.started and coroutine.status(boot) == "suspended" and received == 0)
+assert(#world.warnings == 1 and string.find(world.warnings[1], "broken module", 1, true))
+world.runNextTimeout()
+assert(not log.started and coroutine.status(boot) == "suspended", "client must wait through server fallback")
+world.stepHeartbeat()
+assert(log.started and received == 1 and coroutine.status(boot) == "dead")
+world.runNextTimeout()
+assert(#world.warnings == 2, "client timed out before fallback snapshot")
+assert(string.find(world.warnings[2], "timed out", 1, true))
+assert(#world.spawnedErrors == 0, tostring(world.spawnedErrors[1]))
+"#,
+    );
+    state_world(
+        &[
+            (
+                "server/Secret",
+                r#"local S = require("@rogrid/state")
+return { secret = S.player(nil :: number?) }"#,
+            ),
+            (
+                "client/main",
+                r#"game:GetService("Players").LocalPlayer.Name = "Ready""#,
+            ),
+        ],
+        r#"
+world.server.require(world.services.ServerScriptService.RoGrid._Boot)
+local player, client = world.addPlayer("Waiting")
+client.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid._Boot)
+assert(player.Name == "Waiting")
+world.stepHeartbeat()
+assert(player.Name == "Ready" and #world.warnings == 0)
+"#,
+    );
+    state_world(
+        &[(
+            "client/main",
+            r#"local State = require("@rogrid/state")
+local player = game:GetService("Players").LocalPlayer
+local status = "Ready"
+player.Name = State.live(status)"#,
+        )],
+        r#"
+local player, client = world.addPlayer("Waiting")
+client.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid._Boot)
+assert(player.Name == "Ready" and #world.spawnedErrors == 0)
+"#,
+    );
+}
+
+#[test]
+fn lune_reactive_lifetimes_live_rows_waiters_errors_and_server_cascades() {
+    state_world(
+        &[
+            (
+                "server/Game",
+                r#"local S = require("@rogrid/state")
+local round = S.global({status = "Lobby", time = 3, derived = 0})
+local plots = S.dict({} :: {[string]: {level: number}}, {public = true})
+local saves = S.player(nil :: {coins: number}?)
+local stats = {}
+plots.A = {level = 1}
+S.on(round.time):Connect(function(value) round.derived = value * 2 end)
+S.added(saves):Connect(function(p, data)
+	local coins = Instance.new("IntValue")
+	coins.Value = S.live(data.coins)
+	stats[p] = coins
+end)
+S.removed(saves):Connect(function(p, last)
+	stats[p]:Destroy()
+	stats[p] = nil
+	stats.last = last.coins
+end)
+return {round = round, plots = plots, saves = saves, stats = stats}"#,
+            ),
+            ("client/Log", "return {}"),
+            (
+                "client/main",
+                r#"local S = require("@rogrid/state")
+local Game = require("@state/server/Game")
+local log = require("./Log")
+log.first = Game.round.status
+log.changes = {}
+log.adds = 0
+log.gets = 0
+log.removals = {}
+log.search = Instance.new("TextBox")
+log.label = Instance.new("TextLabel")
+log.search.Text = "Lobby"
+local tab = true
+local function getRow()
+	log.gets += 1
+	return {Label = log.label}
+end
+getRow().Label.Text = S.live(Game.round.status)
+log.label.Visible = S.live(tab and log.search.Text == Game.round.status)
+log.toggle = function() tab = not tab end
+log.rebind = function()
+	log.label.Text = S.live(log.search.Text)
+end
+log.conn = S.on(Game.round.status):Connect(function(value, previous)
+	table.insert(log.changes, {value,previous, Game.round.derived})
+end)
+S.on(Game.round.status):Once(function() error("isolated listener") end)
+S.added(Game.plots):Connect(function(k, plot)
+	log.adds += 1
+	local row = Instance.new("IntValue")
+	row.Value = S.live(plot.level)
+	log[k] = row
+	log.read = function() return plot.level end
+end)
+S.added(Game.plots):Once(function(_, v)
+	log.once = function() return v.level end
+end)
+S.removed(Game.plots):Connect(function(k, last)
+	table.insert(log.removals,{k,last.level})
+	log[k]:Destroy()
+end)
+local function named(k,v) log.named = {k, v.level} end
+S.added(Game.plots):Once(named)
+log.firstKey, log.firstPlot = S.added(Game.plots):Wait()
+log.waitKey, log.lastPlot = S.removed(Game.plots):Wait()"#,
+            ),
+        ],
+        r#"
+local server = world.services.ServerScriptService.RoGrid
+world.server.require(server._Boot)
+local Game = world.server.require(server.Game)
+local S = world.server.require(server._StateServer)
+local alice, client = world.addPlayer("Alice")
+local ui = world.services.StarterPlayer.StarterPlayerScripts.RoGrid
+local log = client.require(ui.Log)
+local State = client.require(world.services.ReplicatedStorage.RoGrid._StateClient)
+local view = client.require(world.services.ReplicatedStorage.RoGrid._State.server.Game)
+client.boot(ui._Boot)
+assert(log.first == nil)
+local data = {coins = 20}
+Game.saves[alice] = data
+world.stepHeartbeat()
+assert(#world.spawnedErrors == 0, tostring(world.spawnedErrors[1]))
+assert(log.first == "Lobby" and log.label.Text == "Lobby" and log.gets == 1)
+assert(#log.changes == 0 and log.adds == 1 and #log.removals == 0)
+assert(log.A.Value == 1 and log.named[1] == "A" and log.named[2] == 1)
+assert(log.firstKey == "A" and log.firstPlot.level == 1)
+assert(Game.stats[alice].Value == 20)
+local original = log.A
+log.label.Text = "manual"
+log.label.Parent = ui
+log.label.Parent = nil
+log.toggle()
+client.render()
+assert(log.label.Visible == false and log.label.Text == "manual")
+log.toggle()
+log.search.Text = "Other"
+client.render()
+assert(log.label.Visible == false)
+log.search.Text = "Lobby"
+client.render()
+assert(log.label.Visible == true)
+local nan = 0/0
+local nanChanges = 0
+local nanConn = State._on(function() return nan end, true):Connect(function() nanChanges += 1 end)
+client.render()
+client.render()
+assert(nanChanges == 0)
+nanConn:Disconnect()
+local between = State._on(function() return view.round.time end)
+Game.round.time = 2
+data.coins += 5
+Game.plots.A.level += 1
+world.stepHeartbeat()
+assert(Game.stats[alice].Value == 25)
+local caughtUp = false
+between:Once(function(v, prev) caughtUp = v == 2 and prev == 3 end)
+assert(not caughtUp)
+world.flushDeferred()
+assert(caughtUp)
+assert(view.round.derived == 4 and #log.changes == 0)
+assert(original.Value == 2 and log.read() == 2 and log.once() == 2)
+assert(log.label.Text == "manual", "unchanged binding must skip writes")
+Game.plots.A = {level = 9}
+Game.round.status = "Playing"
+Game.round.time = 1
+world.stepHeartbeat()
+assert(log.label.Text == "Playing" and log.gets == 1)
+assert(#log.changes == 1 and log.changes[1][1] == "Playing" and log.changes[1][2] == "Lobby" and log.changes[1][3] == 2)
+assert(log.adds == 1 and log.read() == 9 and log.once() == 9)
+assert(#world.warnings == 1, tostring(world.warnings[1]))
+log.rebind()
+assert(log.label.Text == "Lobby")
+log.conn:Disconnect()
+assert(not log.conn.Connected)
+Game.round.status = "Done"
+S.hide(Game.plots, "A", alice)
+world.stepHeartbeat()
+assert(log.label.Text == "Lobby" and #log.changes == 1)
+assert(#log.removals == 1 and log.removals[1][2] == 9)
+assert(log.waitKey == "A" and log.lastPlot.level == 9 and log.read() == 9)
+log.label:Destroy()
+log.search.Text = "New"
+S.show(Game.plots, "A", alice)
+Game.plots.A.level = 10
+world.stepHeartbeat()
+client.render()
+assert(log.label.Text == "Lobby" and original.Value == 9)
+assert(log.adds == 2 and log.A.Value == 10)
+Game.plots.A = nil
+world.stepHeartbeat()
+assert(#log.removals == 2 and log.removals[2][2] == 10)
+local value = 0
+local signal = State._on(function() return value end, true)
+value = 1
+local fired = 0
+local once = signal:Once(function(v, prev) assert(v == 1 and prev == 0) fired += 1 end)
+assert(fired == 0)
+client.render()
+assert(fired == 1 and not once.Connected)
+local got, old
+assert(coroutine.resume(coroutine.create(function() got, old = signal:Wait() end)))
+value = 2
+client.render()
+assert(got == 2 and old == 1)
+local attempts = 0
+local broken = State._on(function() attempts += 1 error("bad getter") end, true):Connect(function() end)
+client.render()
+client.render()
+assert(attempts == 3 and #world.warnings == 2)
+broken:Disconnect()
+local yielding = State._on(function() coroutine.yield() end, true):Connect(function() end)
+assert(not yielding.Connected and #world.warnings == 3)
+world.removePlayer(alice)
+assert(Game.saves[alice] == data)
+world.flushDeferred()
+world.stepHeartbeat()
+assert(Game.saves[alice] == nil and Game.stats.last == 25 and Game.stats[alice] == nil)
+assert(#world.spawnedErrors == 0, tostring(world.spawnedErrors[1]))
+"#,
+    );
+}
+
+#[test]
+fn lune_random_raw_table_mutations_preserve_snapshots_and_reset_private_grants() {
+    state_world(
+        &[(
+            "server/Data",
+            r#"local S = require("@rogrid/state")
+local inventory = S.global({items = {} :: {number}, nested = {price = 0, enabled = false}})
+local plots = S.dict({} :: {[number]: {score: number}}, {public = true})
+local private = S.dict({} :: {[string]: {value: number}})
+return {inventory = inventory, plots = plots, private = private}"#,
+        )],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+world.server.require(root._Boot)
+local state = world.server.require(root._StateServer)
+local data = world.server.require(root.Data)
+local alice, client = world.addPlayer("Alice")
+client.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid._Boot)
+local view = client.require(world.services.ReplicatedStorage.RoGrid._State.server.Data)
+local items, nested = data.inventory.items, data.inventory.nested
+data.private.A = {value = 1}
+state.show(data.private, "A", alice)
+world.stepHeartbeat()
+assert(view.private.A.value == 1)
+data.private.A = {value = 2}
+assert(#state.viewers(data.private, "A") == 0)
+world.stepHeartbeat()
+assert(view.private.A == nil)
+-- A malformed replacement cannot send an old owner's row to a new viewer.
+local bob, other = world.addPlayer("Bob")
+other.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid._Boot)
+local otherView = other.require(world.services.ReplicatedStorage.RoGrid._State.server.Data)
+world.stepHeartbeat()
+data.private.A = {value = function() end}
+state.show(data.private, "A", bob)
+world.stepHeartbeat()
+assert(otherView.private.A == nil and #world.warnings == 1)
+table.clear(world.warnings)
+data.private.A.value = 3
+world.stepHeartbeat()
+assert(otherView.private.A.value == 3)
+math.randomseed(1547)
+for step = 1, 600 do
+	local before = view.inventory
+	local oldPrice = before.nested.price
+	for _ = 1, math.random(1, 8) do
+		local key, op = math.random(1, 20), math.random(1, 11)
+		if op == 1 then table.insert(items, key)
+		elseif op == 2 and #items > 0 then table.remove(items, math.random(1, #items))
+		elseif op == 3 then table.sort(items)
+		elseif op == 4 then table.clear(items)
+		elseif op == 5 then nested.price += key
+		elseif op == 6 then nested.enabled = not nested.enabled
+		elseif op == 7 then data.plots[key] = { score = step }
+		elseif op == 8 then data.plots[key] = nil
+		elseif op == 9 then table.clear(data.plots)
+		elseif op == 10 and data.plots[key] then data.plots[key].score += 1
+		else data.plots[key] = {score = 0} end
+	end
+	world.stepHeartbeat()
+	assert(before.nested.price == oldPrice)
+	assert(view.inventory.nested.price == nested.price and view.inventory.nested.enabled == nested.enabled)
+	assert(table.isfrozen(view.inventory.items) and #view.inventory.items == #items)
+	for i, item in items do assert(view.inventory.items[i] == item) end
+	for k, plot in data.plots do assert(view.plots[k].score == plot.score) end
+	for k, plot in view.plots do assert(data.plots[k].score == plot.score) end
+end
+assert(#world.warnings == 0 and #world.spawnedErrors == 0)
+"#,
+    );
+}
+
+#[test]
+fn lune_large_dictionary_prioritizes_hints_and_resumes_background_comparisons() {
+    state_world(
+        &[(
+            "server/Lots",
+            r#"local S = require("@rogrid/state")
+local lots = S.dict({} :: {[number]: {score: number}})
+local small = S.global({ count = 0 })
+local function change(id: number)
+	local row = lots[id]
+	if row then lots[id].score = 4 end
+end
+local function computed(p, key)
+	lots[p.UserId].score = 3
+	lots[key()].score = 2
+end
+return {lots = lots, small = small, change = change, computed = computed}"#,
+        )],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+world.server.require(root._Boot)
+local S = world.server.require(root._StateServer)
+local data = world.server.require(root.Lots)
+local held = data.lots
+for i = 1, 100000 do held[i] = { score = 1 } end
+local player, client = world.addPlayer("Alice")
+S.show(held, 100000, player)
+S.show(held, 99999, player)
+player.UserId = 99998
+S.show(held, player.UserId, player)
+client.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid._Boot)
+local view = client.require(world.services.ReplicatedStorage.RoGrid._State.server.Lots)
+world.stepHeartbeat()
+assert(view.lots[100000].score == 1 and view.lots[99999].score == 1)
+-- Advance the clock by a whole second at every budget check. Hinted
+-- writes must still win when the background scan only visits one row.
+local ticks = 0
+world.setClock(function() ticks += 1 return ticks end)
+data.change(100000)
+local reads, samples = 0, 0
+local memberReads = 0
+local owner = setmetatable({}, { __index = function()
+    memberReads += 1
+    return player.UserId
+end })
+data.computed(owner, function() reads += 1 return 99999 end)
+data.small.count = 1
+S._live(player, "Name", function() samples += 1 return tostring(samples) end)
+world.stepHeartbeat()
+assert(view.lots[100000].score == 4 and view.lots[99999].score == 1 and ticks > 1)
+assert(view.lots[99998].score == 3 and reads == 1 and memberReads == 1, "computed key must be evaluated once")
+assert(samples == 2, "property-only live binding must not trigger cascades")
+world.stepHeartbeat()
+assert(view.small.count == 1, "paused dictionary starved the next store")
+assert(view.lots[99999].score == 1, "dynamic key forced a full map scan")
+-- Resume after deleting the saved cursor. No invalid next key or skipped rows.
+held[2] = nil
+world.setClock(function() return 0 end)
+world.stepHeartbeat()
+assert(view.lots[99999].score == 2)
+held[99999] = nil
+held[100001] = { score = 3 }
+world.stepHeartbeat()
+assert(view.lots[99999] == nil and view.lots[100001] == nil)
+assert(#world.warnings == 0 and #world.spawnedErrors == 0)
+"#,
+    );
+}
+
+#[test]
+fn lune_primitive_grants_and_hidden_nested_entry_lifetimes() {
+    state_world(
+        &[
+            (
+                "server/Vault",
+                r#"local State = require("@rogrid/state")
+local vault = State.global({ codes = {} :: { [string]: number } })
+local bids = State.dict({} :: { [string]: number })
+local function bid(p: Player)
+    bids.x = 5; State.show(bids, "x", p); bids.x = 6
+end
+local function reset()
+    bids.x = nil
+    bids.x = 9
+end
+return { vault = vault, bids = bids, bid = bid, reset = reset }"#,
+            ),
+            (
+                "client/Log",
+                "return { reads = {}, removed = {}, added = 0 }",
+            ),
+            (
+                "client/main",
+                r#"local State = require("@rogrid/state")
+local Vault = require("@state/server/Vault")
+local log = require("./Log")
+State.added(Vault.vault.codes):Connect(function(k, v)
+    log.added += 1
+    log.reads[k] = function() return v end
+end)
+State.removed(Vault.vault.codes):Connect(function(k, v)
+    log.removed[k] = v
+end)"#,
+            ),
+        ],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+world.server.require(root._Boot)
+local S, data = world.server.require(root._StateServer), world.server.require(root.Vault)
+local p, client = world.addPlayer("Bidder")
+local ui = world.services.StarterPlayer.StarterPlayerScripts.RoGrid
+local log = client.require(ui.Log)
+local view = client.require(world.services.ReplicatedStorage.RoGrid._State.server.Vault)
+data.vault.codes.a, data.vault.codes.b = 1, 2
+data.bid(p)
+client.boot(ui._Boot)
+world.stepHeartbeat()
+assert(S.viewers(data.bids, "x")[1] == p and view.bids.x == 6)
+assert(log.added == 2 and log.reads.a() == 1 and log.reads.b() == 2)
+data.bids.x = 7
+data.vault.codes.a = 3
+world.stepHeartbeat()
+assert(view.bids.x == 7 and log.reads.a() == 3)
+data.reset()
+S.hide(data.vault, p)
+world.stepHeartbeat()
+assert(view.bids.x == nil and #S.viewers(data.bids, "x") == 0)
+assert(view.vault == nil and log.removed.a == 3 and log.removed.b == 2)
+assert(log.reads.a() == 3 and log.reads.b() == 2)
+S.show(data.vault, p)
+world.stepHeartbeat()
+assert(log.added == 4 and #world.spawnedErrors == 0)
+"#,
+    );
+}
+
+#[test]
+fn lune_added_finishes_each_map_pass_before_mutating_callbacks() {
+    state_world(
+        &[(
+            "server/Bids",
+            r#"local State = require("@rogrid/state")
+local bids = State.dict({} :: {[string]: number})
+local counts = {}
+for i = 1, 64 do bids["start" .. i] = 1 end
+State.added(bids):Connect(function(k, v)
+    counts[k] = (counts[k] or 0) + 1
+    if v == 1 then
+        for i = 1, 8 do bids[k .. ":" .. i] = 2 end
+    end
+end)
+return { bids = bids, counts = counts }"#,
+        )],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+world.server.require(root._Boot)
+local data = world.server.require(root.Bids)
+-- New keys were absent from the initial comparison and arrive on the next step.
+for i = 1, 64 do
+    assert(data.counts["start" .. i] == 1)
+    assert(data.counts["start" .. i .. ":1"] == nil)
+end
+world.stepHeartbeat()
+for i = 1, 64 do data.bids["later" .. i] = 1 end
+world.stepHeartbeat()
+world.stepHeartbeat()
+local count = 0
+for k in data.bids do
+    count += 1
+    assert(data.counts[k] == 1, k .. " fired " .. tostring(data.counts[k]) .. " times")
+end
+assert(count == 2 * 64 * 9)
+assert(#world.warnings == 0 and #world.spawnedErrors == 0)
+"#,
+    );
+}
+
+#[test]
+fn lune_server_observations_are_frozen_and_allow_local_values() {
+    state_world(
+        &[(
+            "server/Watch",
+            r#"local State = require("@rogrid/state")
+local round = State.global({ status = "Lobby" })
+local part = Instance.new("Part")
+round.status = "Playing"
+(part :: BasePart).Name = "x"
+return { round = round, part = part }"#,
+        )],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+world.server.require(root._Boot)
+local S = world.server.require(root._StateServer)
+local data = world.server.require(root.Watch)
+assert(data.part.Name == "x")
+local observed = { nested = { count = 1 }, fn = function() return "ok" end,
+    co = coroutine.running(), handle = newproxy(false), bytes = buffer.create(2) }
+local changes = {}
+S._on(function() return observed end):Connect(function(new, prev)
+    assert(table.isfrozen(new) and table.isfrozen(prev))
+    assert(table.isfrozen(new.nested) and table.isfrozen(prev.nested))
+    assert(not pcall(function() new.nested.count = 0 end))
+    assert(not pcall(function() prev.fn = nil end))
+    assert(new.fn() == "ok" and prev.fn == observed.fn)
+    table.insert(changes, {new.nested.count, prev.nested.count})
+end)
+for i = 2, 3 do
+    observed.nested.count = i
+    world.stepHeartbeat()
+    assert(#changes == i - 1 and changes[i - 1][1] == i and changes[i - 1][2] == i - 1, tostring(world.warnings[1]))
+end
+local reads = 0
+local ok, err = pcall(S._live, {}, "Name", function() reads += 1 return "oops" end)
+assert(not ok and string.find(tostring(err), "RoGrid: State.live target must be an Instance", 1, true))
+world.stepHeartbeat()
+assert(reads == 0 and #world.warnings == 0 and #world.spawnedErrors == 0)
+-- The same values remain illegal in replicated data.
+data.round.status = observed.fn
+world.stepHeartbeat()
+assert(#world.warnings == 1 and string.find(world.warnings[1], "unsupported state value", 1, true))
+"#,
+    );
+}
+
+#[test]
+fn lune_on_reconnect_resets_idle_workers_and_render_reentry_preserves_listener_order() {
+    state_world(
+        &[(
+            "server/Store",
+            r#"local State = require("@rogrid/state")
+return { round = State.global({ n = 0 }) }"#,
+        )],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+world.server.require(root._Boot)
+local round = world.server.require(root.Store).round
+local p, client = world.addPlayer("Alice")
+client.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid._Boot)
+local S = client.require(world.services.ReplicatedStorage.RoGrid._StateClient)
+local view = client.require(world.services.ReplicatedStorage.RoGrid._State.server.Store)
+world.stepHeartbeat()
+local worker
+local signal = S._on(function()
+    worker = coroutine.running()
+    return view.round.n
+end)
+local initialWorker = worker
+local log = {}
+round.n = 1
+world.stepHeartbeat()
+local first = signal:Connect(function(new, old) table.insert(log, {new, old}) end)
+world.flushDeferred()
+assert(#log == 1 and log[1][1] == 1 and log[1][2] == 0)
+first:Disconnect()
+round.n = 2
+world.stepHeartbeat()
+signal:Connect(function(new, old) table.insert(log, {new, old}) end)
+world.flushDeferred()
+assert(#log == 1 and worker ~= initialWorker)
+round.n = 3
+world.stepHeartbeat()
+assert(#log == 2 and log[2][1] == 3 and log[2][2] == 2)
+local value, samples, order = 0, 0, {}
+local reactive = S._on(function() samples += 1 return value end, true)
+local second
+reactive:Once(function()
+    table.insert(order, "first")
+    second:Disconnect()
+    reactive:Connect(function() table.insert(order, "late") end)
+    value = 2
+    client.render()
+end)
+second = reactive:Connect(function() table.insert(order, "second") end)
+reactive:Connect(function(n) table.insert(order, "third" .. n) end)
+value = 1
+client.render()
+assert(samples == 3, "reentrant render must evaluate once per step")
+assert(table.concat(order, ",") == "first,third2,late,third1", table.concat(order, ","))
+local rows, visits = {}, {}
+local entries = S._added(function() return rows end, true)
+local connections = {}
+for i = 1, 6 do
+    connections[i] = entries:Connect(function() table.insert(visits, i) end)
+end
+connections[1]:Disconnect()
+connections[4]:Disconnect()
+connections[6]:Disconnect()
+rows.x = 1
+client.render()
+assert(table.concat(visits, ",") == "2,3,5", "entry signal listener order")
+local cancelled
+local listener = S._on(function() cancelled = coroutine.running() coroutine.yield() end, true):Connect(function() end)
+assert(not listener.Connected and coroutine.status(cancelled) == "dead")
+assert(#world.warnings == 1 and #world.spawnedErrors == 0)
+"#,
+    );
+}
+
+#[test]
+fn lune_rpc_probes_are_budgeted_once_and_held_writes_precede_replies() {
+    state_world(
+        &[(
+            "server/Board",
+            r#"local State = require("@rogrid/state")
+local Net = require("@rogrid/net")
+local scores = State.dict({} :: {[number]: { points: number }}, {public = true})
+local read = Net.remote(function(_p: Player): number
+    return scores[256].points
+end)
+local edit = Net.remote(function(_p: Player): number
+    local row = scores[256]
+    row.points += 1
+    return row.points
+end)
+local hinted = Net.remote(function(_p: Player): number
+    scores[256].points += 1
+    return scores[256].points
+end)
+return {scores = scores, read = read, edit = edit, hinted = hinted}"#,
+        )],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+world.server.require(root._Boot)
+local scores = world.server.require(root.Board).scores
+for i = 1, 256 do scores[i] = { points = 0 } end
+local p, client = world.addPlayer("Player")
+client.boot(world.services.StarterPlayer.StarterPlayerScripts.RoGrid._Boot)
+local shared = world.services.ReplicatedStorage.RoGrid
+local api = client.require(shared._Net.server.Board)
+local view = client.require(shared._State.server.Board)
+world.stepHeartbeat()
+local ticks, returned = 0, 0
+local function request(fn, expected)
+    local co = coroutine.create(function()
+        local result = fn()
+        assert(result == expected and view.scores[256].points == expected)
+        returned += 1
+    end)
+    local ok, err = coroutine.resume(co)
+    assert(ok, tostring(err))
+    return coroutine.status(co)
+end
+world.setClock(function() ticks += 1 return 0 end)
+assert(request(api.read, 0) == "dead")
+local probe = ticks
+assert(probe >= 256)
+-- The first call was clean. A later write through a held row still has to
+-- arrive before the reply without probing the whole dictionary again.
+assert(request(api.edit, 1) == "suspended")
+for i = 1, 30 do assert(request(api.read, 1) == "suspended") end
+assert(ticks == probe and returned == 1 and view.scores[256].points == 0)
+world.stepHeartbeat()
+assert(returned == 32 and view.scores[256].points == 1)
+-- Even a clean, read-only request must wait if the budget runs out.
+ticks = 0
+world.setClock(function() ticks += 1 return ticks end)
+assert(request(api.read, 1) == "suspended" and ticks == 2)
+world.stepHeartbeat()
+assert(returned == 33)
+-- Dirty hints queue without first walking unrelated rows.
+ticks = 0
+assert(request(api.hinted, 2) == "suspended" and ticks == 0)
+world.stepHeartbeat()
+assert(returned == 34 and view.scores[256].points == 2)
+assert(#world.warnings == 0 and #world.spawnedErrors == 0, tostring(world.spawnedErrors[1]))
+"#,
+    );
+}
+
+#[test]
+fn lune_server_nonsettling_expression_warns_once_across_heartbeats() {
+    state_world(
+        &[(
+            "server/Clock",
+            r#"local State = require("@rogrid/state")
+local count = { changes = 0 }
+State.on(os.clock() % 1):Connect(function() count.changes += 1 end)
+return { clock = State.global({ on = true }), count = count }"#,
+        )],
+        r#"
+local root = world.services.ServerScriptService.RoGrid
+local now = 0
+world.setClock(function() now += 0.01 return now end)
+world.server.require(root._Boot)
+local count = world.server.require(root.Clock).count
+for i = 1, 5 do
+    local before = count.changes
+    world.stepHeartbeat()
+    assert(count.changes > before)
+end
+assert(#world.warnings == 1 and string.find(world.warnings[1], "cascade limit", 1, true))
+assert(#world.spawnedErrors == 0)
 "#,
     );
 }

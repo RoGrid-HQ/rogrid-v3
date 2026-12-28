@@ -448,7 +448,7 @@ return { round = newRound() }
 local round = State.global({ timeLeft = 60 })
 
 local function newRound()
-	round.edit().timeLeft = 60
+	round.timeLeft = 60
 end
 
 return { round = round, newRound = newRound }
@@ -510,7 +510,33 @@ return { stats = stats }
 
 ### `state/invalid-call`
 
-The call has too many or too few arguments. `State.global`, `State.player`, and `State.dict` take a starting value and an optional options table. `State.watch` takes one function.
+The call has too many or too few arguments. `State.global`, `State.player`, and `State.dict` take a starting value and an optional options table.
+
+### `state/invalid-live`
+
+Assign `State.live` directly to a Roblox instance property. A state table can't be the target. Put the whole expression inside the call, including any text you want around a value.
+
+```luau
+coinsLabel.Text = State.live(`Coins: {ShopState.wallet.coins}`)
+```
+
+You can also write `coinsLabel["Text"]`. A variable property name, a local declaration, or a call nested inside another expression won't work.
+
+If you need a value from `...`, save it in a local before calling `State.live`.
+
+### `state/invalid-signal`
+
+Pass one expression to `State.on` or one table to `State.added` or `State.removed`. Attach your callback to the result, as in `State.on(round.status):Connect(announce)`.
+
+Save values from `...` in locals before using them in a signal expression. In an inline `State.added` callback, the second parameter follows the entry. Assign to a new local if you want to change the value for your own calculations.
+
+### `state/invalid-visibility`
+
+Use `State.show(vault, player)` for a global and `State.show(trades, id, player)` for a dictionary. `State.hide` takes the same arguments. For `State.viewers`, leave off the player. Player state uses the `public` option on its declaration.
+
+### `state/reassigned-store`
+
+Keep the table you created. Change a field with `round.status = "Playing"` or replace an entry with `plots[id] = newPlot`. To empty a dictionary, use `table.clear(plots)`.
 
 ### `state/invalid-option`
 
@@ -518,7 +544,7 @@ The only option is `public`, and it must be written as `true` or `false`, like `
 
 ### `state/invalid-realm`
 
-State is created on the server and [watched](/state/watchers/) on the client. Move `State.global`, `State.player`, and `State.dict` to a module in `server/`, and `State.watch` to one in `client/`.
+Create state and manage its visibility in `server/`. You can [react to changes](/state/watchers/) with `State.live`, `State.on`, `State.added`, and `State.removed` on either side.
 
 ### `state/entrypoint-forbidden`
 

@@ -285,6 +285,9 @@ pub enum Expr {
         type_args: Vec<AstType>,
         span: Span,
     },
+    Varargs {
+        span: Span,
+    },
     Other {
         span: Span,
     },
@@ -310,6 +313,7 @@ impl Expr {
             | Self::IfElse { span, .. }
             | Self::InterpString { span, .. }
             | Self::Instantiate { span, .. }
+            | Self::Varargs { span }
             | Self::Other { span } => *span,
             Self::Function { func } => func.span,
         }

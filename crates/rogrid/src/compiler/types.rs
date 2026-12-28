@@ -247,12 +247,16 @@ impl LuauType {
                 .map(|item| item.render_luau_type(readonly))
                 .collect::<Vec<_>>()
                 .join(" | "),
+            Self::Array(elem) if readonly => {
+                format!("{{ read [number]: {} }}", elem.render_luau_type(true))
+            }
             Self::Array(elem) => {
                 format!("{{ {} }}", elem.render_luau_type(readonly))
             }
             Self::Map { key, value } => {
                 format!(
-                    "{{ [{}]: {} }}",
+                    "{{ {}[{}]: {} }}",
+                    if readonly { "read " } else { "" },
                     key.to_luau_type(),
                     value.render_luau_type(readonly)
                 )

@@ -17,6 +17,14 @@ local function createSignal()
 			end
 			return conn
 		end,
+		Once = function(self, fn)
+			local conn
+			conn = self:Connect(function(...)
+				conn:Disconnect()
+				fn(...)
+			end)
+			return conn
+		end,
 		_fire = function(self, ...)
 			-- Match Roblox RBXScriptSignal LIFO firing order (newest listener first).
 			local snapshot = table.clone(listeners)
@@ -63,6 +71,7 @@ local function makeInstance(className, name)
 	local propSignals = {}
 	local props = {
 		ClassName = className,
+		Destroying = createSignal(),
 		Name = name or className,
 		Parent = nil,
 		[INSTANCE_TAG] = true,
@@ -71,7 +80,12 @@ local function makeInstance(className, name)
 	local obj
 	local mt = {
 		__index = function(_self, key)
-			if key == "IsA" then
+			if key == "Destroy" then
+				return function()
+					props.Destroying:_fire()
+					obj.Parent = nil
+				end
+			elseif key == "IsA" then
 				return function(_s, query)
 					return isA(props.ClassName, query)
 				end
@@ -236,6 +250,9 @@ function Harness.new(outDir)
 	local serverHeartbeat = createSignal()
 	local clientEnvs = {}
 	local deferredQueue = {}
+	local delayed = {}
+	local warnings = {}
+	local mockOs = table.clone(os)
 	local spawnedErrors = {}
 	local failNextFireClientFor = nil
 
@@ -377,6 +394,7 @@ function Harness.new(outDir)
 				return not isServer
 			end,
 			Heartbeat = if isServer then serverHeartbeat else createSignal(),
+			PreRender = createSignal(),
 		}
 
 		local replicatedStorageView = if isServer
@@ -432,6 +450,9 @@ function Harness.new(outDir)
 		}
 
 		local mockTask = {
+			delay = function(seconds, fn)
+				table.insert(delayed, {seconds = seconds, fn = fn})
+			end,
 			defer = function(fn, ...)
 				local args = table.pack(...)
 				table.insert(deferredQueue, function()
@@ -490,6 +511,8 @@ function Harness.new(outDir)
 
 			local env = setmetatable({
 				game = mockGame,
+				os = mockOs,
+				warn = function(message) table.insert(warnings, message) end,
 				script = inst,
 				Instance = mockInstance,
 				typeof = mockTypeof,
@@ -513,6 +536,8 @@ function Harness.new(outDir)
 
 		return {
 			require = loadScript,
+			boot = function(inst) return mockTask.spawn(loadScript, inst) end,
+			render = function() runService.PreRender:_fire(1 / 60) end,
 			game = mockGame,
 			playerRemoving = clientPlayerRemoving,
 		}
@@ -524,6 +549,22 @@ function Harness.new(outDir)
 		server = server,
 		services = services,
 		spawnedErrors = spawnedErrors,
+		warnings = warnings,
+		setClock = function(clock) mockOs.clock = clock end,
+		runNextTimeout = function()
+			local deadline = math.huge
+			for _, timer in delayed do deadline = math.min(deadline, timer.seconds) end
+			local batch = delayed
+			delayed = {}
+			for _, timer in batch do
+				if timer.seconds == deadline then
+					timer.fn()
+				else
+					timer.seconds -= deadline
+					table.insert(delayed, timer)
+				end
+			end
+		end,
 		failNextFireClient = function(targetPlayer)
 			failNextFireClientFor = targetPlayer
 		end,

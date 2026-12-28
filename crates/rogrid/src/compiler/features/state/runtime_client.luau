@@ -8,30 +8,26 @@ local RunService = game:GetService("RunService")
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 local STATE_REMOTE = "__ROGRID_STATE_REMOTE__"
 
-local OP_REMOVE = 0
-local OP_SET = 1
-local OP_EDIT = 3
-
-export type WatchConnection = {
-	read Connected: boolean,
-	Disconnect: (self: WatchConnection) -> (),
-}
+local OP_REMOVE = __ROGRID_OP_REMOVE__
+local OP_SET = __ROGRID_OP_SET__
+local OP_EDIT = __ROGRID_OP_EDIT__
 
 type Map = { [unknown]: unknown }
 type Patch = { unknown }
-
-type WatcherRecord = {
-	effect: () -> (() -> ())?,
-	connected: boolean,
-	runId: number,
-	deps: { [string]: boolean },
-	cleanup: (() -> ())?,
-}
-
 local clientValues: { [string]: unknown } = {}
-local watchersByStore: { [string]: { [WatcherRecord]: boolean } } = {}
-local activeWatcherByThread: { [thread]: { watcher: WatcherRecord, runId: number } } =
-	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [thread]: { watcher: WatcherRecord, runId: number } }
+local READY_TIMEOUT = assert(tonumber("__ROGRID_CLIENT_READY_TIMEOUT__"))
+
+local function captureValue(_prev: unknown, value: unknown): unknown
+	return value
+end
+
+-- __REACTIVE__
+
+-- Local-only bindings also work in places without any replicated stores.
+RunService.PreRender:Connect(function()
+	stepJobs(true)
+end)
+
 local deeplyFrozenTables: { [Map]: boolean } =
 	(setmetatable({}, { __mode = "k" }) :: unknown) :: { [Map]: boolean }
 local clientStarted = false
@@ -99,223 +95,15 @@ local function waitForStateRemote(): RemoteEvent
 	local folder = ReplicatedStorage:FindFirstChild(REMOTES_FOLDER)
 	if not (folder and folder:IsA("Folder")) then
 		folder = ReplicatedStorage:WaitForChild(REMOTES_FOLDER)
-		assert(folder:IsA("Folder"), "RoGrid: expected " .. REMOTES_FOLDER .. " to be a Folder")
+		assert(folder:IsA("Folder"), string.format("__ROGRID_EXPECTED_FOLDER__", REMOTES_FOLDER))
 	end
 	local existing = (folder :: Folder):FindFirstChild(STATE_REMOTE)
 	if existing and existing:IsA("RemoteEvent") then
 		return existing
 	end
 	local waited = (folder :: Folder):WaitForChild(STATE_REMOTE)
-	assert(waited:IsA("RemoteEvent"), "RoGrid: expected RemoteEvent for " .. STATE_REMOTE)
+	assert(waited:IsA("RemoteEvent"), "__ROGRID_EXPECTED_REMOTE__" .. STATE_REMOTE)
 	return waited
-end
-
-local function subscribeWatcher(watcher: WatcherRecord, name: string)
-	if not watcher.connected then
-		return
-	end
-	if not watcher.deps[name] then
-		watcher.deps[name] = true
-		local bucket = watchersByStore[name]
-		if bucket == nil then
-			bucket = {}
-			watchersByStore[name] = bucket
-		end
-		bucket[watcher] = true
-	end
-end
-
-local function trackClientRead(name: string)
-	local active = activeWatcherByThread[coroutine.running()]
-	if active == nil then
-		return
-	end
-	if active.watcher.runId ~= active.runId then
-		return
-	end
-	subscribeWatcher(active.watcher, name)
-end
-
-local function clearWatcherDeps(watcher: WatcherRecord)
-	for name in watcher.deps do
-		local bucket = watchersByStore[name]
-		if bucket ~= nil then
-			bucket[watcher] = nil
-			if next(bucket) == nil then
-				watchersByStore[name] = nil
-			end
-		end
-	end
-	table.clear(watcher.deps)
-end
-
-local function invokeCleanupFn(cleanup: () -> (), isolateErrors: boolean)
-	local thread = coroutine.running()
-	local prev = activeWatcherByThread[thread]
-	activeWatcherByThread[thread] = nil
-	local ok, err = pcall(cleanup)
-	activeWatcherByThread[thread] = prev
-
-	if not ok then
-		if isolateErrors then
-			task.spawn(error, err, 0)
-		else
-			error(err, 0)
-		end
-	end
-end
-
-local function runWatcherCleanup(watcher: WatcherRecord, isolateErrors: boolean)
-	local cleanup = watcher.cleanup
-	if cleanup == nil then
-		return
-	end
-	watcher.cleanup = nil
-	invokeCleanupFn(cleanup, isolateErrors)
-end
-
-local function restoreDeps(watcher: WatcherRecord, saved: { string }?)
-	if saved == nil or not watcher.connected then
-		return
-	end
-	for _, name in saved do
-		subscribeWatcher(watcher, name)
-	end
-end
-
-local function runWatcher(watcher: WatcherRecord, isolateErrors: boolean)
-	if not watcher.connected then
-		return
-	end
-	local savedDeps: { string }? = nil
-	if isolateErrors then
-		local list: { string } = {}
-		for name in watcher.deps do
-			table.insert(list, name)
-		end
-		savedDeps = list
-	end
-	clearWatcherDeps(watcher)
-	runWatcherCleanup(watcher, isolateErrors)
-	if not watcher.connected then
-		return
-	end
-
-	watcher.runId += 1
-	local myRunId = watcher.runId
-
-	local thread = coroutine.running()
-	local prev = activeWatcherByThread[thread]
-	activeWatcherByThread[thread] = { watcher = watcher, runId = myRunId }
-	local ok, result = pcall(watcher.effect)
-	activeWatcherByThread[thread] = prev
-
-	-- If the watcher yielded and was superseded by a newer run (or disconnected),
-	-- immediately dispose any stale cleanup returned by this obsolete run.
-	local isStaleRun = watcher.runId ~= myRunId or not watcher.connected
-
-	if not ok then
-		if isStaleRun then
-			if isolateErrors then
-				task.spawn(error, result, 0)
-			else
-				error(result, 0)
-			end
-			return
-		end
-		if isolateErrors then
-			restoreDeps(watcher, savedDeps)
-			task.spawn(error, result, 0)
-			return
-		end
-		clearWatcherDeps(watcher)
-		error(result, 0)
-	end
-
-	if result ~= nil then
-		if typeof(result) ~= "function" then
-			local msg = "RoGrid: `State.watch` callback must return a cleanup function or nil"
-			if isStaleRun then
-				if isolateErrors then
-					task.spawn(error, msg, 0)
-				else
-					error(msg, 0)
-				end
-				return
-			end
-			if isolateErrors then
-				restoreDeps(watcher, savedDeps)
-				task.spawn(error, msg, 0)
-				return
-			end
-			clearWatcherDeps(watcher)
-			error(msg, 0)
-		end
-		local cleanupFn = result :: () -> ()
-		if isStaleRun then
-			invokeCleanupFn(cleanupFn, isolateErrors)
-		else
-			watcher.cleanup = cleanupFn
-		end
-	end
-end
-
-local function notifyStores(changedNames: { [string]: boolean })
-	local toRun: { WatcherRecord } = {}
-	local seen: { [WatcherRecord]: boolean } = {}
-	for name in changedNames do
-		local bucket = watchersByStore[name]
-		if bucket ~= nil then
-			for watcher in bucket do
-				if watcher.connected and not seen[watcher] then
-					seen[watcher] = true
-					table.insert(toRun, watcher)
-				end
-			end
-		end
-	end
-	for _, watcher in toRun do
-		if watcher.connected then
-			task.spawn(runWatcher, watcher, true)
-		end
-	end
-end
-
-local function watch(effect: () -> (() -> ())?): WatchConnection
-	if not RunService:IsClient() then
-		error("RoGrid: `State.watch` can only be called on the client")
-	end
-	if typeof(effect) ~= "function" then
-		error("RoGrid: `State.watch` expects a callback function")
-	end
-
-	local watcher: WatcherRecord = {
-		effect = effect,
-		connected = true,
-		runId = 0,
-		deps = {},
-		cleanup = nil,
-	}
-
-	local conn: { Connected: boolean, Disconnect: (self: unknown) -> () } = {
-		Connected = true,
-		Disconnect = function(self: unknown)
-			if not watcher.connected then
-				return
-			end
-			watcher.connected = false
-			watcher.runId += 1
-			(self :: { Connected: boolean }).Connected = false
-			clearWatcherDeps(watcher)
-			runWatcherCleanup(watcher, false)
-		end,
-	}
-
-	runWatcher(watcher, false)
-	if not watcher.connected then
-		conn.Connected = false
-	end
-	return (conn :: unknown) :: WatchConnection
 end
 
 local function startClient()
@@ -323,9 +111,25 @@ local function startClient()
 		return
 	end
 	clientStarted = true
+	local waiting = coroutine.running()
+	local ready = false
+	local function release()
+		if not ready then
+			ready = true
+			if coroutine.status(waiting) == "suspended" then
+				task.spawn(waiting)
+			end
+		end
+	end
+	task.delay(READY_TIMEOUT, function()
+		if not ready then
+			warn("__ROGRID_SNAPSHOT_TIMEOUT__")
+			release()
+		end
+	end)
 
 	Players.PlayerRemoving:Connect(function(leavingPlayer: Player)
-		local changedNames: { [string]: boolean } = {}
+		local changed = false
 		for name, current in clientValues do
 			if typeof(current) == "table" then
 				local tbl = current :: Map
@@ -333,39 +137,38 @@ local function startClient()
 					local nextTbl = table.clone(tbl)
 					nextTbl[leavingPlayer] = nil
 					clientValues[name] = deepFreeze(nextTbl)
-					changedNames[name] = true
+					changed = true
 				end
 			end
 		end
-		if next(changedNames) ~= nil then
-			notifyStores(changedNames)
+		if changed then
+			stepJobs(false)
 		end
 	end)
 
-	-- Spawn so WaitForChild never blocks client S2C remote registration or client/main.luau
-	-- if the server hasn't replicated RoGridState yet; runs immediately when already present.
+	-- Include remote discovery in the timeout. A late server still resumes sync.
 	task.spawn(function()
 		local remote = waitForStateRemote()
-
-		remote.OnClientEvent:Connect(function(rawBatch: unknown)
+		remote.OnClientEvent:Connect(function(rawBatch: unknown, initial: boolean?)
 			if typeof(rawBatch) ~= "table" then
 				return
 			end
-			local changedNames: { [string]: boolean } = {}
-			for _, storePatch in rawBatch :: { Patch } do
-				local name = storePatch[1]
+			for _, patch in rawBatch :: { Patch } do
+				local name = patch[1]
 				if typeof(name) == "string" then
-					clientValues[name] = applyPatch(clientValues[name], storePatch)
-					changedNames[name] = true
+					clientValues[name] = applyPatch(clientValues[name], patch)
 				end
 			end
-			if next(changedNames) ~= nil then
-				notifyStores(changedNames)
+			stepJobs(false)
+			if initial then
+				release()
 			end
 		end)
-
 		remote:FireServer()
 	end)
+	if not ready then
+		coroutine.yield()
+	end
 end
 
 local function makeClientModule(keyToId: { [string]: string }): unknown
@@ -374,21 +177,15 @@ local function makeClientModule(keyToId: { [string]: string }): unknown
 			if typeof(key) == "string" then
 				local id = keyToId[key]
 				if id ~= nil then
-					trackClientRead(id)
 					return clientValues[id]
 				end
 			end
 			return nil
 		end,
 		__newindex = function()
-			error("RoGrid: client state is read-only")
+			error("__ROGRID_READ_ONLY__")
 		end,
 	})
 end
 
-return {
-	watch = (watch :: unknown) :: ((effect: () -> (() -> ())?) -> WatchConnection)
-		& ((effect: () -> ()) -> WatchConnection),
-	_rogridMakeClientModule = makeClientModule,
-	_rogridStartClient = startClient,
-}
+-- __RUNTIME_API__

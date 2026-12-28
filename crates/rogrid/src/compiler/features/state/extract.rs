@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rogrid_luau::{Expr, Span, TableItem};
 
-use crate::compiler::analysis::{ExportedCall, MemberCall};
+use crate::compiler::analysis::ExportedCall;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{
     StateDeclIr, StateIr, StateKind, StateModuleIr, StateVisibility,
@@ -166,7 +166,7 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
             diagnostics.error(
                 constants::DIAG_STATE_DUPLICATE_NAME,
                 format!(
-                    "state handle `{}` cannot be exported under multiple names",
+                    "state table `{}` cannot be exported under multiple names",
                     call.export_name
                 ),
                 Some(file.source.relative_path.clone()),
@@ -241,18 +241,19 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
                     );
                 }
             }
-            constants::STATE_METHOD_WATCH => {
-                validate_watch_call(
-                    call,
-                    file.source.realm,
-                    &file.source.relative_path,
-                    diagnostics,
-                );
-            }
             _ => {}
         }
     }
 
+    if imports_state || file.source.realm == Realm::Server {
+        let runtime = project.virtual_modules[state_spec].roblox_require_for(file.source.realm);
+        let uses = super::rewrite::extract(file, runtime, diagnostics);
+        project
+            .features
+            .get_or_default::<StateIr>()
+            .files
+            .insert(file.source.relative_path.clone(), uses);
+    }
     if decls.is_empty() {
         return;
     }
@@ -289,45 +290,12 @@ pub fn extract(file: &ParsedFile, project: &mut ProjectIr, diagnostics: &mut Dia
     );
 }
 
-fn state_kind_from_method(method: &str) -> Option<StateKind> {
+pub(super) fn state_kind_from_method(method: &str) -> Option<StateKind> {
     match method {
         constants::STATE_METHOD_GLOBAL => Some(StateKind::Global),
         constants::STATE_METHOD_PLAYER => Some(StateKind::Player),
         constants::STATE_METHOD_DICT => Some(StateKind::Dict),
         _ => None,
-    }
-}
-
-fn validate_watch_call(
-    call: &MemberCall,
-    realm: Realm,
-    file_path: &Path,
-    diagnostics: &mut Diagnostics,
-) {
-    if realm != Realm::Client {
-        diagnostics.error(
-            constants::DIAG_STATE_INVALID_REALM,
-            format!(
-                "`State.{}` can only be called in `client` modules (found in `{realm}`)",
-                call.method
-            ),
-            Some(file_path.to_path_buf()),
-            Some(call.span),
-        );
-        return;
-    }
-
-    if call.args.len() != 1 {
-        diagnostics.error(
-            constants::DIAG_STATE_INVALID_CALL,
-            format!(
-                "`State.{}` expects 1 argument (a callback function), found {}",
-                call.method,
-                call.args.len()
-            ),
-            Some(file_path.to_path_buf()),
-            Some(call.span),
-        );
     }
 }
 
@@ -451,6 +419,7 @@ fn extract_state_decl(
         kind,
         visibility,
         nullable,
+        hidden: false,
         initial_type,
         resolved: None,
         source_module: file_path.to_path_buf(),
@@ -690,7 +659,7 @@ fn build_state_paths(scope: &Scope, realm: Realm, module_path: &Path) -> (String
     segments.push(realm.dir_name().to_string());
     segments.extend(path_segments(&logical));
 
-    let specifier = format!("@{}/{}", constants::ALIAS_STATE, segments.join("/"));
+    let specifier = format!("{}{}", constants::STATE_IMPORT_PREFIX, segments.join("/"));
     let mut rel_path = PathBuf::new();
     for seg in &segments {
         rel_path.push(seg);

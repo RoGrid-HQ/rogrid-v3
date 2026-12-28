@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use rogrid_luau::Span;
 
-use crate::compiler::ir::Scope;
+use crate::compiler::ir::{Scope, TextEdit};
 use crate::compiler::types::{LuauType, TypeExpr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub struct StateDeclIr {
     pub visibility: StateVisibility,
     /// `true` when `State.player(nil :: Save?)` starts empty for DataStores.
     pub nullable: bool,
+    pub hidden: bool,
     /// Initial value / dictionary type lowered from the initial literal or type assertion.
     pub initial_type: TypeExpr,
     /// Populated during Stage 3 (`validate`) when the state schema is valid.
@@ -58,4 +59,53 @@ pub struct StateIr {
     pub state_importer_scopes: BTreeSet<Scope>,
     /// Keyed by declaring module's `relative_path`.
     pub modules: BTreeMap<PathBuf, StateModuleIr>,
+    pub files: BTreeMap<PathBuf, StateFileIr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StoreRef {
+    Local(Span),
+    Imported { target: String, field: String },
+}
+
+#[derive(Debug)]
+pub enum HintKey {
+    Simple(String),
+    Member {
+        access: String,
+        span: Span,
+        temp: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum StoreUse {
+    Visibility {
+        method: String,
+        arity: usize,
+        target: Option<StoreRef>,
+        span: Span,
+    },
+    Reassign {
+        target: StoreRef,
+        span: Span,
+    },
+    LiveTarget {
+        target: StoreRef,
+        span: Span,
+    },
+    Write {
+        target: StoreRef,
+        table: String,
+        runtime: String,
+        key: Option<HintKey>,
+        span: Span,
+        terminated: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct StateFileIr {
+    pub uses: Vec<StoreUse>,
+    pub edits: Vec<TextEdit>,
 }
