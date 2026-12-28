@@ -8,7 +8,8 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 
 use crate::compiler::ir::Scope;
 use crate::constants;
@@ -21,11 +22,83 @@ pub struct PlaceTarget<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "ConfigFile")]
 pub struct ProjectConfig {
     pub project: ProjectSection,
-    #[serde(default)]
+    pub dev: DevConfig,
     pub places: BTreeMap<String, PlaceConfig>,
+    pub place_order: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
+    project: ProjectSection,
+    #[serde(default)]
+    dev: DevConfig,
+    #[serde(default, deserialize_with = "read_places")]
+    places: Vec<(String, PlaceConfig)>,
+}
+
+// Capture the TOML deserializer's order before building the sorted lookup map.
+fn read_places<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<(String, PlaceConfig)>, D::Error> {
+    struct Places;
+    impl<'de> Visitor<'de> for Places {
+        type Value = Vec<(String, PlaceConfig)>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a table of places")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut places = Vec::new();
+            while let Some(entry) = map.next_entry()? {
+                places.push(entry);
+            }
+            Ok(places)
+        }
+    }
+    de.deserialize_map(Places)
+}
+
+impl From<ConfigFile> for ProjectConfig {
+    fn from(file: ConfigFile) -> Self {
+        Self {
+            project: file.project,
+            dev: file.dev,
+            place_order: file.places.iter().map(|(name, _)| name.clone()).collect(),
+            places: file.places.into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncTool {
+    Rojo,
+    Argon,
+    #[default]
+    None,
+}
+
+impl SyncTool {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rojo => "rojo",
+            Self::Argon => "argon",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevConfig {
+    #[serde(default)]
+    pub sync: SyncTool,
+    pub sync_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -41,6 +114,7 @@ pub struct ProjectSection {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaceConfig {
+    pub sync_port: Option<u16>,
     #[serde(default)]
     pub groups: Vec<String>,
     #[serde(default)]
@@ -169,14 +243,21 @@ impl ProjectConfig {
         }
     }
 
+    pub fn target_dir(&self, place: Option<&str>) -> PathBuf {
+        let out_root = self.out_dir_path();
+        match place {
+            Some(name) => out_root.join(constants::PLACES_DIR_NAME).join(name),
+            None => out_root,
+        }
+    }
+
     /// Returns all output targets (1 for single-place, 1 per configured place for multi-place).
     pub fn place_targets(&self) -> Vec<PlaceTarget<'_>> {
-        let out_root = self.out_dir_path();
         if !self.is_multi_place() {
             return vec![PlaceTarget {
                 place_name: None,
                 project_name: self.project.name.clone(),
-                base_dir: out_root,
+                base_dir: self.target_dir(None),
             }];
         }
 
@@ -185,7 +266,7 @@ impl ProjectConfig {
             .map(|place_name| PlaceTarget {
                 place_name: Some(place_name.as_str()),
                 project_name: format!("{}-{place_name}", self.project.name),
-                base_dir: out_root.join(constants::PLACES_DIR_NAME).join(place_name),
+                base_dir: self.target_dir(Some(place_name)),
             })
             .collect()
     }
@@ -225,4 +306,51 @@ pub fn parse_str(input: &str) -> Result<ProjectConfig, ConfigError> {
 
     validate::validate(&config)?;
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_defaults_and_place_order_survive_deserialization() {
+        let config =
+            parse_str("[project]\nname = 'Game'\n[places.zoo]\n[places.'a-b']\n[places.lobby]")
+                .unwrap();
+        assert_eq!(config.dev, DevConfig::default());
+        assert_eq!(config.place_order, ["zoo", "a-b", "lobby"]);
+        assert_eq!(config.places.keys().next().unwrap(), "a-b");
+        for (name, tool) in [
+            ("none", SyncTool::None),
+            ("rojo", SyncTool::Rojo),
+            ("argon", SyncTool::Argon),
+        ] {
+            let config = parse_str(&format!(
+                "[project]\nname='Game'\n[dev]\nsync='{name}'\nsync_port=65535"
+            ))
+            .unwrap();
+            assert_eq!(config.dev.sync, tool);
+            assert_eq!(config.dev.sync_port, Some(u16::MAX));
+        }
+    }
+
+    #[test]
+    fn invalid_sync_settings_are_rejected() {
+        for (input, message) in [
+            ("[dev]\nsync = 'other'", "unknown variant"),
+            ("[dev]\nport = 1234", "unknown field"),
+            ("[dev]\nsync_port = 0", "dev.sync_port"),
+            ("[dev]\nsync_port = 65536", "u16"),
+            ("[dev]\nsync_port = 1234\n[places.lobby]", "single-place"),
+            ("[places.lobby]\nsync_port = 0", "places.lobby.sync_port"),
+            (
+                "[places.a]\nsync_port = 1234\n[places.b]\nsync_port = 1234",
+                "duplicate `sync_port`",
+            ),
+            ("place_order = ['ignored']", "unknown field"),
+        ] {
+            let err = parse_str(&format!("[project]\nname='Game'\n{input}")).unwrap_err();
+            assert!(err.to_string().contains(message), "{input}: {err}");
+        }
+    }
 }

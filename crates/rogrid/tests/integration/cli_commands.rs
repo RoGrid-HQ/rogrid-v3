@@ -320,3 +320,283 @@ fn cli_init_refuses_dangling_and_gitignore_symlinks() {
     assert!(!out2.status.success());
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
 }
+
+#[test]
+fn init_records_only_enabled_sync_tools_and_comments_place_ids() {
+    let dir = TempDir::new("init-sync");
+    for tool in ["rojo", "argon", "none", "omitted"] {
+        let mut cmd = Command::new(rogrid_bin());
+        cmd.current_dir(dir.path())
+            .args(["init", tool, "--places", "zoo,arena", "--no-git", "-y"]);
+        if tool != "omitted" {
+            cmd.args(["--sync", tool]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let project = dir.path().join(tool);
+        let raw = std::fs::read_to_string(project.join("rogrid.toml")).unwrap();
+        let cfg = rogrid::config::load(&project).unwrap();
+        assert_eq!(cfg.place_order, ["zoo", "arena"]);
+        assert_eq!(raw.matches("# place_ids = []").count(), 2);
+        if matches!(tool, "none" | "omitted") {
+            assert!(!raw.contains("[dev]"));
+            assert_eq!(cfg.dev.sync, rogrid::config::SyncTool::None);
+        } else {
+            assert!(raw.contains(&format!("[dev]\nsync = \"{tool}\"")));
+            assert_eq!(cfg.dev.sync.as_str(), tool);
+        }
+    }
+}
+
+#[test]
+fn dev_rejects_bad_sync_arguments_before_starting_the_watcher() {
+    let dir = TempDir::new("dev-sync-options");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname='Game'\n[places.zoo]\n[places.arena]",
+    );
+    for (args, message) in [
+        (&["--sync", "rojo", "--no-sync"][..], "--no-sync"),
+        (&["--sync", "other"], "invalid value"),
+        (&["--sync-port", "0"], "invalid value"),
+        (&["--sync-port", "9000"], "single --place"),
+        (&["--place", ""], "at least one place name"),
+        (&["--place", " , "], "at least one place name"),
+        (
+            &["--place", "arena, zoo,", "--sync-port", "9000"],
+            "single --place",
+        ),
+        (&["--place", "zoo,missing"], "unknown place `missing`"),
+    ] {
+        let out = Command::new(rogrid_bin())
+            .current_dir(dir.path())
+            .arg("dev")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("watching"));
+    }
+    write_file(&dir.path().join("rogrid.toml"), "[project]\nname='Game'");
+    let out = Command::new(rogrid_bin())
+        .current_dir(dir.path())
+        .args(["dev", "--place", "zoo"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--place requires a multi-place project")
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("watching"));
+}
+
+#[cfg(unix)]
+const DEV_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(unix)]
+fn unused_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_waits_for_a_good_build_and_reports_one_child_exit_without_stopping() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let dir = TempDir::new("dev-sync-on-save");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname='Game'\n[dev]\nsync='rojo'\n[places.zoo]\n[places.arena]",
+    );
+    let source = dir.path().join("places/zoo/server/main.luau");
+    write_file(&source, "local = broken");
+    write_file(&dir.path().join("places/arena/server/main.luau"), "");
+    let tool = dir.path().join("argon");
+    write_file(
+        &tool,
+        r#"#!/bin/sh
+echo "private banner"
+[ -f "$2" ] || exit 1
+printf '%s\n' "$@" >> invocation
+echo "mock failure" >&2
+exit 9
+"#,
+    );
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let port = unused_port().to_string();
+    let mut child = Command::new(rogrid_bin())
+        .args([
+            "dev",
+            "--no-companion",
+            "--sync",
+            "argon",
+            "--place",
+            " zoo,",
+            "--sync-port",
+            &port,
+        ])
+        .env("PATH", dir.path())
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let readers = [
+        Box::new(stdout) as Box<dyn std::io::Read + Send>,
+        Box::new(stderr),
+    ]
+    .map(|stream| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    drop(tx);
+    let mut lines = Vec::new();
+    let mut wait_for = |needle: &str| {
+        while let Ok(line) = rx.recv_timeout(DEV_TEST_TIMEOUT) {
+            let found = line.contains(needle);
+            lines.push(line);
+            if found {
+                return true;
+            }
+        }
+        false
+    };
+    let ready = wait_for("watching");
+    let launched_early = dir.path().join("invocation").exists();
+    write_file(&source, "print('fixed')");
+    let exited = wait_for("mock failure");
+    let watching = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    child.wait().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    lines.extend(rx);
+    assert!(ready && !launched_early && exited && watching, "{lines:?}");
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains(&format!("localhost:{port}")) && joined.contains("exited unexpectedly"),
+        "{joined}"
+    );
+    assert_eq!(joined.matches("warn:").count(), 1);
+    let invocation = std::fs::read_to_string(dir.path().join("invocation")).unwrap();
+    let args: Vec<_> = invocation.lines().collect();
+    assert_eq!(args[0], "serve");
+    assert!(args[1].ends_with(".rogrid/places/zoo/default.project.json"));
+    assert_eq!(args[2..], ["--port", &port]);
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_termination_stops_sync_and_releases_port() {
+    use process_wrap::std::{CommandWrap, KillOnDrop};
+    use rogrid::constants;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const POLL: Duration = Duration::from_millis(10);
+    // Run this test binary as a real listening server behind a tool shim.
+    if let Ok(port) = std::env::var("ROGRID_TEST_SYNC_PORT") {
+        let _listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+        std::fs::write("sync-ready", "").unwrap();
+        std::thread::sleep(DEV_TEST_TIMEOUT);
+        return;
+    }
+
+    for signal in ["-TERM", "-HUP", "-INT"] {
+        let dir = TempDir::new("dev-shutdown");
+        write_file(
+            &dir.path().join("rogrid.toml"),
+            "[project]\nname='Game'\n[dev]\nsync='rojo'",
+        );
+        write_file(&dir.path().join("src/server/main.luau"), "");
+        let tool = dir.path().join("rojo");
+        write_file(
+            &tool,
+            r#"#!/bin/sh
+ROGRID_TEST_SYNC_PORT="$4" "$ROGRID_TEST_BINARY" --exact cli_commands::dev_termination_stops_sync_and_releases_port
+"#,
+        );
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let companion_port = unused_port();
+        drop(reservation);
+        let mut command = Command::new(rogrid_bin());
+        command
+            .args([
+                "dev",
+                "--port",
+                &companion_port.to_string(),
+                "--sync-port",
+                &port.to_string(),
+            ])
+            .current_dir(dir.path())
+            .env("PATH", dir.path())
+            .env(constants::PLUGIN_DIR_ENV, dir.path().join("plugins"))
+            .env("ROGRID_TEST_BINARY", std::env::current_exe().unwrap())
+            .stdout(Stdio::null());
+        let mut child = CommandWrap::from(command).wrap(KillOnDrop).spawn().unwrap();
+        let deadline = Instant::now() + DEV_TEST_TIMEOUT;
+        while !dir.path().join("sync-ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "sync did not start"
+            );
+            std::thread::sleep(POLL);
+        }
+        let lockfile = dir
+            .path()
+            .join(constants::DEFAULT_OUT_DIR)
+            .join(constants::COMPANION_LOCKFILE_NAME);
+        assert!(lockfile.is_file());
+        assert_eq!(
+            TcpListener::bind(("127.0.0.1", port)).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        while child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "dev did not shut down after {signal}"
+            );
+            std::thread::sleep(POLL);
+        }
+        assert!(
+            child.wait().unwrap().success(),
+            "unclean shutdown after {signal}"
+        );
+        assert!(!lockfile.exists());
+        TcpListener::bind(("127.0.0.1", port)).expect("sync port must be released on shutdown");
+        TcpListener::bind(("127.0.0.1", companion_port))
+            .expect("Companion port must be released on shutdown");
+    }
+}

@@ -335,6 +335,19 @@ mod tests {
     }
 
     #[test]
+    fn plugin_transport_accepts_sync_tool_wire_names() {
+        use crate::config::SyncTool;
+
+        let (_, transport) = PLUGIN_FILES
+            .iter()
+            .find(|(path, _)| *path == "transport.luau")
+            .expect("plugin/transport.luau must exist");
+        for tool in [SyncTool::Rojo, SyncTool::Argon] {
+            assert!(transport.contains(&format!("tool == {:?}", tool.as_str())));
+        }
+    }
+
+    #[test]
     fn plugin_config_wire_constants_match_rust_constants() {
         let (_, config_src) = PLUGIN_FILES
             .iter()

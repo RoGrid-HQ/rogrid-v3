@@ -15,7 +15,13 @@ export type StudioIdentity = {
 	gameId: number,
 }
 
+export type SyncInfo = {
+	tool: "rojo" | "argon",
+	port: number,
+}
+
 export type ServerInfo = {
+	sync: SyncInfo?,
 	project: string?,
 	places: { string },
 	compileStatus: CompileStatus,

@@ -169,10 +169,22 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 	errorLabel.Text = ""
 	errorLabel.Parent = content
 
-	-- Row 3: Development server fields (horizontal >= 296px, stacked vertically when narrow)
+	-- Row 3: Sync address for the connected place, separate from the Companion fields.
+	local syncLabel = Primitives.createInlineLabel(
+		content,
+		"",
+		Theme.TextSize.Instruction,
+		Theme.Colors.TextSecondary,
+		Theme.Font.Regular
+	)
+	syncLabel.Name = "SyncAddress"
+	syncLabel.LayoutOrder = 3
+	syncLabel.Visible = false
+
+	-- Row 4: Development server fields (horizontal >= 296px, stacked vertically when narrow)
 	local serverRow = Instance.new("Frame")
 	serverRow.Name = "DevelopmentServer"
-	serverRow.LayoutOrder = 3
+	serverRow.LayoutOrder = 4
 	serverRow.Size = UDim2.new(1, 0, 0, Theme.Size.FieldHeight)
 	serverRow.AutomaticSize = Enum.AutomaticSize.Y
 	serverRow.BackgroundTransparency = 1
@@ -229,10 +241,10 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 	portField.frame.LayoutOrder = 2
 	portField.frame.Size = UDim2.fromOffset(Theme.Size.PortFieldWidth, Theme.Size.FieldHeight)
 
-	-- Row 4: Primary Connect / Disconnect action button
+	-- Row 5: Primary Connect / Disconnect action button
 	local actionButton = Instance.new("TextButton")
 	actionButton.Name = "ConnectButton"
-	actionButton.LayoutOrder = 4
+	actionButton.LayoutOrder = 5
 	actionButton.Size = UDim2.new(1, 0, 0, Theme.Size.ButtonHeight)
 	actionButton.BackgroundColor3 = Theme.Colors.Accent
 	actionButton.BorderSizePixel = 0
@@ -373,6 +385,13 @@ function Widget.mount(container: Instance, actions: WidgetActions): WidgetHandle
 		local editable = state.status ~= "connected" and state.status ~= "connecting"
 		ipField.setEditable(editable)
 		portField.setEditable(editable)
+
+		local sync = if state.status == "connected" and state.server then state.server.sync else nil
+		syncLabel.Visible = sync ~= nil
+		if sync then
+			local tool = if sync.tool == "rojo" then "Rojo" else "Argon"
+			syncLabel.Text = string.format("%s  localhost:%d", tool, sync.port)
+		end
 
 		if state.status == "connected" then
 			instructionRow.Visible = true

@@ -10,7 +10,7 @@ use crate::compiler::CompileOutput;
 use crate::compiler::diagnostics::Severity;
 use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::schema::{EndpointSchema, ProjectSchema, StateSchema};
-use crate::config::ProjectConfig;
+use crate::config::{ProjectConfig, SyncTool};
 use crate::constants;
 
 pub fn now_unix_ms() -> u64 {
@@ -100,7 +100,18 @@ pub struct PingResponse {
     pub compile_status: String,
     pub error_count: usize,
     pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncInfo>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncInfo {
+    pub tool: SyncTool,
+    pub port: u16,
+}
+
+/// Keyed by the resolved place, or None for a single-place project.
+pub type ActiveSync = BTreeMap<Option<String>, SyncInfo>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +121,8 @@ pub struct PlaceInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub place_ids: Vec<u64>,
     pub connected_sessions: Vec<StudioSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +136,8 @@ pub struct StatusResponse {
     pub places: Vec<PlaceInfo>,
     pub compile: CompileSnapshot,
     pub sessions: Vec<StudioSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +158,8 @@ pub struct SchemaResponse {
 struct SessionEntry {
     connection_id: u64,
     outbound: mpsc::UnboundedSender<OutboundCommand>,
+    reported_project: Option<String>,
+    reported_place: Option<String>,
     session: StudioSession,
 }
 
@@ -155,12 +172,13 @@ struct InnerState {
     compile: CompileSnapshot,
     schema: ProjectSchema,
     sessions: BTreeMap<String, SessionEntry>,
+    sync: ActiveSync,
 }
 
 pub struct CompanionState {
     inner: RwLock<InnerState>,
     next_conn_id: AtomicU64,
-    compile_tx: broadcast::Sender<PingResponse>,
+    status_tx: broadcast::Sender<()>,
 }
 
 impl CompanionState {
@@ -173,7 +191,7 @@ impl CompanionState {
             }
             places.insert(name.clone(), (cfg.groups.clone(), cfg.place_ids.clone()));
         }
-        let (compile_tx, _) = broadcast::channel(constants::COMPANION_BROADCAST_CAPACITY);
+        let (status_tx, _) = broadcast::channel(constants::COMPANION_BROADCAST_CAPACITY);
         Self {
             inner: RwLock::new(InnerState {
                 project_name: config.project.name.clone(),
@@ -184,9 +202,10 @@ impl CompanionState {
                 compile: CompileSnapshot::default(),
                 schema: ProjectSchema::default(),
                 sessions: BTreeMap::new(),
+                sync: ActiveSync::new(),
             }),
             next_conn_id: AtomicU64::new(1),
-            compile_tx,
+            status_tx,
         }
     }
 
@@ -194,13 +213,19 @@ impl CompanionState {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn subscribe_compile_updates(&self) -> broadcast::Receiver<PingResponse> {
-        self.compile_tx.subscribe()
+    pub(super) fn subscribe_status(&self) -> broadcast::Receiver<()> {
+        self.status_tx.subscribe()
     }
 
-    pub fn update_from_compile(&self, output: &CompileOutput) {
-        let (ping, invalid_sessions) = {
+    pub fn update_sync(&self, sync: ActiveSync) {
+        self.inner.write().expect("companion state lock").sync = sync;
+        let _ = self.status_tx.send(());
+    }
+
+    pub fn update_from_compile(&self, output: &CompileOutput, sync: ActiveSync) {
+        let invalid_sessions = {
             let mut inner = self.inner.write().expect("companion state lock");
+            inner.sync = sync;
             inner.project_name = output.project.config.project.name.clone();
             inner.project_place_ids = output.project.config.project.place_ids.clone();
             inner.places.clear();
@@ -261,21 +286,28 @@ impl CompanionState {
                 inner.schema = output.schema.clone();
             }
 
-            // Re-validate active Studio sessions against any updated `rogrid.toml` config.
+            // Only Studio's attributes constrain a new resolution. A previous
+            // match by PlaceId may have moved or disappeared since the last build.
             let mut invalid = Vec::new();
-            for entry in inner.sessions.values() {
-                if let Err(reject) = validate_session_inner(
+            let mut sessions = std::mem::take(&mut inner.sessions);
+            for entry in sessions.values_mut() {
+                let session = &mut entry.session;
+                match validate_session_inner(
                     &inner,
                     Some(constants::COMPANION_PROTOCOL_VERSION),
-                    entry.session.project.as_deref(),
-                    entry.session.place.as_deref(),
-                    entry.session.place_id,
+                    entry.reported_project.as_deref(),
+                    entry.reported_place.as_deref(),
+                    session.place_id,
                 ) {
-                    invalid.push((entry.outbound.clone(), reject));
+                    Ok((project, place)) => {
+                        session.project = project;
+                        session.place = place;
+                    }
+                    Err(reject) => invalid.push((entry.outbound.clone(), reject)),
                 }
             }
-
-            (build_ping_response(&inner), invalid)
+            inner.sessions = sessions;
+            invalid
         };
 
         for (tx, reject) in invalid_sessions {
@@ -284,11 +316,11 @@ impl CompanionState {
                 retryable: reject.retryable,
             });
         }
-        let _ = self.compile_tx.send(ping);
+        let _ = self.status_tx.send(());
     }
 
     pub fn update_compile_error(&self, message: &str) {
-        let ping = {
+        {
             let mut inner = self.inner.write().expect("companion state lock");
             let next_rev = inner.compile.revision.saturating_add(1);
             inner.compile = CompileSnapshot {
@@ -307,9 +339,8 @@ impl CompanionState {
                 compiled_at_ms: now_unix_ms(),
                 revision: next_rev,
             };
-            build_ping_response(&inner)
-        };
-        let _ = self.compile_tx.send(ping);
+        }
+        let _ = self.status_tx.send(());
     }
 
     /// Validates a Studio plugin `hello` / `identity` payload against this server's protocol
@@ -325,15 +356,41 @@ impl CompanionState {
         validate_session_inner(&inner, protocol_version, project, place, place_id)
     }
 
+    /// Register the identity reported by Studio using the current protocol.
     pub fn upsert_session(
         &self,
         connection_id: u64,
         outbound: mpsc::UnboundedSender<OutboundCommand>,
-        mut session: StudioSession,
+        session: StudioSession,
     ) -> bool {
+        self.register_session(
+            connection_id,
+            outbound,
+            Some(constants::COMPANION_PROTOCOL_VERSION),
+            session,
+        )
+        .is_ok()
+    }
+
+    pub(super) fn register_session(
+        &self,
+        connection_id: u64,
+        outbound: mpsc::UnboundedSender<OutboundCommand>,
+        protocol_version: Option<u32>,
+        mut session: StudioSession,
+    ) -> Result<(), SessionReject> {
         let now = now_unix_ms();
         let replaced_outbound = {
             let mut inner = self.inner.write().expect("companion state lock");
+            let reported_project = session.project.take();
+            let reported_place = session.place.take();
+            (session.project, session.place) = validate_session_inner(
+                &inner,
+                protocol_version,
+                reported_project.as_deref(),
+                reported_place.as_deref(),
+                session.place_id,
+            )?;
 
             let replaced = if let Some(existing) = inner.sessions.get(&session.instance_id) {
                 session.connected_at_ms = existing.session.connected_at_ms;
@@ -344,7 +401,10 @@ impl CompanionState {
                 }
             } else {
                 if inner.sessions.len() >= constants::COMPANION_MAX_SESSIONS {
-                    return false;
+                    return Err(SessionReject {
+                        reason: "too many connected Studio sessions".into(),
+                        retryable: true,
+                    });
                 }
                 session.connected_at_ms = now;
                 None
@@ -355,6 +415,8 @@ impl CompanionState {
                 SessionEntry {
                     connection_id,
                     outbound,
+                    reported_project,
+                    reported_place,
                     session,
                 },
             );
@@ -363,7 +425,7 @@ impl CompanionState {
         if let Some(old_tx) = replaced_outbound {
             let _ = old_tx.send(OutboundCommand::Close);
         }
-        true
+        Ok(())
     }
 
     /// Updates `last_seen_ms` for an active session on heartbeat `ping`.
@@ -400,7 +462,16 @@ impl CompanionState {
 
     pub fn ping_response(&self) -> PingResponse {
         let inner = self.inner.read().expect("companion state lock");
-        build_ping_response(&inner)
+        build_ping_response(&inner, &None)
+    }
+
+    pub(super) fn session_status(&self, instance_id: &str) -> (PingResponse, Option<String>) {
+        let inner = self.inner.read().expect("companion state lock");
+        let place = inner
+            .sessions
+            .get(instance_id)
+            .and_then(|s| s.session.place.clone());
+        (build_ping_response(&inner, &place), place)
     }
 
     pub fn status_response(&self) -> StatusResponse {
@@ -425,6 +496,7 @@ impl CompanionState {
                     name: name.clone(),
                     groups: groups.clone(),
                     place_ids: place_ids.clone(),
+                    sync: inner.sync.get(&Some(name.clone())).copied(),
                     connected_sessions,
                 }
             })
@@ -438,6 +510,7 @@ impl CompanionState {
             places,
             compile: inner.compile.clone(),
             sessions,
+            sync: inner.sync.get(&None).copied(),
         }
     }
 
@@ -471,7 +544,7 @@ impl CompanionState {
     }
 }
 
-fn build_ping_response(inner: &InnerState) -> PingResponse {
+fn build_ping_response(inner: &InnerState, place: &Option<String>) -> PingResponse {
     PingResponse {
         protocol_version: constants::COMPANION_PROTOCOL_VERSION,
         project: inner.project_name.clone(),
@@ -480,6 +553,7 @@ fn build_ping_response(inner: &InnerState) -> PingResponse {
         compile_status: inner.compile.status.clone(),
         error_count: inner.compile.error_count,
         revision: inner.compile.revision,
+        sync: inner.sync.get(place).copied(),
     }
 }
 

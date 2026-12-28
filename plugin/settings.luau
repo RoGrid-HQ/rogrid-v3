@@ -12,10 +12,6 @@ export type PluginSettings = {
 
 local Settings = {}
 
-function Settings.isValidPort(port: number): boolean
-	return port >= Config.MIN_PORT and port <= Config.MAX_PORT and port == math.floor(port)
-end
-
 function Settings.load(plugin: Plugin): PluginSettings
 	local rawHost = plugin:GetSetting(Config.SETTINGS.HOST)
 	local host = if type(rawHost) == "string" and Transport.isLoopbackHost(rawHost)
@@ -23,7 +19,7 @@ function Settings.load(plugin: Plugin): PluginSettings
 		else Config.DEFAULT_HOST
 
 	local rawPort = plugin:GetSetting(Config.SETTINGS.PORT)
-	local port = if type(rawPort) == "number" and Settings.isValidPort(rawPort)
+	local port = if type(rawPort) == "number" and Transport.isValidPort(rawPort)
 		then rawPort
 		else Config.DEFAULT_PORT
 

@@ -335,3 +335,25 @@ fn rejects_reserved_alias_and_internal_scope_names() {
         );
     }
 }
+
+#[test]
+fn sync_config_keeps_toml_order_without_changing_build_order() {
+    let dir = TempDir::new("place-order");
+    let file = dir.path().join(constants::CONFIG_FILE_NAME);
+    let initial =
+        "[project]\nname='Game'\n[dev]\nsync='argon'\n[places.zoo]\nsync_port=8123\n[places.lobby]";
+    write_file(&file, initial);
+    let cfg = config::load(dir.path()).unwrap();
+    assert_eq!(cfg.dev.sync, config::SyncTool::Argon);
+    assert_eq!(cfg.places["zoo"].sync_port, Some(8123));
+    assert_eq!(cfg.place_order, ["zoo", "lobby"]);
+    assert_eq!(cfg.place_targets()[0].place_name, Some("lobby"));
+    write_file(&file, &format!("{initial}\n[places.arena]"));
+    assert_eq!(
+        config::load(dir.path()).unwrap().place_order,
+        ["zoo", "lobby", "arena"]
+    );
+    write_file(&file, &format!("{initial}\nsync_port=8123"));
+    let err = config::load(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("lobby") && err.contains("zoo") && err.contains("8123"));
+}

@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use rogrid::companion::CompanionServer;
+use rogrid::companion::state::{ActiveSync, SyncInfo};
 use rogrid::compiler::{CompileOptions, EmitMode, compile};
+use rogrid::config::SyncTool;
 use rogrid::constants;
 use rogrid::mcp;
 
@@ -81,6 +83,70 @@ fn open_ws(port: u16) -> TcpStream {
         "handshake failed: {resp}"
     );
     stream
+}
+
+fn read_status_frame(stream: &mut TcpStream) -> Value {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut header = [0; 2];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header[0], 0x81);
+    let length = match header[1] {
+        126 => {
+            let mut size = [0; 2];
+            stream.read_exact(&mut size).unwrap();
+            u16::from_be_bytes(size) as usize
+        }
+        short @ 0..=125 => short as usize,
+        _ => panic!("unexpected status frame size"),
+    };
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload).unwrap();
+    serde_json::from_slice(&payload).unwrap()
+}
+
+#[test]
+fn single_place_sync_is_live_in_studio_and_mcp_and_clears_on_exit() {
+    let dir = TempDir::new("single-sync");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname='Game'\n[dev]\nsync='rojo'",
+    );
+    let config = rogrid::config::load(dir.path()).unwrap();
+    let server = CompanionServer::start(dir.path(), &config, 0).unwrap();
+    let status = || {
+        let response = mcp::handle_request_json(dir.path(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rogrid_status","arguments":{}}}"#).unwrap();
+        response["result"]["structuredContent"].clone()
+    };
+    assert!(status().get("sync").is_none());
+    let sync = SyncInfo {
+        tool: SyncTool::Argon,
+        port: constants::DEFAULT_ARGON_PORT,
+    };
+    server.state().update_sync(ActiveSync::from([(None, sync)]));
+    let expected = json!({"tool":"argon", "port": constants::DEFAULT_ARGON_PORT});
+    assert_eq!(status()["sync"], expected);
+    let mut studio = open_ws(server.port());
+    studio
+        .write_all(&build_masked_text_frame(
+            &json!({
+                "type":"hello", "protocolVersion":constants::COMPANION_PROTOCOL_VERSION,
+                "instanceId":"single", "mode":"edit", "placeId":0,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let accepted = read_status_frame(&mut studio);
+    assert_eq!(accepted["server"]["sync"], expected);
+    server.state().update_sync(ActiveSync::new());
+    let update = read_status_frame(&mut studio);
+    assert_eq!(update["type"], "compile_status");
+    assert_eq!(update["server"]["revision"], accepted["server"]["revision"]);
+    assert!(update["server"].get("sync").is_none());
+    assert!(status().get("sync").is_none());
 }
 
 #[test]
@@ -231,7 +297,23 @@ return Combat
     );
 
     let mut server = CompanionServer::start(dir.path(), &compiled.project.config, 0).unwrap();
-    server.state().update_from_compile(&compiled);
+    let mut sync = ActiveSync::from([
+        (
+            Some("lobby".into()),
+            SyncInfo {
+                tool: SyncTool::Rojo,
+                port: constants::DEFAULT_ROJO_PORT,
+            },
+        ),
+        (
+            Some("arena".into()),
+            SyncInfo {
+                tool: SyncTool::Rojo,
+                port: constants::DEFAULT_ROJO_PORT + 2,
+            },
+        ),
+    ]);
+    server.state().update_from_compile(&compiled, sync.clone());
 
     // Rebuild must NOT prune `.rogrid/companion.json`.
     let rebuilt = compile(&CompileOptions {
@@ -293,6 +375,17 @@ return Combat
             .to_string(),
         ))
         .unwrap();
+
+    let lobby_info = json!({"tool":"rojo","port":constants::DEFAULT_ROJO_PORT});
+    let arena_info = json!({"tool":"rojo","port":constants::DEFAULT_ROJO_PORT + 2});
+    assert_eq!(
+        read_status_frame(&mut lobby_ws)["server"]["sync"],
+        lobby_info
+    );
+    assert_eq!(
+        read_status_frame(&mut arena_ws)["server"]["sync"],
+        arena_info
+    );
 
     // Reject a Studio window with wrong protocolVersion, wrong project, or unlisted placeId.
     for bad_hello in [
@@ -368,6 +461,20 @@ return Combat
     assert_eq!(status_body["project"], "battle-royale");
     assert_eq!(status_body["compile"]["status"], "ok");
     assert_eq!(status_body["sessions"].as_array().unwrap().len(), 2);
+    assert!(status_body.get("sync").is_none());
+    assert_eq!(status_body["places"][0]["sync"], arena_info);
+    assert_eq!(status_body["places"][1]["sync"], lobby_info);
+    sync.remove(&Some("arena".into()));
+    server.state().update_from_compile(&rebuilt, sync);
+    assert_eq!(
+        read_status_frame(&mut lobby_ws)["server"]["sync"],
+        lobby_info
+    );
+    assert!(
+        read_status_frame(&mut arena_ws)["server"]
+            .get("sync")
+            .is_none()
+    );
 
     // MCP `rogrid_places` groups each connected session under its place.
     let places_resp = mcp::handle_request_json(
@@ -614,4 +721,103 @@ fn companion_lockfile_refuses_symlinks() {
         "expected companion start to refuse symlinked lockfile"
     );
     assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+}
+
+#[test]
+fn adding_place_ids_matches_an_already_connected_studio_window() {
+    let dir = TempDir::new("live-place-ids");
+    let original = "[project]\nname='Game'\n[places.lobby]\n[places.arena]";
+    let cfg = rogrid::config::parse_str(original).unwrap();
+    let server = CompanionServer::start(dir.path(), &cfg, 0).unwrap();
+    let mut studio = open_ws(server.port());
+    studio
+        .write_all(&build_masked_text_frame(
+            &json!({
+                "type":"hello", "protocolVersion":constants::COMPANION_PROTOCOL_VERSION,
+                "instanceId":"lobby", "mode":"edit", "placeId":123,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let accepted = read_status_frame(&mut studio);
+    assert!(accepted.get("resolvedPlace").is_none());
+    assert!(accepted["server"].get("sync").is_none());
+
+    write_file(dir.path(), "places/lobby/server/main.luau", "");
+    write_file(dir.path(), "places/arena/server/main.luau", "");
+    let lobby = SyncInfo {
+        tool: SyncTool::Rojo,
+        port: constants::DEFAULT_ROJO_PORT,
+    };
+    let arena = SyncInfo {
+        port: lobby.port + 2,
+        ..lobby
+    };
+    let mut rebuild = |config: &str, sync: ActiveSync| {
+        write_file(dir.path(), "rogrid.toml", config);
+        let compiled = compile(&CompileOptions {
+            root_dir: dir.path().to_path_buf(),
+            out_dir: Some(dir.path().to_path_buf()),
+            emit_mode: EmitMode::Dev,
+        })
+        .unwrap();
+        assert!(!compiled.diagnostics.has_errors());
+        server.state().update_from_compile(&compiled, sync);
+        let update = read_status_frame(&mut studio);
+        assert_eq!(update["type"], "compile_status", "{update}");
+        let status = server.state().status_response();
+        assert_eq!(status.sessions.len(), 1);
+        assert_eq!(json!(status.sessions[0].place), update["resolvedPlace"]);
+        update
+    };
+
+    let added = rebuild(
+        &format!("{original}\nplace_ids=[123]"),
+        ActiveSync::from([(Some("arena".into()), arena)]),
+    );
+    assert_eq!(added["resolvedPlace"], "arena");
+    assert_eq!(added["server"]["sync"], json!(arena));
+
+    let moved = original.replace("[places.lobby]", "[places.lobby]\nplace_ids=[123]");
+    let lobby_sync = ActiveSync::from([(Some("lobby".into()), lobby)]);
+    let updated = rebuild(&moved, lobby_sync.clone());
+    assert_eq!(updated["resolvedPlace"], "lobby");
+    assert_eq!(updated["server"]["sync"], json!(lobby));
+
+    let renamed = rebuild(&moved.replace("Game", "Renamed"), lobby_sync.clone());
+    assert_eq!(renamed["server"]["project"], "Renamed");
+    assert_eq!(renamed["resolvedPlace"], "lobby");
+    assert_eq!(renamed["server"]["sync"], json!(lobby));
+    assert_eq!(
+        server.state().status_response().sessions[0]
+            .project
+            .as_deref(),
+        Some("Renamed")
+    );
+
+    // Even if lobby is still being served via --place, the window is unmatched.
+    let removed = rebuild(&original.replace("Game", "Renamed"), lobby_sync);
+    assert!(removed.get("resolvedPlace").is_none());
+    assert!(removed["server"].get("sync").is_none());
+    assert!(
+        server.state().status_response().sessions[0]
+            .project
+            .is_none()
+    );
+
+    // A subsequent Studio sync reports the actual attributes on the same connection.
+    studio
+        .write_all(&build_masked_text_frame(
+            &json!({
+                "type":"identity", "protocolVersion":constants::COMPANION_PROTOCOL_VERSION,
+                "instanceId":"lobby", "mode":"edit", "placeId":123,
+                "project":"Renamed", "place":"lobby",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let synced = read_status_frame(&mut studio);
+    assert_eq!(synced["type"], "accepted");
+    assert_eq!(synced["resolvedPlace"], "lobby");
+    assert_eq!(synced["server"]["sync"], json!(lobby));
 }

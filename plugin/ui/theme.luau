@@ -45,7 +45,6 @@ local Theme = {
 	},
 
 	Size = {
-		CardHeight = 166,
 		CompactWidthBreakpoint = 296,
 		NarrowHeaderBreakpoint = 228,
 		HeaderHeight = 22,

@@ -113,7 +113,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "rogrid_status",
-            "description": "Returns live `rogrid dev` status, latest compile diagnostics, declared places, and all connected Roblox Studio sessions.",
+            "description": "Returns live `rogrid dev` status, latest build diagnostics, active sync tools and ports, declared places, and connected Roblox Studio sessions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -192,15 +192,21 @@ fn tool_error(message: String) -> Value {
 
 fn handle_status(project_root: &Path) -> Value {
     match CompanionClient::from_project(project_root).and_then(|c| c.fetch_status()) {
-        Ok(status) => json!({
-            "running": true,
-            "protocolVersion": status.protocol_version,
-            "project": status.project,
-            "isMultiPlace": status.is_multi_place,
-            "places": status.places,
-            "compile": status.compile,
-            "sessions": status.sessions,
-        }),
+        Ok(status) => {
+            let mut response = json!({
+                "running": true,
+                "protocolVersion": status.protocol_version,
+                "project": status.project,
+                "isMultiPlace": status.is_multi_place,
+                "places": status.places,
+                "compile": status.compile,
+                "sessions": status.sessions,
+            });
+            if let Some(sync) = status.sync {
+                response["sync"] = json!(sync);
+            }
+            response
+        }
         Err(CompanionClientError::NotRunning) => offline_status(project_root, None),
         Err(CompanionClientError::BadRequest(err)) | Err(CompanionClientError::Http(err)) => {
             offline_status(project_root, Some(err))

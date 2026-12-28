@@ -23,6 +23,16 @@ pub fn validate(config: &ProjectConfig) -> Result<(), ConfigError> {
 
     validate_place_ids("`project.place_ids`", &config.project.place_ids)?;
 
+    if let Some(port) = config.dev.sync_port {
+        if config.is_multi_place() {
+            return Err(ConfigError::Validation {
+                message: "`dev.sync_port` is only for single-place projects; set `sync_port` under each `[places.<name>]` instead".into(),
+            });
+        }
+        validate_sync_port("dev", port)?;
+    }
+    let mut sync_ports = std::collections::BTreeMap::new();
+
     let mut seen_place_ids: BTreeSet<u64> = BTreeSet::new();
     let mut seen_places_ci: std::collections::BTreeMap<String, &str> =
         std::collections::BTreeMap::new();
@@ -42,6 +52,16 @@ pub fn validate(config: &ProjectConfig) -> Result<(), ConfigError> {
         std::collections::BTreeMap::new();
 
     for (place_name, place_cfg) in &config.places {
+        if let Some(port) = place_cfg.sync_port {
+            validate_sync_port(&format!("places.{place_name}"), port)?;
+            if let Some(other) = sync_ports.insert(port, place_name) {
+                return Err(ConfigError::Validation {
+                    message: format!(
+                        "duplicate `sync_port` {port} for places `{other}` and `{place_name}`"
+                    ),
+                });
+            }
+        }
         validate_place_ids(
             &format!("`places.{place_name}.place_ids`"),
             &place_cfg.place_ids,
@@ -90,6 +110,15 @@ pub fn validate(config: &ProjectConfig) -> Result<(), ConfigError> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_sync_port(section: &str, port: u16) -> Result<(), ConfigError> {
+    if port == 0 {
+        return Err(ConfigError::Validation {
+            message: format!("`{section}.sync_port` must be greater than zero"),
+        });
+    }
     Ok(())
 }
 

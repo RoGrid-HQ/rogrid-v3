@@ -400,14 +400,14 @@ fn rejected_frame(reason: &str, retryable: bool) -> Message {
     )
 }
 
-fn accepted_frame(state: &CompanionState, resolved_place: Option<&str>) -> Message {
-    let mut payload = json!({
-        "type": "accepted",
-        "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
-        "server": state.ping_response(),
-    });
-    if let Some(place) = resolved_place {
-        payload["resolvedPlace"] = Value::String(place.to_string());
+fn status_frame(state: &CompanionState, instance_id: &str, kind: &str) -> Message {
+    let (server, place) = state.session_status(instance_id);
+    let mut payload = json!({ "type": kind, "server": server });
+    if kind == "accepted" {
+        payload["protocolVersion"] = json!(constants::COMPANION_PROTOCOL_VERSION);
+    }
+    if let Some(place) = place {
+        payload["resolvedPlace"] = Value::String(place);
     }
     Message::Text(payload.to_string().into())
 }
@@ -466,7 +466,7 @@ async fn handle_studio_websocket(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let conn_id = state.next_connection_id();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<OutboundCommand>();
-    let mut compile_rx = state.subscribe_compile_updates();
+    let mut status_rx = state.subscribe_status();
 
     // Step 1: Strict handshake — wait for a valid `hello` within one absolute deadline
     // so repeated Ping/Pong frames cannot extend the handshake window indefinitely.
@@ -526,7 +526,27 @@ async fn handle_studio_websocket(
         }
     };
 
-    if let Err(reject) = validate_hello_payload(&hello_payload) {
+    let register = |payload: StudioHelloPayload| {
+        validate_hello_payload(&payload)?;
+        state.register_session(
+            conn_id,
+            outbound_tx.clone(),
+            payload.protocol_version,
+            StudioSession {
+                instance_id: payload.instance_id,
+                mode: payload.mode,
+                project: payload.project,
+                place: payload.place,
+                place_id: payload.place_id,
+                game_id: payload.game_id,
+                transport: "websocket".into(),
+                connected_at_ms: 0,
+                last_seen_ms: 0,
+            },
+        )
+    };
+    let mut registered_id = hello_payload.instance_id.clone();
+    if let Err(reject) = register(hello_payload) {
         let _ = ws_tx
             .send(rejected_frame(&reject.reason, reject.retryable))
             .await;
@@ -534,47 +554,8 @@ async fn handle_studio_websocket(
         return;
     }
 
-    let (resolved_project, resolved_place) = match state.validate_and_resolve_session(
-        hello_payload.protocol_version,
-        hello_payload.project.as_deref(),
-        hello_payload.place.as_deref(),
-        hello_payload.place_id,
-    ) {
-        Ok(resolved) => resolved,
-        Err(reject) => {
-            let _ = ws_tx
-                .send(rejected_frame(&reject.reason, reject.retryable))
-                .await;
-            let _ = ws_tx.send(Message::Close(None)).await;
-            return;
-        }
-    };
-
-    let mut registered_id = hello_payload.instance_id.clone();
-    if !state.upsert_session(
-        conn_id,
-        outbound_tx.clone(),
-        StudioSession {
-            instance_id: hello_payload.instance_id,
-            mode: hello_payload.mode,
-            project: resolved_project,
-            place: resolved_place.clone(),
-            place_id: hello_payload.place_id,
-            game_id: hello_payload.game_id,
-            transport: "websocket".to_string(),
-            connected_at_ms: 0,
-            last_seen_ms: 0,
-        },
-    ) {
-        let _ = ws_tx
-            .send(rejected_frame("too many connected Studio sessions", true))
-            .await;
-        let _ = ws_tx.send(Message::Close(None)).await;
-        return;
-    }
-
     if ws_tx
-        .send(accepted_frame(&state, resolved_place.as_deref()))
+        .send(status_frame(&state, &registered_id, "accepted"))
         .await
         .is_err()
     {
@@ -609,25 +590,11 @@ async fn handle_studio_websocket(
                     Some(OutboundCommand::Close) | None => break,
                 }
             }
-            update = compile_rx.recv() => {
+            update = status_rx.recv() => {
                 match update {
-                    Ok(server_info) => {
-                        let msg = json!({
-                            "type": "compile_status",
-                            "server": server_info,
-                        })
-                        .to_string();
-                        if ws_tx.send(Message::Text(msg.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let msg = json!({
-                            "type": "compile_status",
-                            "server": state.ping_response(),
-                        })
-                        .to_string();
-                        if ws_tx.send(Message::Text(msg.into())).await.is_err() {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let msg = status_frame(&state, &registered_id, "compile_status");
+                        if ws_tx.send(msg).await.is_err() {
                             break;
                         }
                     }
@@ -641,52 +608,18 @@ async fn handle_studio_websocket(
                         match serde_json::from_str::<WsClientMessage>(&text) {
                             Ok(WsClientMessage::Hello(payload))
                             | Ok(WsClientMessage::Identity(payload)) => {
-                                if let Err(reject) = validate_hello_payload(&payload) {
+                                if registered_id != payload.instance_id {
+                                    state.remove_session(&registered_id, conn_id);
+                                    registered_id = payload.instance_id.clone();
+                                }
+                                if let Err(reject) = register(payload) {
                                     let _ = ws_tx
                                         .send(rejected_frame(&reject.reason, reject.retryable))
                                         .await;
                                     break;
                                 }
-                                let (res_proj, res_place) = match state.validate_and_resolve_session(
-                                    payload.protocol_version,
-                                    payload.project.as_deref(),
-                                    payload.place.as_deref(),
-                                    payload.place_id,
-                                ) {
-                                    Ok(r) => r,
-                                    Err(reject) => {
-                                        let _ = ws_tx
-                                            .send(rejected_frame(&reject.reason, reject.retryable))
-                                            .await;
-                                        break;
-                                    }
-                                };
-                                if registered_id != payload.instance_id {
-                                    state.remove_session(&registered_id, conn_id);
-                                    registered_id = payload.instance_id.clone();
-                                }
-                                if !state.upsert_session(
-                                    conn_id,
-                                    outbound_tx.clone(),
-                                    StudioSession {
-                                        instance_id: payload.instance_id,
-                                        mode: payload.mode,
-                                        project: res_proj,
-                                        place: res_place.clone(),
-                                        place_id: payload.place_id,
-                                        game_id: payload.game_id,
-                                        transport: "websocket".to_string(),
-                                        connected_at_ms: 0,
-                                        last_seen_ms: 0,
-                                    },
-                                ) {
-                                    let _ = ws_tx
-                                        .send(rejected_frame("too many connected Studio sessions", true))
-                                        .await;
-                                    break;
-                                }
                                 if ws_tx
-                                    .send(accepted_frame(&state, res_place.as_deref()))
+                                    .send(status_frame(&state, &registered_id, "accepted"))
                                     .await
                                     .is_err()
                                 {
@@ -782,6 +715,16 @@ mod tests {
         assert!(!is_allowed_loopback_host("127.0.0.1:9999", 34873));
     }
 
+    // Timed socket reads can be interrupted when a parallel test reaps a child.
+    fn read_reply(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
+        loop {
+            match stream.read(buf) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result.unwrap(),
+            }
+        }
+    }
+
     #[test]
     fn websocket_handshake_accepts_rejects_and_preserves_reconnect_sessions() {
         let dir = unique_temp_dir("ws-multiplace");
@@ -816,7 +759,7 @@ groups = ["shared_ui"]
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             s.write_all(handshake.as_bytes()).unwrap();
             let mut b = [0u8; 1024];
-            let n = s.read(&mut b).unwrap();
+            let n = read_reply(&mut s, &mut b);
             assert!(String::from_utf8_lossy(&b[..n]).contains("101 Switching Protocols"));
             s
         };
@@ -839,7 +782,7 @@ groups = ["shared_ui"]
             .unwrap();
 
         let mut resp_buf = [0u8; 2048];
-        let n = ws_client.read(&mut resp_buf).unwrap();
+        let n = read_reply(&mut ws_client, &mut resp_buf);
         let reply = String::from_utf8_lossy(&resp_buf[..n]);
         assert!(
             reply.contains("\"type\":\"accepted\""),
@@ -854,7 +797,7 @@ groups = ["shared_ui"]
         ws_client
             .write_all(&build_masked_text_frame(r#"{"type":"ping"}"#))
             .unwrap();
-        let n = ws_client.read(&mut resp_buf).unwrap();
+        let n = read_reply(&mut ws_client, &mut resp_buf);
         assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("\"type\":\"pong\""));
 
         // Direct per-session outbound push works cleanly.
@@ -863,7 +806,7 @@ groups = ["shared_ui"]
                 .state()
                 .send_to_session("studio-lobby-1", r#"{"type":"custom_push"}"#.to_string())
         );
-        let n = ws_client.read(&mut resp_buf).unwrap();
+        let n = read_reply(&mut ws_client, &mut resp_buf);
         assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("custom_push"));
 
         // Closing the WebSocket removes the session immediately.
@@ -883,7 +826,7 @@ groups = ["shared_ui"]
         bad_ws
             .write_all(&build_masked_text_frame(r#"{"type":"hello"}"#))
             .unwrap();
-        let n = bad_ws.read(&mut resp_buf).unwrap();
+        let n = read_reply(&mut bad_ws, &mut resp_buf);
         let bad_reply = String::from_utf8_lossy(&resp_buf[..n]);
         assert!(
             bad_reply.contains("\"type\":\"rejected\"")

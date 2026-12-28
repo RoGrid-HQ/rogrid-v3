@@ -50,6 +50,8 @@ function Session.create(options: SessionOptions): SessionHandle
 		server = nil,
 		lastError = nil,
 	}
+	-- The server may resolve a place from PlaceId before Studio has synced its attributes.
+	local reportedIdentity = state.identity
 
 	local function notify()
 		if alive and options.onChange then
@@ -117,6 +119,7 @@ function Session.create(options: SessionOptions): SessionHandle
 				-- Keep status as connecting until server validates `hello` and replies `accepted`.
 				activeSocket = socket
 				state.identity = Studio.readIdentity()
+				reportedIdentity = state.identity
 				local sent = socket.send(Transport.buildIdentityPayload("hello", state.identity))
 				if not sent then
 					connectingInFlight = false
@@ -132,28 +135,18 @@ function Session.create(options: SessionOptions): SessionHandle
 				if not alive or connectionGen ~= gen then
 					return
 				end
-				if msg.type == "accepted" then
-					connectingInFlight = false
-					reconnectBlocked = false
-					state.status = "connected"
-					state.lastError = nil
-					if msg.server then
-						state.server = msg.server
+				if msg.type == "accepted" or msg.type == "compile_status" then
+					if msg.type == "accepted" then
+						connectingInFlight = false
+						reconnectBlocked = false
+						state.status = "connected"
+						state.lastError = nil
+						Settings.setActive(plugin, true)
 					end
-					if msg.resolvedPlace then
-						state.identity = {
-							instanceId = state.identity.instanceId,
-							mode = state.identity.mode,
-							project = state.identity.project,
-							place = msg.resolvedPlace,
-							placeId = state.identity.placeId,
-							gameId = state.identity.gameId,
-						}
-					end
-					Settings.setActive(plugin, true)
-					notify()
-				elseif msg.type == "compile_status" and msg.server then
 					state.server = msg.server
+					local identity = table.clone(reportedIdentity)
+					identity.place = msg.resolvedPlace or reportedIdentity.place
+					state.identity = identity
 					notify()
 				elseif msg.type == "rejected" or msg.type == "error" then
 					connectingInFlight = false
@@ -245,10 +238,17 @@ function Session.create(options: SessionOptions): SessionHandle
 				local socket = activeSocket
 				if socket then
 					local sent: boolean
-					if identityChanged(state.identity, nextIdentity) then
-						state.identity = nextIdentity
+					if identityChanged(reportedIdentity, nextIdentity) then
+						local changedPlace = reportedIdentity.placeId ~= nextIdentity.placeId
+							or reportedIdentity.gameId ~= nextIdentity.gameId
+						reportedIdentity = nextIdentity
+						-- Keep the last accepted status while synced attributes arrive in this window.
+						if changedPlace then
+							state.identity = nextIdentity
+							state.server = nil
+							notify()
+						end
 						sent = socket.send(Transport.buildIdentityPayload("identity", nextIdentity))
-						notify()
 					else
 						sent = socket.send({ type = "ping" })
 					end
@@ -293,7 +293,7 @@ function Session.create(options: SessionOptions): SessionHandle
 			notify()
 		end,
 		setPort = function(port: number)
-			if Settings.isValidPort(port) then
+			if Transport.isValidPort(port) then
 				reconnectBlocked = false
 				state.port = port
 				Settings.setPort(plugin, port)

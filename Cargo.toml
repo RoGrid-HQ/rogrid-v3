@@ -12,11 +12,12 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 cc = { version = "1", features = ["parallel"] }
 clap = { version = "4", features = ["derive"] }
 cliclack = "0.3"
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
 notify = "8"
+process-wrap = { version = "11.1", features = ["std"] }
 rogrid-luau = { path = "crates/rogrid-luau" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

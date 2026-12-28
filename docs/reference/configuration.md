@@ -19,20 +19,27 @@ name = "my-game"
 | [`project.name`](#name) | string | Required | Names your project |
 | [`project.out`](#out) | string | `".rogrid"` | Chooses the folder RoGrid builds into |
 | [`project.place_ids`](#place_ids) | list of numbers | `[]` | Limits syncing to certain Roblox places (single-place projects only) |
+| [`dev.sync`](#sync) | string | `"none"` | Chooses which Studio sync tool to start with `rogrid dev` |
+| [`dev.sync_port`](#sync_port) | number | Automatic | Sets the sync port for a single-place project |
 | [`places.<name>.groups`](#groups) | list of strings | `[]` | Adds shared groups of code to a place |
 | [`places.<name>.place_ids`](#place_ids-per-place) | list of numbers | `[]` | Limits syncing to certain Roblox places, for one place in your project |
+| [`places.<name>.sync_port`](#sync_port-per-place) | number | Automatic | Sets the sync port for one place in a multi-place project |
 
 That's the whole file. Any other key is an error, so a typo never gets silently ignored.
 
 ## Single-place projects
 
-Here is a single-place project using every setting available to it:
+Here is a single-place project that starts Rojo on a specific port.
 
 ```toml title="rogrid.toml"
 [project]
 name = "my-game"
 out = "build"
 place_ids = [1234567890]
+
+[dev]
+sync = "rojo"
+sync_port = 34880
 ```
 
 ### `name`
@@ -81,6 +88,25 @@ Once this is set, an unpublished Baseplate can't connect to Rojo, because its `P
 
 If your project has any `[places.<name>]` sections, set `place_ids` [on each place](#place_ids-per-place) instead.
 
+## Studio syncing
+
+### `sync`
+
+Choose `"rojo"` or `"argon"` to have `rogrid dev` start that tool after the first successful build. Install the tool and its Studio plugin first.
+
+```toml title="rogrid.toml"
+[dev]
+sync = "argon"
+```
+
+Leave this out or set it to `"none"` to manage syncing yourself. You can also use [`rogrid dev --sync rojo` or `rogrid dev --no-sync`](/tooling/cli/#rogrid-dev) for a single session.
+
+### `sync_port`
+
+Rojo starts at port `34872` and Argon at `8000`. RoGrid skips the Studio Companion port, even if another app is already using it. To pick a fixed port in a single-place project, set `sync_port` under `[dev]`. Use a whole number from `1` to `65535`.
+
+In a multi-place project, set this [on each place](#sync_port-per-place) instead. If you choose the same port as the running Companion, RoGrid warns you and skips syncing that place.
+
 ## Multi-place projects
 
 Add a `[places.<name>]` section for each place in your game. As soon as you have one, RoGrid builds every place separately:
@@ -88,6 +114,9 @@ Add a `[places.<name>]` section for each place in your game. As soon as you have
 ```toml title="rogrid.toml"
 [project]
 name = "my-game"
+
+[dev]
+sync = "rojo"
 
 [places.lobby]
 groups = ["ui"]
@@ -126,10 +155,10 @@ my-game/
         └── server/
 ```
 
-Every place also gets its own project file, so you choose which one to sync:
+Run `rogrid dev` to sync all three places. To work on just the lobby, select it by name.
 
 ```bash
-rojo serve .rogrid/places/lobby/default.project.json
+rogrid dev --place lobby
 ```
 
 :::tip
@@ -182,6 +211,22 @@ place_ids = [2345678901, 3456789012]
 ```
 
 An ID can only belong to one place. With these set, Studio Companion can also tell which of your places you have open, and won't connect if the synced code belongs to a different one.
+
+When syncing all places or several named places, RoGrid skips places without IDs. For an unpublished file, select one place with `rogrid dev --place lobby`. If you've set IDs for that place, they still apply.
+
+### `sync_port` per place
+
+RoGrid assigns ports in the order you list places in `rogrid.toml`. It skips the Companion port and any ports you've set yourself. With Rojo and the default Companion port, the first two places get `34872` and `34874`.
+
+To keep a place on the same port even if you reorder the list, set its port directly. Each place needs a different port between `1` and `65535`.
+
+```toml title="rogrid.toml"
+[places.arena]
+place_ids = [2345678901]
+sync_port = 34880
+```
+
+With one `--place`, RoGrid picks the first available port starting at the tool's default. It skips the Companion port and any `sync_port` you've set for other places. You can set `sync_port` for the selected place or pass `--sync-port` to choose the port yourself.
 
 ## What you don't need to configure
 

@@ -5,3 +5,4 @@ pub mod config;
 pub mod constants;
 pub mod mcp;
 pub mod plugin;
+mod sync;

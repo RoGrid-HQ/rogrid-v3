@@ -151,6 +151,31 @@ fn luau_lsp_typechecks_plugin_source_cleanly() {
         .to_path_buf();
 
     run_luau_analyze(&repo_root, &env.defs_plugin, None, &["plugin"]);
+
+    // Exercise both wire tool names and a build with no active sync server.
+    let fixture = TempDir::new("plugin-sync-types");
+    std::fs::copy(
+        repo_root.join("plugin/types.luau"),
+        fixture.path().join("types.luau"),
+    )
+    .unwrap();
+    write_file(
+        &fixture.path().join("status.luau"),
+        r#"--!strict
+local Types = require("./types")
+
+local function status(sync: Types.SyncInfo?): Types.ServerInfo
+    return { sync = sync, project = "Game", places = {}, compileStatus = "ok", errorCount = 0 }
+end
+
+return {
+    status(nil),
+    status({ tool = "rojo", port = 34874 }),
+    status({ tool = "argon", port = 8000 }),
+}
+"#,
+    );
+    run_luau_analyze(fixture.path(), &env.defs_plugin, None, &["status.luau"]);
 }
 
 #[test]

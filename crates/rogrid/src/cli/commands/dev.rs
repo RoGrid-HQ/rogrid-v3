@@ -8,17 +8,19 @@ use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::cli::output;
-use crate::companion::CompanionServer;
+use crate::companion::state::{ActiveSync, SyncInfo};
+use crate::companion::{CompanionServer, CompanionStartError};
 use crate::config::{self, ConfigError};
 use crate::constants;
-use crate::plugin;
+use crate::{plugin, sync};
 
 enum DevEvent {
     Fs(notify::Result<Event>),
+    SyncExited(sync::Exit),
     Shutdown,
 }
 
-pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
+pub(crate) fn run(port: Option<u16>, no_companion: bool, options: sync::Options) -> ExitCode {
     let Ok(root_dir) = output::current_project_dir() else {
         return ExitCode::FAILURE;
     };
@@ -33,41 +35,40 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
         Err(_) => None,
     };
 
-    // Canonicalize for reliable prefix comparison against OS watcher paths (e.g. macOS `/var`).
-    let watch_root = fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
-    let mut out_dir_rel = initial_config
-        .as_ref()
-        .map(|cfg| cfg.out_dir_path())
-        .unwrap_or_else(|| PathBuf::from(constants::DEFAULT_OUT_DIR));
-
-    output::print_dev_header();
-
-    let initial_compile = output::run_dev_compile(&root_dir, true);
-    if let Ok((ref out, _)) = initial_compile {
-        out_dir_rel = out.project.config.out_dir_path();
-    } else if let Err(ref err) = initial_compile {
-        output::print_compile_error(err);
+    if let Some(cfg) = &initial_config
+        && let Err(err) = options.validate(cfg)
+    {
+        output::print_error(&err, None);
+        return ExitCode::FAILURE;
     }
 
-    let mut companion_bind_failed = false;
-    let mut companion = if no_companion {
-        None
-    } else {
-        sync_outdated_plugins();
-        let started = start_companion_if_config_ready(&root_dir, port, &initial_compile);
-        if initial_compile.is_ok() && started.is_none() {
-            companion_bind_failed = true;
-        }
-        started
-    };
+    // Canonicalize for reliable prefix comparison against OS watcher paths (e.g. macOS `/var`).
+    let watch_root = fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
+    output::print_dev_header();
 
     let (tx, rx) = mpsc::channel::<DevEvent>();
     let shutdown_tx = tx.clone();
     if let Err(err) = ctrlc::set_handler(move || {
         let _ = shutdown_tx.send(DevEvent::Shutdown);
     }) {
-        output::print_warning(&format!("failed to install Ctrl+C handler: {err}"), None);
+        output::print_warning(&format!("failed to install shutdown handler: {err}"), None);
     }
+
+    let sync_tx = tx.clone();
+    let mut services = DevServices {
+        sync: sync::Manager::new(move |exit| {
+            let _ = sync_tx.send(DevEvent::SyncExited(exit));
+        }),
+        options,
+        companion: None,
+        occupied_port: None,
+        requested_port: (!no_companion)
+            .then_some(port.unwrap_or(constants::DEFAULT_COMPANION_PORT)),
+    };
+    if !no_companion {
+        sync_outdated_plugins();
+    }
+    let mut out_dir_rel = services.compile(&root_dir, true);
 
     let fs_tx = tx;
     let mut watcher = match notify::recommended_watcher(move |res| {
@@ -95,6 +96,10 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
     while let Ok(first) = rx.recv() {
         match first {
             DevEvent::Shutdown => break,
+            DevEvent::SyncExited(exit) => {
+                services.on_exit(exit);
+                continue;
+            }
             DevEvent::Fs(event) => {
                 if !event_is_relevant(&event, &watch_root, &out_dir_rel) {
                     continue;
@@ -111,6 +116,7 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
                     shutdown_requested = true;
                     break;
                 }
+                Ok(DevEvent::SyncExited(exit)) => services.on_exit(exit),
                 Ok(DevEvent::Fs(next)) => {
                     if event_is_relevant(&next, &watch_root, &out_dir_rel) {
                         deadline = Instant::now() + debounce;
@@ -123,36 +129,119 @@ pub fn run(port: Option<u16>, no_companion: bool) -> ExitCode {
             break;
         }
 
-        out_dir_rel = load_out_dir_rel(&root_dir);
-        match output::run_dev_compile(&root_dir, false) {
-            Ok((out, _)) => {
-                out_dir_rel = out.project.config.out_dir_path();
-                if let Some(ref mut server) = companion {
-                    server.sync_lockfile(&out.project.config);
-                    server.state().update_from_compile(&out);
-                } else if !no_companion && !companion_bind_failed {
-                    companion = start_companion_with_config(
-                        &root_dir,
-                        port,
-                        &out.project.config,
-                        Some(&out),
-                    );
-                    if companion.is_none() {
-                        companion_bind_failed = true;
-                    }
-                }
-            }
+        out_dir_rel = services.compile(&root_dir, false);
+    }
+
+    ExitCode::SUCCESS
+}
+
+struct DevServices {
+    sync: sync::Manager,
+    options: sync::Options,
+    companion: Option<CompanionServer>,
+    occupied_port: Option<u16>,
+    requested_port: Option<u16>,
+}
+
+impl DevServices {
+    fn compile(&mut self, root: &Path, initial: bool) -> PathBuf {
+        let out = match output::run_dev_compile(root, initial) {
+            Ok((out, _)) => out,
             Err(err) => {
                 output::print_compile_error(&err);
-                if let Some(ref server) = companion {
+                if let Some(server) = &self.companion {
                     server.state().update_compile_error(&err.to_string());
+                }
+                return load_out_dir_rel(root);
+            }
+        };
+        let config = &out.project.config;
+        let reserved_port = self.update_companion(root, config);
+
+        // Even a failed build can carry diagnostics for Companion. Only a successful
+        // build has fresh project files that are safe to serve.
+        if !out.diagnostics.has_errors() {
+            let (changed, warnings) =
+                self.sync
+                    .reconcile(root, config, &self.options, reserved_port);
+            for warning in warnings {
+                output::print_warning(&warning.message, warning.hint.as_deref());
+            }
+            if changed {
+                output::print_sync(&config.place_order, self.sync.active());
+            }
+        }
+        if let Some(server) = &self.companion {
+            server.state().update_from_compile(&out, self.active_sync());
+        }
+        config.out_dir_path()
+    }
+
+    /// Return the port sync must skip, including a failed bind to an occupied port.
+    fn update_companion(&mut self, root: &Path, config: &config::ProjectConfig) -> Option<u16> {
+        if let Some(server) = &mut self.companion {
+            server.sync_lockfile(config);
+        } else if let Some(port) = self.requested_port.take() {
+            match CompanionServer::start(root, config, port) {
+                Ok(server) => {
+                    output::print_kv("companion", &format!("127.0.0.1:{}", server.port()));
+                    self.companion = Some(server);
+                }
+                Err(err) => {
+                    if let CompanionStartError::AddrInUse { port } = err {
+                        self.occupied_port = Some(port);
+                    }
+                    output::print_warning(&err.to_string(), err.hint());
                 }
             }
         }
+
+        self.companion
+            .as_ref()
+            .map(CompanionServer::port)
+            .or(self.occupied_port)
     }
 
-    drop(companion);
-    ExitCode::SUCCESS
+    fn active_sync(&self) -> ActiveSync {
+        self.sync
+            .active()
+            .map(|t| {
+                (
+                    t.place.clone(),
+                    SyncInfo {
+                        tool: t.tool,
+                        port: t.port,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn on_exit(&mut self, exit: sync::Exit) {
+        let Some(target) = self.sync.exited(&exit) else {
+            return;
+        };
+        if let Some(server) = &self.companion {
+            server.state().update_sync(self.active_sync());
+        }
+        let place = target
+            .place
+            .map(|name| format!(" for `{name}`"))
+            .unwrap_or_default();
+        let status = match exit.status {
+            Ok(status) => status.to_string(),
+            Err(err) => err.to_string(),
+        };
+        let mut message = format!(
+            "`{} serve`{place} on port {} exited unexpectedly ({status})",
+            target.tool.as_str(),
+            target.port
+        );
+        if !exit.output.is_empty() {
+            message.push_str(&format!("\n  {}", exit.output.replace('\n', "\n  ")));
+        }
+        output::print_warning(&message, None);
+    }
 }
 
 fn sync_outdated_plugins() {
@@ -163,40 +252,6 @@ fn sync_outdated_plugins() {
                 &format!("failed to auto-update Studio plugin: {}", err.message),
                 err.hint.as_deref(),
             ),
-        }
-    }
-}
-
-fn start_companion_if_config_ready(
-    root_dir: &Path,
-    port: Option<u16>,
-    initial_compile: &Result<(crate::compiler::CompileOutput, u128), crate::compiler::CompileError>,
-) -> Option<CompanionServer> {
-    let Ok((out, _)) = initial_compile else {
-        // Error was already reported above; wait until `rogrid.toml` is fixed on save.
-        return None;
-    };
-    start_companion_with_config(root_dir, port, &out.project.config, Some(out))
-}
-
-fn start_companion_with_config(
-    root_dir: &Path,
-    port: Option<u16>,
-    cfg: &config::ProjectConfig,
-    compile_out: Option<&crate::compiler::CompileOutput>,
-) -> Option<CompanionServer> {
-    let requested_port = port.unwrap_or(constants::DEFAULT_COMPANION_PORT);
-    match CompanionServer::start(root_dir, cfg, requested_port) {
-        Ok(server) => {
-            if let Some(out) = compile_out {
-                server.state().update_from_compile(out);
-            }
-            output::print_kv("companion", &format!("127.0.0.1:{}", server.port()));
-            Some(server)
-        }
-        Err(err) => {
-            output::print_warning(&err.to_string(), err.hint());
-            None
         }
     }
 }
@@ -304,6 +359,27 @@ fn path_is_relevant(
 mod tests {
     use super::*;
     use notify::event::{RemoveKind, RenameMode};
+
+    #[test]
+    fn failed_companion_bind_keeps_the_port_reserved_across_builds() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = config::parse_str("[project]\nname='Game'").unwrap();
+        let mut services = DevServices {
+            sync: sync::Manager::new(|_| unreachable!()),
+            options: sync::Options::default(),
+            companion: None,
+            occupied_port: None,
+            requested_port: None,
+        };
+        let root = Path::new("root");
+        assert_eq!(services.update_companion(root, &config), None);
+        services.requested_port = Some(port);
+        assert_eq!(services.update_companion(root, &config), Some(port));
+        assert!(services.companion.is_none());
+        assert!(services.requested_port.is_none());
+        assert_eq!(services.update_companion(root, &config), Some(port));
+    }
 
     #[test]
     fn ignores_normalized_out_dir_and_access_events() {
