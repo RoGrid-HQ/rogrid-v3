@@ -58,7 +58,7 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 - Studio plugin Luau source lives at top-level `plugin/` (not inside `crates/`), must be `--!strict` with zero `:: any` casts, and keeps `plugin/ui/` decoupled from networking and Studio lifecycle (`transport.luau`, `session.luau`, `modes/`).
 - Keep Rust CLI constants (`crates/rogrid/src/constants.rs`) and Studio plugin config (`plugin/config.luau`) separate; verify shared wire values (port, protocol version, WS path, attribute names) stay in sync via tests rather than merging or codegenning them.
 - Companion/dev metadata, raw server remote error forwarding (`EXPOSE_SERVER_ERRORS`), and future inspector hooks must only emit in `EmitMode::Dev` and never leak into `rogrid build` (`EmitMode::Release`).
-- `crates/rogrid/src/plugin/`, `companion/`, and `mcp/` must not import from `compiler/features/*` internals; read compiler metadata through `CompileOutput` / `ProjectSchema` (`Feature::collect_schema`).
+- `crates/rogrid/src/plugin/`, `companion/`, `mcp/`, and `sync/` must not import from `compiler/features/*` internals; read compiler metadata through `CompileOutput` / `ProjectSchema` (`Feature::collect_schema`).
 - The local Companion server binds strictly to `127.0.0.1` and validates `Host` and browser `Origin`.
 
 ## Documentation

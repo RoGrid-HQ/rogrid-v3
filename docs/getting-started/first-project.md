@@ -27,12 +27,13 @@ RoGrid asks a few quick questions. Press Enter at each one to accept the default
 | Project name | `my-game` (your folder name) |
 | Project layout | Single-place |
 | Source folder layout | `src/` |
+| Studio sync tool | Rojo, or Argon if only Argon is installed |
 | Initialize a git repository? | Yes |
 
 If the folder is already inside a git repository, RoGrid skips the last question.
 
 :::tip
-To skip the prompts entirely, run `rogrid init my-game -y`.
+To skip the prompts and use Rojo, run `rogrid init my-game -y --sync rojo`. With `-y` alone, you manage syncing yourself.
 :::
 
 Your new project looks like this:
@@ -67,6 +68,7 @@ rogrid v0.1.1
 
   build       2 modules in 1ms
   companion   127.0.0.1:34873
+  sync        rojo (localhost:34872)
   watching    for changes...
 ```
 
@@ -74,22 +76,16 @@ Leave this running while you work. Every time you save, RoGrid rebuilds your pro
 
 ## Sync into Studio
 
-Open a second terminal in the same folder and start Rojo with the project file RoGrid created:
-
-```bash
-rojo serve .rogrid/default.project.json
-```
-
-Then, in Roblox Studio:
+`rogrid dev` starts the tool you picked after the first successful build. Look for the `sync` address in your terminal, then open Roblox Studio.
 
 1. Open a new Baseplate.
-2. Open the Rojo plugin from the **Plugins** tab.
-3. Click **Connect**, and accept the changes if Rojo asks you to confirm.
+2. Open Rojo or Argon from the **Plugins** tab.
+3. Check that the port matches the `sync` address. Click **Connect** and accept the changes if prompted.
 
 You'll find a `RoGrid` folder inside `ServerScriptService`, `StarterPlayerScripts`, and `ReplicatedStorage`. From here on, saving a file updates Studio automatically.
 
-:::note[Using Argon?]
-Run `argon serve .rogrid/default.project.json` instead, then connect from the Argon plugin.
+:::note[Chose None?]
+With `sync = "none"`, start `rojo serve .rogrid/default.project.json` or `argon serve .rogrid/default.project.json` in a second terminal. You can also run `rogrid dev --sync rojo` to try automatic syncing for one session.
 :::
 
 ## Add a sprint key

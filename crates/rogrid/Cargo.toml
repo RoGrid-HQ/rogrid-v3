@@ -12,6 +12,7 @@ futures-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 notify.workspace = true
+process-wrap.workspace = true
 rogrid-luau.workspace = true
 serde.workspace = true
 serde_json.workspace = true

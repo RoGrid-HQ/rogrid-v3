@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -7,6 +8,7 @@ use crate::cli::style::Styler;
 use crate::compiler::diagnostics::{Diagnostic, Severity};
 use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::{CompileError, CompileOptions, CompileOutput, EmitMode, compile};
+use crate::sync::Target;
 
 const KV_LABEL_WIDTH: usize = 11;
 const STATUS_LABEL_WIDTH: usize = 12;
@@ -68,6 +70,44 @@ pub fn print_kv(label: &str, value: &str) {
     let s = Styler::stdout();
     let padded = format!("{label:<KV_LABEL_WIDTH$}");
     println!("  {} {}", s.dim(&padded), value);
+}
+
+pub(crate) fn print_sync<'a>(place_order: &[String], targets: impl Iterator<Item = &'a Target>) {
+    let targets: BTreeMap<_, _> = targets.map(|t| (t.place.as_deref(), t)).collect();
+    let Some(first) = targets.values().next() else {
+        print_kv("sync", "stopped");
+        return;
+    };
+    let tool = first.tool.as_str();
+    let ids = |target: &Target| {
+        if target.place_ids.is_empty() {
+            String::new()
+        } else {
+            format!("  place_ids {:?}", target.place_ids)
+        }
+    };
+    if first.place.is_none() {
+        print_kv(
+            "sync",
+            &format!("{tool} (localhost:{}){}", first.port, ids(first)),
+        );
+        return;
+    }
+
+    print_kv("sync", tool);
+    let width = targets
+        .keys()
+        .filter_map(|name| name.map(str::len))
+        .max()
+        .unwrap_or_default();
+    for name in place_order {
+        if let Some(target) = targets.get(&Some(name.as_str())) {
+            print_kv(
+                "",
+                &format!("{name:<width$}  localhost:{}{}", target.port, ids(target)),
+            );
+        }
+    }
 }
 
 pub fn print_compile_error(err: &CompileError) {

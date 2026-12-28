@@ -34,6 +34,22 @@ function Transport.isLoopbackHost(host: string): boolean
 	return host == "127.0.0.1" or host == "localhost"
 end
 
+function Transport.isValidPort(port: number): boolean
+	return port >= Config.MIN_PORT and port <= Config.MAX_PORT and port == math.floor(port)
+end
+
+local function parseSync(raw: unknown): Types.SyncInfo?
+	if type(raw) ~= "table" then
+		return nil
+	end
+	local data = raw :: { [string]: unknown }
+	local tool, port = data.tool, data.port
+	if (tool == "rojo" or tool == "argon") and type(port) == "number" and Transport.isValidPort(port) then
+		return { tool = tool, port = port }
+	end
+	return nil
+end
+
 local function parseServerInfo(raw: unknown): ServerInfo?
 	if type(raw) ~= "table" then
 		return nil
@@ -57,6 +73,7 @@ local function parseServerInfo(raw: unknown): ServerInfo?
 	end
 
 	return {
+		sync = parseSync(data.sync),
 		project = if type(data.project) == "string" then data.project else nil,
 		places = places,
 		compileStatus = compileStatus,

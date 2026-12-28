@@ -9,7 +9,7 @@ use clap::Args;
 use crate::cli::output;
 use crate::cli::style::Styler;
 use crate::compiler::{CompileOptions, EmitMode, compile};
-use crate::config;
+use crate::config::{self, SyncTool};
 use crate::constants;
 
 const MINIMAL_ENTRYPOINT: &str = "--!strict\n";
@@ -27,6 +27,9 @@ pub struct InitArgs {
     /// Put `server/`, `client/`, and `shared/` directly at the project root instead of `src/`.
     #[arg(long)]
     pub no_src: bool,
+    /// Studio sync tool to run during `rogrid dev` (defaults to none without prompts).
+    #[arg(long, value_enum)]
+    pub sync: Option<SyncTool>,
     /// Skip running `git init` (still writes `.gitignore`).
     #[arg(long)]
     pub no_git: bool,
@@ -42,6 +45,7 @@ struct InitPlan {
     name: String,
     places: Vec<String>,
     use_src: bool,
+    sync: SyncTool,
     init_git: bool,
 }
 
@@ -90,7 +94,8 @@ fn resolve_plan_noninteractive(cwd: &Path, args: InitArgs) -> Result<InitPlan, S
     let places = parse_places_list(args.places.unwrap_or_default());
     validate_place_names(&places)?;
 
-    let toml_preview = render_rogrid_toml(&name, &places);
+    let sync = args.sync.unwrap_or_default();
+    let toml_preview = render_rogrid_toml(&name, &places, sync);
     config::parse_str(&toml_preview).map_err(|err| err.to_string())?;
 
     let init_git = !args.no_git && !is_inside_git_repo(&target_dir);
@@ -101,6 +106,7 @@ fn resolve_plan_noninteractive(cwd: &Path, args: InitArgs) -> Result<InitPlan, S
         name,
         places,
         use_src: !args.no_src,
+        sync,
         init_git,
     })
 }
@@ -186,7 +192,7 @@ fn resolve_plan_interactive(cwd: &Path, args: InitArgs) -> Result<Option<InitPla
                             return Err("Enter at least one place name".to_string());
                         }
                         validate_place_names(&parsed)?;
-                        let preview = render_rogrid_toml(&name_for_check, &parsed);
+                        let preview = render_rogrid_toml(&name_for_check, &parsed, SyncTool::None);
                         config::parse_str(&preview)
                             .map(|_| ())
                             .map_err(|err| err.to_string())
@@ -207,7 +213,7 @@ fn resolve_plan_interactive(cwd: &Path, args: InitArgs) -> Result<Option<InitPla
     };
 
     validate_place_names(&places)?;
-    let toml_preview = render_rogrid_toml(&name, &places);
+    let toml_preview = render_rogrid_toml(&name, &places, SyncTool::None);
     config::parse_str(&toml_preview).map_err(|err| err.to_string())?;
 
     let use_src = if args.no_src {
@@ -228,6 +234,17 @@ fn resolve_plan_interactive(cwd: &Path, args: InitArgs) -> Result<Option<InitPla
                 return Ok(None);
             }
         }
+    };
+
+    let sync = match args.sync {
+        Some(tool) => tool,
+        None => match select_sync_tool() {
+            Ok(tool) => tool,
+            Err(_) => {
+                let _ = cliclack::outro_cancel("Cancelled.");
+                return Ok(None);
+            }
+        },
     };
 
     let init_git = if args.no_git || is_inside_git_repo(&target_dir) {
@@ -251,8 +268,50 @@ fn resolve_plan_interactive(cwd: &Path, args: InitArgs) -> Result<Option<InitPla
         name,
         places,
         use_src,
+        sync,
         init_git,
     }))
+}
+
+fn select_sync_tool() -> io::Result<SyncTool> {
+    let rojo = on_path(SyncTool::Rojo);
+    let argon = on_path(SyncTool::Argon);
+    let hint = |tool: SyncTool, installed| {
+        let suffix = if installed { " (installed)" } else { "" };
+        format!(
+            "Run `{} serve` automatically during `rogrid dev`{suffix}",
+            tool.as_str()
+        )
+    };
+    cliclack::select("Studio sync tool")
+        .item(SyncTool::Rojo, "Rojo", hint(SyncTool::Rojo, rojo))
+        .item(SyncTool::Argon, "Argon", hint(SyncTool::Argon, argon))
+        .item(SyncTool::None, "None", "Manage Studio syncing yourself")
+        .initial_value(if argon && !rojo {
+            SyncTool::Argon
+        } else {
+            SyncTool::Rojo
+        })
+        .interact()
+}
+
+fn on_path(tool: SyncTool) -> bool {
+    let exe = format!("{}{}", tool.as_str(), env::consts::EXE_SUFFIX);
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|dir| {
+            let Ok(meta) = dir.join(&exe).metadata() else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return false;
+                }
+            }
+            meta.is_file()
+        })
+    })
 }
 
 fn execute_plan(plan: &InitPlan, interactive: bool) -> Result<(), String> {
@@ -387,7 +446,7 @@ fn build_planned_files(plan: &InitPlan) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     files.push((
         PathBuf::from(constants::CONFIG_FILE_NAME),
-        render_rogrid_toml(&plan.name, &plan.places),
+        render_rogrid_toml(&plan.name, &plan.places, plan.sync),
     ));
 
     let root_base = if plan.use_src {
@@ -454,11 +513,16 @@ fn build_planned_dirs(plan: &InitPlan) -> Vec<PathBuf> {
     dirs
 }
 
-fn render_rogrid_toml(name: &str, places: &[String]) -> String {
+fn render_rogrid_toml(name: &str, places: &[String], sync: SyncTool) -> String {
     let escaped_name = serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""));
     let mut out = format!("[project]\nname = {escaped_name}\n");
+    if sync != SyncTool::None {
+        out.push_str(&format!("\n[dev]\nsync = \"{}\"\n", sync.as_str()));
+    }
     for place in places {
-        out.push_str(&format!("\n[places.{place}]\ngroups = []\n"));
+        out.push_str(&format!(
+            "\n[places.{place}]\ngroups = []\n# place_ids = []\n"
+        ));
     }
     out
 }

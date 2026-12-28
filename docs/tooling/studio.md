@@ -5,11 +5,11 @@ description: See your live RoGrid build status in Roblox Studio, and share your 
 
 The Studio Companion is a small, optional plugin that connects Roblox Studio to `rogrid dev`. It shows whether Studio is connected, which project and place you have open, and whether your latest save built cleanly.
 
-It doesn't sync your code. Rojo or Argon still does that, and the two run side by side:
+Here's how the three tools work together.
 
 | Tool | Job |
 | --- | --- |
-| `rogrid dev` | Rebuilds your project on every save |
+| `rogrid dev` | Rebuilds your project on every save and runs your chosen sync tool |
 | Rojo or Argon | Syncs the result into Studio |
 | Studio Companion | Shows your connection and build status in Studio |
 
@@ -50,11 +50,7 @@ Start `rogrid dev` in your project folder:
 rogrid dev
 ```
 
-Then start Rojo in a second terminal, as usual:
-
-```bash
-rojo serve .rogrid/default.project.json
-```
+If you've [chosen a sync tool](/reference/configuration/#sync), RoGrid starts Rojo or Argon for you. Open its plugin in Studio and connect to the `sync` address shown in your terminal.
 
 The Companion connects on its own within a few seconds. It also reconnects if you restart `rogrid dev`. If Studio asks whether the plugin may connect to `127.0.0.1`, allow it. That address is your own computer.
 
@@ -78,6 +74,10 @@ Once you're connected, you'll also see your project name and the result of your 
 
 The build status updates on every save, so you can catch a mistake before you press Play. Until you fix it, Studio keeps your last working build.
 
+When `rogrid dev` runs Rojo or Argon, the panel also shows the sync address for the place you have open, like `Rojo  localhost:34874`. Use that address in the Rojo or Argon plugin. The IP and port fields in the RoGrid panel are for the Companion connection.
+
+If you're trying out an unpublished place with `rogrid dev --place lobby` and no `place_ids`, use the address in your terminal for the first sync. Once the code reaches Studio, the Companion can identify the place and show its address in the panel.
+
 ## Edit and Play sessions
 
 If your Edit window is connected when you press **Play**, the running server and client connect to `rogrid dev` too. This happens in the background, and the panel doesn't list them. If you've clicked **Disconnect**, they stay disconnected as well.
@@ -86,29 +86,20 @@ You can see all of them through the [`rogrid_status`](#use-it-with-ai-assistants
 
 ## Work with multiple places
 
-One `rogrid dev` covers every place in your project. Each place has its own project file, so run Rojo once for each place you want open:
+One `rogrid dev` covers every place in your project. Open each place in its own Studio window and connect Rojo or Argon to the matching port. The Companion uses the Roblox place ID or the synced code to show the place next to the project name, like `sky-arena · lobby`.
 
-```bash
-rojo serve .rogrid/places/lobby/default.project.json
-```
-
-```bash
-rojo serve .rogrid/places/arena/default.project.json --port 34880
-```
-
-Open each place in its own Studio window and connect Rojo to the matching port. The Companion works out which place each window belongs to from the synced code, and shows it next to the project name, like `sky-arena · lobby`.
-
-:::tip
-Rojo uses port `34872` by default and the Companion uses `34873`. Pick something else for your second Rojo server.
-:::
+For an unpublished local file, sync [one place at a time](/concepts/realms/#building-and-syncing-places) with `rogrid dev --place lobby`.
 
 ### Protect against the wrong place
 
-Once your places are published, you can add their IDs to `rogrid.toml`:
+To sync several places at once, add their IDs to `rogrid.toml`. RoGrid skips places without IDs.
 
 ```toml title="rogrid.toml"
 [project]
 name = "sky-arena"
+
+[dev]
+sync = "rojo"
 
 [places.lobby]
 place_ids = [1234567890]
@@ -123,13 +114,13 @@ Once you've set `place_ids`, Rojo won't connect to an unpublished Baseplate, bec
 
 ## Change the port
 
-If port `34873` is taken, `rogrid dev` prints a warning and keeps building without the Companion. This usually means `rogrid dev` is already running for another project. Start the second one on a different port:
+If port `34873` is taken, `rogrid dev` prints a warning and keeps building without the Companion. If you're working on two single-place projects, give the second one its own Companion and sync ports.
 
 ```bash
-rogrid dev --port 34874
+rogrid dev --port 34874 --sync-port 34880
 ```
 
-In the Companion panel, click **Disconnect** if you're connected, enter the new port, and click **Connect**. Leave the IP as `127.0.0.1`, since the plugin only connects to your own computer.
+In the Companion panel, click **Disconnect** if you're connected, enter `34874`, and click **Connect**. Leave the IP as `127.0.0.1`, since the plugin only connects to your own computer. Use `34880` in Rojo or Argon.
 
 ## Fix a rejected connection
 
@@ -169,7 +160,7 @@ Your assistant gets three tools. They only read information, so they never chang
 
 | Tool | What it returns |
 | --- | --- |
-| `rogrid_status` | Whether `rogrid dev` is running, the latest build errors, your places, and connected Studio sessions |
+| `rogrid_status` | Whether `rogrid dev` is running, the latest build errors, your places, active sync tools and ports, and connected Studio sessions |
 | `rogrid_places` | Every place in a multi-place project, its groups, and the Studio sessions connected to it |
 | `rogrid_schema` | Every remote and state in your project, with types, options, and source file. Accepts an optional `place`. |
 

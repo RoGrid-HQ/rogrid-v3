@@ -158,22 +158,37 @@ Remotes and state follow the same naming. If `Weapons.luau` has a remote, arena 
 
 ### Building and syncing places
 
-RoGrid builds every place at once, and each one gets its own project file. To work on the lobby, start Rojo with the lobby's file:
+RoGrid builds every place at once. Each one gets its own project file with just the code it needs. For example, the lobby gets nothing from the arena, the dungeon, or the combat group.
 
-```bash
-rojo serve .rogrid/places/lobby/default.project.json
-```
-
-The lobby's build only has the code it needs. Nothing from the arena, the dungeon, or the combat group is in there.
-
-:::tip[Avoid syncing into the wrong place]
-Add your Roblox place IDs to `rogrid.toml`, and Rojo will only sync the lobby into the lobby:
+To work on the lobby and arena together, choose a [sync tool](/reference/configuration/#sync) and add the Roblox place ID to each place's section in `rogrid.toml`. Use your own IDs here.
 
 ```toml title="rogrid.toml"
+[project]
+name = "my-game"
+
+[dev]
+sync = "rojo"
+
 [places.lobby]
 place_ids = [1234567890]
+
+[places.arena]
+groups = ["combat"]
+place_ids = [2345678901]
+
+[places.dungeon]
+groups = ["combat"]
 ```
-:::
+
+Run `rogrid dev` and open each place in its own Studio window. Connect the Rojo plugin to the address shown for that place. With the default ports, the lobby uses `localhost:34872` and the arena uses `localhost:34874`. Studio Companion uses the port in between.
+
+RoGrid skips any place without IDs when you sync all places or select several with `--place lobby,arena`. To try an unpublished dungeon in a local file, sync it on its own.
+
+```bash
+rogrid dev --place dungeon
+```
+
+RoGrid still builds every place. If the dungeon already has `place_ids`, those limits still apply.
 
 ### Startup order
 

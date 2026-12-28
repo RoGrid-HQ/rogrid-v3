@@ -106,6 +106,14 @@ pub const SOURCE_ROOT_DIRS: &[&str] = &[
 /// Debounce interval (milliseconds) for `rogrid dev` file watching.
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 100;
 
+/// Studio sync server defaults and supervision limits.
+pub const DEFAULT_ROJO_PORT: u16 = 34872;
+pub const DEFAULT_ARGON_PORT: u16 = 8000;
+pub const SYNC_LOG_CAPACITY_BYTES: usize = 4096;
+pub const SYNC_EXIT_POLL_MS: u64 = 100;
+pub const SYNC_PORT_RELEASE_RETRIES: usize = 6;
+pub const SYNC_PORT_RELEASE_RETRY_MS: u64 = 50;
+
 /// Maximum nested alias expansion depth when resolving Luau boundary types.
 pub const MAX_TYPE_RESOLUTION_DEPTH: usize = 32;
 

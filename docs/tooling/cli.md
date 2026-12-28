@@ -24,27 +24,30 @@ Creates a new project:
 rogrid init my-game
 ```
 
-RoGrid asks up to four questions:
+When you give RoGrid a folder name, it asks about these settings.
 
 | Prompt | Default |
 | --- | --- |
 | Project name | Your folder name |
 | Project layout | Single-place |
 | Source folder layout | `src/` |
+| Studio sync tool | Rojo, or Argon if only Argon is installed |
 | Initialize a git repository? | Yes |
 
 If you leave out the folder name, it asks for that first. If you choose a multi-place layout, it also asks for your place names. The git question is skipped inside an existing repository.
 
-To skip the questions, pass `-y`. Any option you don't set uses its default:
+RoGrid marks the tools it finds on your `PATH` as installed. Choose **None** to start your sync tool yourself.
+
+To skip the questions, pass `-y`. With `-y` or in a script, syncing defaults to `none`. To have RoGrid start Rojo for you, include `--sync rojo`.
 
 ```bash
-rogrid init my-game -y
+rogrid init my-game -y --sync rojo
 ```
 
 You can also start with several places in one project:
 
 ```bash
-rogrid init sky-arena --places lobby,arena -y
+rogrid init sky-arena --places lobby,arena --sync argon -y
 ```
 
 | Option | What it does |
@@ -53,6 +56,7 @@ rogrid init sky-arena --places lobby,arena -y
 | `--name <NAME>` | Project name. Defaults to the folder name. |
 | `--places <PLACES>` | Comma-separated place names for a multi-place project. |
 | `--no-src` | Puts `server/`, `client/`, and `shared/` at the project root instead of inside `src/`. |
+| `--sync <TOOL>` | Chooses `rojo`, `argon`, or `none` for `rogrid dev` and skips the sync prompt. |
 | `--no-git` | Skips `git init`. You still get a `.gitignore`. |
 | `-y`, `--yes` | Skips the questions and uses defaults. |
 
@@ -75,25 +79,42 @@ rogrid v0.1.1
 
   build       3 modules in 1ms
   companion   127.0.0.1:34873
+  sync        rojo (localhost:34872)
   watching    for changes...
 ```
 
 Leave it running while you work, and press Ctrl+C to stop it. If you save a mistake, RoGrid prints the error and keeps watching. Your last working build stays in place until you fix it.
 
-`rogrid dev` doesn't sync code into Studio by itself. Run Rojo or Argon alongside it, as shown in [Your first project](/getting-started/first-project/#sync-into-studio).
+If you chose Rojo or Argon during setup, RoGrid starts it after the first successful build. [Connect the matching Studio plugin](/getting-started/first-project/#sync-into-studio) to the address on the `sync` line. Ctrl+C stops the servers RoGrid started.
+
+You can change [your sync settings](/reference/configuration/#sync) in `rogrid.toml` or override them for one session with these options.
 
 | Option | What it does |
 | --- | --- |
 | `--port <PORT>` | Port for the [Studio Companion](/tooling/studio/). Defaults to `34873`. |
 | `--no-companion` | Watches and rebuilds without the Studio Companion connection. |
+| `--sync <TOOL>` | Uses `rojo`, `argon`, or `none` for this session. |
+| `--no-sync` | Same as `--sync none`. You can't combine it with `--sync`. |
+| `--sync-port <PORT>` | Sets the sync port for a single-place project or one place selected with `--place`. |
+| `--place <PLACES>` | In a multi-place project, syncs only the named places, such as `--place lobby,arena`. RoGrid still builds every place. |
 
-Working on two projects at once? Give the second one its own port:
+If syncing is off, RoGrid warns you when you pass `--place` or `--sync-port`. Choose a tool with `--sync` or set [`dev.sync`](/reference/configuration/#sync) in `rogrid.toml`.
+
+If a sync port is busy or a server exits, RoGrid keeps building on save. Free the port or fix the problem, then restart `rogrid dev`. Changing that place's sync settings in `rogrid.toml` also starts a new attempt.
+
+When syncing [multiple places](/concepts/realms/#building-and-syncing-places), RoGrid skips places without `place_ids`. You can work on an unpublished place by selecting just that place.
 
 ```bash
-rogrid dev --port 34874
+rogrid dev --sync rojo --place lobby --sync-port 34880
 ```
 
-Then enter the same port in the Studio Companion panel.
+Working on two single-place projects at once? Give the second one its own Companion and sync ports.
+
+```bash
+rogrid dev --port 34874 --sync-port 34880
+```
+
+Enter `34874` in the Studio Companion panel and `34880` in Rojo or Argon.
 
 ## rogrid check
 
