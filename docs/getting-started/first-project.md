@@ -53,7 +53,9 @@ Code in `server/` runs on the server, code in `client/` runs on each player's de
 
 You'll also see a `.rogrid/` folder. That's the output RoGrid builds for Roblox, so you never need to edit it, and it's already in your `.gitignore`.
 
-The `.luaurc` file next to it tells your editor how to follow RoGrid's imports. RoGrid keeps it up to date, so just commit it with your code. For full autocomplete, follow [Editor setup](/tooling/editor/).
+The `.luaurc` file next to it tells your editor how to follow RoGrid's imports. RoGrid keeps it up to date, so just commit it with your code.
+
+If you use VS Code or Cursor, just install the **Luau Language Server** extension by JohnnyMorganz. `rogrid init` creates `.vscode/settings.json` for you. If you already had that file or use Neovim, see [Editor setup](/tooling/editor/).
 
 ## Start the dev watcher
 

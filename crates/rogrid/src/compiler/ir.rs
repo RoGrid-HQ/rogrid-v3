@@ -293,6 +293,7 @@ struct BootScript {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EmitPlan {
     files: BTreeMap<PathBuf, String>,
+    deferred: BTreeSet<PathBuf>,
     luau_instance_keys: HashMap<PathBuf, PathBuf>,
     boot_scripts: BTreeMap<PathBuf, BootScript>,
     source_edits: BTreeMap<PathBuf, Vec<TextEdit>>,
@@ -426,6 +427,28 @@ impl EmitPlan {
 
     pub fn files(&self) -> &BTreeMap<PathBuf, String> {
         &self.files
+    }
+
+    /// Publish indexes only once the files they describe are available.
+    pub(crate) fn insert_deferred(
+        &mut self,
+        path: PathBuf,
+        contents: String,
+        diagnostics: &mut Diagnostics,
+    ) {
+        self.insert_checked(&path, contents, None, diagnostics);
+        self.deferred.insert(path);
+    }
+
+    pub(crate) fn write_order(&self) -> impl Iterator<Item = (&PathBuf, &String)> {
+        self.files
+            .iter()
+            .filter(|(path, _)| !self.deferred.contains(*path))
+            .chain(
+                self.deferred
+                    .iter()
+                    .filter_map(|path| self.files.get_key_value(path)),
+            )
     }
 
     pub fn is_empty(&self) -> bool {

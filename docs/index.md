@@ -87,7 +87,7 @@ A lot happens quietly behind those two files:
 - **A private wallet for each player.** Only the owner receives the balance. When the server deducts the price, the label updates automatically.
 
 :::tip[Get autocomplete in your editor]
-RoGrid writes a `.luaurc` file with strict mode and all of your `@` aliases, and keeps it up to date for you. Add the two `luau-lsp` settings from [Editor setup](/tooling/editor/) to get full autocomplete, including synced state.
+RoGrid keeps strict mode and your `@` aliases up to date in `.luaurc`. When you start a project with `rogrid init`, RoGrid also creates `.vscode/settings.json` for `luau-lsp` if it doesn't already exist. For an existing project or Neovim, follow [Editor setup](/tooling/editor/).
 :::
 
 Explore the full APIs in [Typed remotes](/networking/remotes/), [Runtime validation](/networking/validation/), and [State scopes](/state/scopes/).

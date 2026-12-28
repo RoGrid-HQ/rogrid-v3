@@ -11,7 +11,7 @@ pub struct RequireCall {
     pub target: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypeAliasDecl {
     pub name: String,
     pub exported: bool,
@@ -425,14 +425,14 @@ impl ModuleAnalyzer {
             Stat::TypeAlias {
                 name,
                 exported,
-                has_generics,
                 ty,
                 span,
+                ..
             } => {
                 self.type_aliases.push(TypeAliasDecl {
                     name: name.clone(),
                     exported: *exported,
-                    has_generics: *has_generics,
+                    has_generics: stat.has_generics(),
                     ty: ty.clone(),
                     scope_requires: self.current_scope_requires(),
                     span: *span,

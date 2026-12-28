@@ -78,6 +78,12 @@ pub const LUAU_LANGUAGE_MODE: &str = "strict";
 pub const ROJO_PROJECT_FILE_NAME: &str = "default.project.json";
 pub const OUT_SUBDIR_NAME: &str = "out";
 pub const OUT_MANIFEST_FILE_NAME: &str = ".rogrid-manifest.json";
+pub const EMIT_TEMP_PREFIX: &str = ".rogrid.tmp";
+pub const EMIT_RENAME_RETRIES: usize = 5;
+pub const EMIT_RENAME_RETRY_DELAY_MS: u64 = 20;
+pub const EMIT_STALE_TEMP_AGE_SECS: u64 = 60 * 60;
+pub const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+pub const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
 
 /// Managed folder name inside each Roblox service (`ServerScriptService/RoGrid`, etc.).
 pub const ROGRID_SERVICE_FOLDER: &str = "RoGrid";
@@ -342,6 +348,26 @@ pub const STATE_REACTIVE_MESSAGES: &[(&str, &str)] = &[
     ),
 ];
 
+/// User-owned editor settings scaffolded once by rogrid init.
+pub const VSCODE_DIR_NAME: &str = ".vscode";
+pub const VSCODE_SETTINGS_FILE: &str = "settings.json";
+pub const DEFAULT_VSCODE_SETTINGS: &str = r#"{
+  "luau-lsp.fflags.enableNewSolver": true,
+  "luau-lsp.sourcemap.enabled": true,
+  "luau-lsp.sourcemap.autogenerate": false,
+  "luau-lsp.sourcemap.sourcemapFile": ".rogrid/packages.sourcemap.json",
+  "luau-lsp.completion.imports.stringRequires.enabled": true,
+  "luau-lsp.ignoreGlobs": [
+    ".rogrid/out/**",
+    ".rogrid/places/**",
+    "Packages/**",
+    "ServerPackages/**",
+    "roblox_packages/**",
+    "roblox_server_packages/**"
+  ]
+}
+"#;
+
 /// Third-party package feature constants (Wally & Pesde).
 pub const ALIAS_PKG: &str = "pkg";
 pub const ALIAS_SERVER_PKG: &str = "server-pkg";
@@ -353,6 +379,35 @@ pub const PESDE_SERVER_DIR: &str = "roblox_server_packages";
 pub const WALLY_CONFIG_FILE: &str = "wally.toml";
 pub const PESDE_CONFIG_FILE: &str = "pesde.toml";
 pub const PACKAGE_CONFIG_FILES: &[&str] = &[WALLY_CONFIG_FILE, PESDE_CONFIG_FILE];
+pub const PACKAGE_LOCK_FILES: &[&str] = &["wally.lock", "pesde.lock"];
+pub const PESDE_INDEX_DIR: &str = ".pesde";
+pub const PACKAGES_SOURCEMAP_FILE: &str = "packages.sourcemap.json";
+pub const PACKAGE_LINKERS_DIR: &str = "pkg-linkers";
+pub const ROJO_META_SUFFIX: &str = ".meta.json";
+pub const ROJO_PROJECT_SUFFIX: &str = ".project.json";
+pub const ROJO_MODEL_SUFFIX: &str = ".model.json";
+pub const ROJO_SERVER_SUFFIX: &str = ".server";
+pub const ROJO_CLIENT_SUFFIX: &str = ".client";
+pub const ROJO_PLUGIN_SUFFIX: &str = ".plugin";
+pub const ROJO_SCRIPT_SUFFIXES: &[&str] =
+    &[ROJO_SERVER_SUFFIX, ROJO_CLIENT_SUFFIX, ROJO_PLUGIN_SUFFIX];
+pub const PACKAGE_DATA_EXTENSIONS: &[&str] = &["json", "jsonc", "toml", "yaml", "yml"];
+pub const PACKAGE_TEXT_EXTENSION: &str = "txt";
+pub const PACKAGE_LOCALIZATION_EXTENSION: &str = "csv";
+pub const ROJO_GAME_NAME: &str = "Game";
+pub const ROJO_DATA_MODEL_CLASS: &str = "DataModel";
+pub const ROJO_MODULE_CLASS: &str = "ModuleScript";
+pub const ROJO_FOLDER_CLASS: &str = "Folder";
+pub const ROJO_SCRIPT_CLASS: &str = "Script";
+pub const ROJO_LOCAL_SCRIPT_CLASS: &str = "LocalScript";
+pub const ROJO_STRING_VALUE_CLASS: &str = "StringValue";
+pub const ROJO_LOCALIZATION_TABLE_CLASS: &str = "LocalizationTable";
+/// Leave space for the generated extension within a filesystem component.
+pub const MAX_PACKAGE_STUB_SEGMENT_BYTES: usize = 255 - LUAU_DOT_EXTENSION.len();
+pub const PACKAGE_PARALLEL_PARSE_THRESHOLD: usize = 32;
+pub const MAX_PACKAGE_LINKER_DEPTH: usize = 64;
+/// Bound generated locals for generic defaults and renamed exports.
+pub const MAX_PACKAGE_TYPE_DEPENDENCIES: usize = 64;
 pub const PACKAGE_ROOT_DIRS: &[&str] = &[
     WALLY_SHARED_DIR,
     WALLY_SERVER_DIR,

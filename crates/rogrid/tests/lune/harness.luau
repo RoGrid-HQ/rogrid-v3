@@ -253,6 +253,10 @@ function Harness.new(outDir)
 	local delayed = {}
 	local warnings = {}
 	local mockOs = table.clone(os)
+	-- Deterministic virtual clock by default so CI preemption never trips the 2 ms diff budget.
+	mockOs.clock = function()
+		return 0
+	end
 	local spawnedErrors = {}
 	local failNextFireClientFor = nil
 

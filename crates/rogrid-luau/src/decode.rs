@@ -1,8 +1,9 @@
 use std::fmt;
 
 use crate::ast::{
-    AstTableIndexer, AstTableProp, AstType, Block, Expr, FunctionExpr, LocalBinding, LocalId, Stat,
-    TableItem, TableItemKind, UnaryOp,
+    AstFunctionType, AstTableIndexer, AstTableProp, AstType, AstTypeOrPack, AstTypePack, Block,
+    Expr, FunctionExpr, GenericParam, LocalBinding, LocalId, Stat, TableItem, TableItemKind,
+    UnaryOp,
 };
 use crate::{HotComment, Position, Span, SyntaxError, constants};
 
@@ -351,13 +352,15 @@ impl<'a> BinReader<'a> {
     fn read_stat_type_alias(&mut self) -> Result<Stat, DecodeError> {
         let name = self.read_string()?;
         let exported = self.read_bool()?;
-        let has_generics = self.read_bool()?;
+        let generics = self.read_generics(Self::read_type)?;
+        let generic_packs = self.read_generics(Self::read_pack)?;
         let ty = self.read_type()?;
         let span = self.read_span()?;
         Ok(Stat::TypeAlias {
             name,
             exported,
-            has_generics,
+            generics,
+            generic_packs,
             ty,
             span,
         })
@@ -719,6 +722,76 @@ impl<'a> BinReader<'a> {
         })
     }
 
+    fn read_generics<T>(
+        &mut self,
+        read: fn(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<Vec<GenericParam<T>>, DecodeError> {
+        let n = self.read_u32()?;
+        let mut params = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let name = self.read_string()?;
+            let span = self.read_span()?;
+            let (default_span, default) = if self.read_bool()? {
+                (Some(self.read_span()?), Some(read(self)?))
+            } else {
+                (None, None)
+            };
+            params.push(GenericParam {
+                name,
+                span,
+                default_span,
+                default,
+            });
+        }
+        Ok(params)
+    }
+
+    fn read_tail(&mut self) -> Result<Option<Box<AstTypePack>>, DecodeError> {
+        self.read_bool()?
+            .then(|| self.read_pack().map(Box::new))
+            .transpose()
+    }
+
+    fn read_pack(&mut self) -> Result<AstTypePack, DecodeError> {
+        self.enter()?;
+        let pack = match self.read_u8()? {
+            0 => AstTypePack::Explicit {
+                types: self.read_type_vec()?,
+                tail: self.read_tail()?,
+                span: self.read_span()?,
+            },
+            1 => AstTypePack::Variadic {
+                ty: Box::new(self.read_type()?),
+                span: self.read_span()?,
+            },
+            2 => AstTypePack::Generic {
+                name: self.read_string()?,
+                span: self.read_span()?,
+            },
+            3 => AstTypePack::Unsupported {
+                span: self.read_span()?,
+            },
+            tag => return Err(DecodeError::InvalidTag("AstTypePack", tag)),
+        };
+        self.leave();
+        Ok(pack)
+    }
+
+    #[inline(never)]
+    fn read_function_type(&mut self) -> Result<AstType, DecodeError> {
+        let signature = Box::new(AstFunctionType {
+            generics: self.read_generics(Self::read_type)?,
+            generic_packs: self.read_generics(Self::read_pack)?,
+            params: self.read_type_vec()?,
+            tail: self.read_tail()?,
+            return_pack: self.read_pack()?,
+        });
+        Ok(AstType::Function {
+            signature,
+            span: self.read_span()?,
+        })
+    }
+
     fn read_type(&mut self) -> Result<AstType, DecodeError> {
         self.enter()?;
         let tag = self.read_u8()?;
@@ -748,6 +821,11 @@ impl<'a> BinReader<'a> {
                 span: self.read_span()?,
             }),
             8 => Ok(AstType::Unknown),
+            9 => Ok(AstType::Typeof {
+                expr: Box::new(self.read_expr()?),
+                span: self.read_span()?,
+            }),
+            10 => self.read_function_type(),
             other => Err(DecodeError::InvalidTag("AstType", other)),
         };
         self.leave();
@@ -761,11 +839,24 @@ impl<'a> BinReader<'a> {
         } else {
             None
         };
+        let prefix_local = self
+            .read_bool()?
+            .then(|| self.read_u32().map(LocalId))
+            .transpose()?;
         let name = self.read_string()?;
-        let params = self.read_type_vec()?;
+        let n = self.read_u32()?;
+        let mut params = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            params.push(if self.read_bool()? {
+                AstTypeOrPack::Pack(self.read_pack()?)
+            } else {
+                AstTypeOrPack::Type(self.read_type()?)
+            });
+        }
         let span = self.read_span()?;
         Ok(AstType::Reference {
             prefix,
+            prefix_local,
             name,
             params,
             span,

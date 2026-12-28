@@ -308,6 +308,7 @@ pub fn lower_ast_type(ty: &AstType, scope_requires: &BTreeMap<String, String>) -
             name,
             params,
             span,
+            ..
         } => {
             if !params.is_empty() {
                 return TypeExpr::Unsupported { span: *span };
@@ -361,7 +362,9 @@ pub fn lower_ast_type(ty: &AstType, scope_requires: &BTreeMap<String, String>) -
             }),
             span: *span,
         },
-        AstType::Unsupported { span } => TypeExpr::Unsupported { span: *span },
+        AstType::Function { span, .. }
+        | AstType::Typeof { span, .. }
+        | AstType::Unsupported { span } => TypeExpr::Unsupported { span: *span },
         AstType::Unknown => TypeExpr::Unsupported {
             span: Span {
                 begin: rogrid_luau::Position { line: 0, column: 0 },

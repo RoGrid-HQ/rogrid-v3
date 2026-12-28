@@ -1,4 +1,5 @@
 #include "ast_bin.h"
+#include "Luau/Cst.h"
 
 #include <cstdint>
 #include <cstring>
@@ -13,7 +14,7 @@ namespace
 {
 
 constexpr uint32_t BIN_MAGIC = 0x52474153; // "RGAS"
-constexpr uint8_t BIN_VERSION = 2;
+constexpr uint8_t AST_BIN_VERSION = 3;
 
 enum StatTag : uint8_t
 {
@@ -71,6 +72,16 @@ enum TypeTag : uint8_t
     TYPE_TABLE = 6,
     TYPE_UNSUPPORTED = 7,
     TYPE_UNKNOWN = 8,
+    TYPE_TYPEOF = 9,
+    TYPE_FUNCTION = 10,
+};
+
+enum PackTag : uint8_t
+{
+    PACK_EXPLICIT = 0,
+    PACK_VARIADIC = 1,
+    PACK_GENERIC = 2,
+    PACK_UNSUPPORTED = 3,
 };
 
 class BinWriter
@@ -150,15 +161,16 @@ public:
 class AstSerializer
 {
 public:
-    explicit AstSerializer(BinWriter& writer)
+    AstSerializer(BinWriter& writer, const Luau::CstNodeMap& cst)
         : w(writer)
+        , cst(cst)
     {
     }
 
     void writeParseResult(const Luau::ParseResult& result)
     {
         w.u32(BIN_MAGIC);
-        w.u8(BIN_VERSION);
+        w.u8(AST_BIN_VERSION);
         w.u64(static_cast<uint64_t>(result.lines));
 
         w.u32(static_cast<uint32_t>(result.hotcomments.size()));
@@ -181,6 +193,7 @@ public:
 
 private:
     BinWriter& w;
+    const Luau::CstNodeMap& cst;
     std::unordered_map<const Luau::AstLocal*, uint32_t> localIds;
 
     uint32_t idForLocal(const Luau::AstLocal* local)
@@ -370,7 +383,7 @@ private:
             w.u8(STAT_TYPE_ALIAS);
             w.cstr(alias->name.value);
             w.boolean(alias->exported);
-            w.boolean(alias->generics.size > 0 || alias->genericPacks.size > 0);
+            writeGenerics(alias->generics, alias->genericPacks);
             writeType(alias->type);
             w.span(alias->location);
             return;
@@ -756,6 +769,100 @@ private:
         w.span(expr->location);
     }
 
+    void writeGenerics(const Luau::AstArray<Luau::AstGenericType*>& types, const Luau::AstArray<Luau::AstGenericTypePack*>& packs)
+    {
+        w.u32(static_cast<uint32_t>(types.size));
+        for (const auto* param : types)
+        {
+            w.cstr(param->name.value);
+            w.span(param->location);
+            w.boolean(param->defaultValue != nullptr);
+            if (param->defaultValue)
+            {
+                // Capture the outer location even when writeType strips parentheses.
+                w.span(typeLocation(param->defaultValue));
+                writeType(param->defaultValue);
+            }
+        }
+
+        w.u32(static_cast<uint32_t>(packs.size));
+        for (const auto* param : packs)
+        {
+            w.cstr(param->name.value);
+            w.span(param->location);
+            w.boolean(param->defaultValue != nullptr);
+            if (param->defaultValue)
+            {
+                w.span(packLocation(param->defaultValue));
+                writePack(param->defaultValue);
+            }
+        }
+    }
+
+    void writeTypeList(const Luau::AstTypeList& list)
+    {
+        w.u32(static_cast<uint32_t>(list.types.size));
+        for (const auto* type : list.types)
+            writeType(type);
+        w.boolean(list.tailType != nullptr);
+        if (list.tailType)
+            writePack(list.tailType);
+    }
+
+    Luau::Location typeLocation(const Luau::AstType* type) const
+    {
+        Luau::Location loc = type->location;
+        if (const auto* fn = type->as<Luau::AstTypeFunction>())
+            loc.extend(packLocation(fn->returnTypes));
+        return loc;
+    }
+
+    // Explicit arguments may span only '('. For a single return type the
+    // parser can stop at ')' even when the inner type continues with |, & or ?.
+    Luau::Location packLocation(Luau::AstTypePack* pack) const
+    {
+        Luau::Location loc = pack ? pack->location : Luau::Location();
+        if (const auto* args = pack ? pack->as<Luau::AstTypePackExplicit>() : nullptr)
+        {
+            if (const auto* node = cst.find(pack); node && *node)
+            {
+                const auto* parens = (*node)->as<Luau::CstTypePackExplicit>();
+                if (parens && parens->closeParenthesesPosition != Luau::Position::missing())
+                {
+                    auto end = parens->closeParenthesesPosition;
+                    ++end.column;
+                    if (loc.end < end)
+                        loc.end = end;
+                }
+            }
+            if (args->typeList.types.size == 1)
+                loc.extend(typeLocation(args->typeList.types.data[0]));
+        }
+        return loc;
+    }
+
+    void writePack(Luau::AstTypePack* pack)
+    {
+        if (const auto* explicitPack = pack ? pack->as<Luau::AstTypePackExplicit>() : nullptr)
+        {
+            w.u8(PACK_EXPLICIT);
+            writeTypeList(explicitPack->typeList);
+        }
+        else if (const auto* variadic = pack ? pack->as<Luau::AstTypePackVariadic>() : nullptr)
+        {
+            w.u8(PACK_VARIADIC);
+            writeType(variadic->variadicType);
+        }
+        else if (const auto* generic = pack ? pack->as<Luau::AstTypePackGeneric>() : nullptr)
+        {
+            w.u8(PACK_GENERIC);
+            w.cstr(generic->genericName.value);
+        }
+        else
+            w.u8(PACK_UNSUPPORTED);
+        w.span(packLocation(pack));
+    }
+
     void writeType(const Luau::AstType* ty)
     {
         if (!ty)
@@ -796,11 +903,38 @@ private:
             {
                 w.boolean(false);
             }
+            w.boolean(ref->prefixLocal != nullptr);
+            if (ref->prefixLocal)
+                w.u32(idForLocal(ref->prefixLocal));
             w.cstr(ref->name.value);
             w.u32(static_cast<uint32_t>(ref->parameters.size));
             for (const Luau::AstTypeOrPack& param : ref->parameters)
-                writeType(param.type);
+            {
+                w.boolean(param.typePack != nullptr);
+                if (param.typePack)
+                    writePack(param.typePack);
+                else
+                    writeType(param.type);
+            }
             w.span(ref->location);
+            return;
+        }
+
+        if (const auto* tof = ty->as<Luau::AstTypeTypeof>())
+        {
+            w.u8(TYPE_TYPEOF);
+            writeExpr(tof->expr);
+            w.span(tof->location);
+            return;
+        }
+
+        if (const auto* fn = ty->as<Luau::AstTypeFunction>())
+        {
+            w.u8(TYPE_FUNCTION);
+            writeGenerics(fn->generics, fn->genericPacks);
+            writeTypeList(fn->argTypes);
+            writePack(fn->returnTypes);
+            w.span(typeLocation(fn));
             return;
         }
 
@@ -876,7 +1010,7 @@ private:
 std::vector<uint8_t> serializeParseResultBin(const Luau::ParseResult& result)
 {
     BinWriter writer;
-    AstSerializer serializer(writer);
+    AstSerializer serializer(writer, result.cstNodeMap);
     serializer.writeParseResult(result);
     return writer.out;
 }

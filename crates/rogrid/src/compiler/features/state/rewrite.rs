@@ -387,21 +387,12 @@ impl Pass<'_> {
             }
             let name = self.fresh(STATE_VALUE_LOCAL, param.id.0);
             self.edit(param.span.begin, param.span.end, name.clone());
-            if let Some(annotation) = &param.annotation {
-                let at = match annotation {
-                    rogrid_luau::AstType::Nil { span }
-                    | rogrid_luau::AstType::Reference { span, .. }
-                    | rogrid_luau::AstType::LiteralBool { span, .. }
-                    | rogrid_luau::AstType::LiteralString { span, .. }
-                    | rogrid_luau::AstType::Union { span, .. }
-                    | rogrid_luau::AstType::Intersection { span, .. }
-                    | rogrid_luau::AstType::Table { span, .. }
-                    | rogrid_luau::AstType::Unsupported { span } => Some(span.begin),
-                    rogrid_luau::AstType::Unknown => None,
-                };
-                if let Some(at) = at {
-                    self.edit(at, at, "() -> ".into());
-                }
+            if let Some(span) = param
+                .annotation
+                .as_ref()
+                .and_then(rogrid_luau::AstType::span)
+            {
+                self.edit(span.begin, span.begin, "() -> ".into());
             }
             self.getters.insert(param.id, name);
         }

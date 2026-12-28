@@ -5,7 +5,7 @@ use crate::Span;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalId(pub u32);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocalBinding {
     pub id: LocalId,
     pub name: String,
@@ -71,7 +71,8 @@ pub enum Stat {
     TypeAlias {
         name: String,
         exported: bool,
-        has_generics: bool,
+        generics: Vec<GenericTypeParam>,
+        generic_packs: Vec<GenericTypePackParam>,
         ty: AstType,
         span: Span,
     },
@@ -128,6 +129,11 @@ pub enum Stat {
 }
 
 impl Stat {
+    pub fn has_generics(&self) -> bool {
+        matches!(self, Self::TypeAlias { generics, generic_packs, .. }
+            if !generics.is_empty() || !generic_packs.is_empty())
+    }
+
     pub fn span(&self) -> Span {
         match self {
             Self::Local { span, .. }
@@ -352,15 +358,24 @@ impl Expr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AstType {
     Nil {
         span: Span,
     },
     Reference {
         prefix: Option<String>,
+        prefix_local: Option<LocalId>,
         name: String,
-        params: Vec<AstType>,
+        params: Vec<AstTypeOrPack>,
+        span: Span,
+    },
+    Typeof {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Function {
+        signature: Box<AstFunctionType>,
         span: Span,
     },
     LiteralBool {
@@ -390,16 +405,91 @@ pub enum AstType {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AstTableProp {
     pub name: String,
     pub ty: AstType,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AstTableIndexer {
     pub key: AstType,
     pub value: AstType,
     pub span: Span,
+}
+
+impl AstType {
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Self::Nil { span }
+            | Self::Reference { span, .. }
+            | Self::Typeof { span, .. }
+            | Self::Function { span, .. }
+            | Self::LiteralBool { span, .. }
+            | Self::LiteralString { span, .. }
+            | Self::Union { span, .. }
+            | Self::Intersection { span, .. }
+            | Self::Table { span, .. }
+            | Self::Unsupported { span } => Some(*span),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericParam<T> {
+    pub name: String,
+    pub default: Option<T>,
+    pub default_span: Option<Span>,
+    pub span: Span,
+}
+
+pub type GenericTypeParam = GenericParam<AstType>;
+pub type GenericTypePackParam = GenericParam<AstTypePack>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AstTypeOrPack {
+    Type(AstType),
+    Pack(AstTypePack),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AstTypePack {
+    Explicit {
+        types: Vec<AstType>,
+        tail: Option<Box<AstTypePack>>,
+        span: Span,
+    },
+    Variadic {
+        ty: Box<AstType>,
+        span: Span,
+    },
+    Generic {
+        name: String,
+        span: Span,
+    },
+    Unsupported {
+        span: Span,
+    },
+}
+
+impl AstTypePack {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Explicit { span, .. }
+            | Self::Variadic { span, .. }
+            | Self::Generic { span, .. }
+            | Self::Unsupported { span } => *span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AstFunctionType {
+    pub generics: Vec<GenericTypeParam>,
+    pub generic_packs: Vec<GenericTypePackParam>,
+    pub params: Vec<AstType>,
+    pub tail: Option<Box<AstTypePack>>,
+    pub return_pack: AstTypePack,
 }

@@ -62,6 +62,8 @@ rogrid init sky-arena --places lobby,arena --sync argon -y
 
 It's safe to run in a folder that already has files. If `rogrid.toml` or a file RoGrid needs to create already exists, `init` stops instead of overwriting it. An existing `.gitignore` is kept, with `.rogrid/` added to it.
 
+RoGrid also creates [`.vscode/settings.json`](/tooling/editor/) for VS Code and Cursor. If the file already exists, RoGrid leaves it untouched.
+
 :::note[Moving an existing project?]
 Rename any `.server.luau` and `.client.luau` files before you run `rogrid init`, as shown in [Project structure](/concepts/project-structure/#no-serverluau-or-clientluau). If `init` stops on one you missed, rename it and run `rogrid build` to finish setting up.
 :::
