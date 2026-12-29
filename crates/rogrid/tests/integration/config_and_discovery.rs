@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::common::{TempDir, write_file};
+use rogrid::compiler::diagnostics;
 use rogrid::compiler::ir::{Realm, Scope};
 use rogrid::compiler::{CompileError, CompileOptions, compile};
 use rogrid::config;
@@ -211,7 +212,7 @@ fn reports_ambiguous_src_and_missing_scope_dirs() {
     assert!(out.diagnostics.has_errors());
     assert_eq!(
         out.diagnostics.items()[0].code,
-        constants::DIAG_LAYOUT_AMBIGUOUS_SRC
+        diagnostics::DIAG_LAYOUT_AMBIGUOUS_SRC
     );
 
     // Case 2: missing place & missing group dirs
@@ -233,8 +234,8 @@ fn reports_ambiguous_src_and_missing_scope_dirs() {
         .iter()
         .map(|d| d.code.as_str())
         .collect();
-    assert!(codes.contains(&constants::DIAG_LAYOUT_MISSING_GROUP));
-    assert!(codes.contains(&constants::DIAG_LAYOUT_MISSING_PLACE));
+    assert!(codes.contains(&diagnostics::DIAG_LAYOUT_MISSING_GROUP));
+    assert!(codes.contains(&diagnostics::DIAG_LAYOUT_MISSING_PLACE));
 
     // Case 3: missing rogrid.toml returns CompileError::Config
     let empty = TempDir::new("no-config");

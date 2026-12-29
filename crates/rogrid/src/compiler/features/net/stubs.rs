@@ -1,22 +1,20 @@
 use std::path::Path;
 
+use super::constants;
 use crate::compiler::features::net::ir::{EndpointDirection, NetIr, NetModuleIr};
 use crate::compiler::ir::{EmitPlan, ProjectIr};
 use crate::compiler::layout::generated_module_file_path;
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
-use crate::constants;
+use crate::constants as common;
 
 pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan) {
-    let stubs_root = project
-        .config
-        .out_dir_path()
-        .join(constants::STUBS_DIR_NAME);
+    let stubs_root = project.config.out_dir_path().join(common::STUBS_DIR_NAME);
 
     // Emit `@rogrid/net` stub once into `.rogrid/stubs/rogrid/net.luau`.
-    let net_file_name = format!("{}.{}", constants::ALIAS_NET, constants::LUAU_EXTENSION);
+    let net_file_name = format!("{}.{}", common::ALIAS_NET, common::LUAU_EXTENSION);
     emit_plan.insert(
-        stubs_root.join(constants::ALIAS_ROGRID).join(net_file_name),
+        stubs_root.join(common::ALIAS_ROGRID).join(net_file_name),
         rogrid_net_stub_source(),
     );
 
@@ -32,7 +30,7 @@ pub fn emit_stubs(project: &ProjectIr, net_ir: &NetIr, emit_plan: &mut EmitPlan)
         };
 
         let stub_path = stubs_root
-            .join(constants::ALIAS_NET)
+            .join(common::ALIAS_NET)
             .join(generated_module_file_path(
                 &net_mod.net_rel_path,
                 &all_net_paths,

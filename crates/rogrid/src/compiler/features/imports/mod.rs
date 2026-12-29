@@ -8,6 +8,8 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::feature::Feature;
 use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr};
 
+pub const DIAG_IMPORT_DUPLICATE_MODULE: &str = "import/duplicate-module";
+
 /// Validates `require("...")` imports, enforces realm & multi-place isolation,
 /// and rewrites module imports to Roblox runtime `require(...)` paths.
 pub struct ImportsFeature;

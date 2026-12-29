@@ -1,8 +1,10 @@
 use std::fs;
 
 use crate::common::{TempDir, write_file};
+use rogrid::compiler::diagnostics;
+use rogrid::compiler::features::packages::constants;
 use rogrid::compiler::{CompileOptions, compile};
-use rogrid::constants;
+use rogrid::constants as common;
 use serde_json::Value;
 
 #[test]
@@ -263,13 +265,13 @@ fn enforces_package_realms_missing_conflicts_and_mount_mismatches() {
         .diagnostics
         .items()
         .iter()
-        .filter(|d| d.code == constants::DIAG_IMPORT_CROSS_REALM)
+        .filter(|d| d.code == diagnostics::DIAG_IMPORT_CROSS_REALM)
         .count();
     let not_found = out
         .diagnostics
         .items()
         .iter()
-        .filter(|d| d.code == constants::DIAG_IMPORT_NOT_FOUND)
+        .filter(|d| d.code == diagnostics::DIAG_IMPORT_NOT_FOUND)
         .count();
     assert_eq!(cross_realm, 3, "{:?}", out.diagnostics);
     assert_eq!(not_found, 1, "{:?}", out.diagnostics);
@@ -774,7 +776,7 @@ fn unchanged_maps_are_skipped_and_failed_replacements_clean_up() {
         !e.unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with(constants::EMIT_TEMP_PREFIX)
+            .starts_with(common::EMIT_TEMP_PREFIX)
     }));
 }
 
@@ -810,13 +812,13 @@ fn interrupted_build_recovers_without_pruning_another_writers_temps() {
     let root = dir.path();
     write_file(&root.join("rogrid.toml"), "[project]\nname = \"temp\"\n");
     let managed = root.join(".rogrid");
-    let temp = |id| managed.join(format!("{}.1.{id}", constants::EMIT_TEMP_PREFIX));
+    let temp = |id| managed.join(format!("{}.1.{id}", common::EMIT_TEMP_PREFIX));
     let active = temp(1);
     let stale = temp(2);
     write_file(&active, "in progress");
     let file = fs::File::create(&stale).unwrap();
     file.set_modified(
-        SystemTime::now() - Duration::from_secs(constants::EMIT_STALE_TEMP_AGE_SECS + 1),
+        SystemTime::now() - Duration::from_secs(common::EMIT_STALE_TEMP_AGE_SECS + 1),
     )
     .unwrap();
     drop(file);

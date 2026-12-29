@@ -1,8 +1,9 @@
 use std::fs;
 
 use crate::common::{TempDir, write_file};
+use rogrid::compiler::diagnostics;
+use rogrid::compiler::features::state::constants;
 use rogrid::compiler::{CompileOptions, compile};
-use rogrid::constants;
 use serde_json::Value;
 
 #[test]
@@ -444,7 +445,7 @@ end
             .diagnostics
             .items()
             .iter()
-            .any(|d| d.code == constants::DIAG_IMPORT_CROSS_PLACE),
+            .any(|d| d.code == diagnostics::DIAG_IMPORT_CROSS_PLACE),
         "{:?}",
         cross_place.diagnostics
     );
@@ -597,7 +598,7 @@ return { x = State }
         "{codes:?}"
     );
     assert!(
-        codes.contains(&constants::DIAG_IMPORT_CROSS_REALM),
+        codes.contains(&diagnostics::DIAG_IMPORT_CROSS_REALM),
         "{codes:?}"
     );
 }

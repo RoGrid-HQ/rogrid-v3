@@ -2,8 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::common::{TempDir, write_file};
+use rogrid::compiler::diagnostics;
+use rogrid::compiler::features::entrypoints;
+use rogrid::compiler::features::net::constants::DIAG_NET_ENTRYPOINT_FORBIDDEN;
+use rogrid::compiler::features::state::constants::DIAG_STATE_ENTRYPOINT_FORBIDDEN;
 use rogrid::compiler::{CompileOptions, compile};
-use rogrid::constants;
 use serde_json::Value;
 
 #[test]
@@ -288,83 +291,80 @@ end
 
     assert!(
         has_code_for(
-            constants::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
+            diagnostics::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
             "src/server/Door.server.luau"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
+            diagnostics::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
             "src/client/init.client.luau"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
+            diagnostics::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
             "src/shared/Tool.plugin.luau"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_LAYOUT_LUA_EXTENSION,
+            diagnostics::DIAG_LAYOUT_LUA_EXTENSION,
             "src/server/Legacy.lua"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_LAYOUT_ROOT_INIT_FORBIDDEN,
+            diagnostics::DIAG_LAYOUT_ROOT_INIT_FORBIDDEN,
             "src/server/init.luau"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_LAYOUT_ENTRYPOINT_CASE,
+            diagnostics::DIAG_LAYOUT_ENTRYPOINT_CASE,
             "src/client/Main.luau"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_LAYOUT_SHARED_ENTRYPOINT,
+            diagnostics::DIAG_LAYOUT_SHARED_ENTRYPOINT,
             "src/shared/main.luau"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_ENTRYPOINT_EXPORT_FORBIDDEN,
+            entrypoints::DIAG_ENTRYPOINT_EXPORT_FORBIDDEN,
             "src/server/main.luau"
         ),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_ENTRYPOINT_RETURN_VALUE,
+            entrypoints::DIAG_ENTRYPOINT_RETURN_VALUE,
             "src/server/main.luau"
         ),
+        "{codes:?}"
+    );
+    assert!(
+        has_code_for(DIAG_NET_ENTRYPOINT_FORBIDDEN, "src/server/main.luau"),
+        "{codes:?}"
+    );
+    assert!(
+        has_code_for(DIAG_STATE_ENTRYPOINT_FORBIDDEN, "src/server/main.luau"),
         "{codes:?}"
     );
     assert!(
         has_code_for(
-            constants::DIAG_NET_ENTRYPOINT_FORBIDDEN,
-            "src/server/main.luau"
+            diagnostics::DIAG_IMPORT_ENTRYPOINT,
+            "src/server/Caller.luau"
         ),
-        "{codes:?}"
-    );
-    assert!(
-        has_code_for(
-            constants::DIAG_STATE_ENTRYPOINT_FORBIDDEN,
-            "src/server/main.luau"
-        ),
-        "{codes:?}"
-    );
-    assert!(
-        has_code_for(constants::DIAG_IMPORT_ENTRYPOINT, "src/server/Caller.luau"),
         "{codes:?}"
     );
 
@@ -523,7 +523,7 @@ return {
         .diagnostics
         .items()
         .iter()
-        .filter(|d| d.code == constants::DIAG_LAYOUT_OUTPUT_COLLISION)
+        .filter(|d| d.code == diagnostics::DIAG_LAYOUT_OUTPUT_COLLISION)
         .count();
     assert_eq!(collision_count, 2, "{:?}", col_out.diagnostics);
 }

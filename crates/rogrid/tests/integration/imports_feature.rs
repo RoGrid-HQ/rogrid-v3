@@ -1,8 +1,9 @@
 use std::fs;
 
 use crate::common::{TempDir, write_file};
+use rogrid::compiler::diagnostics;
+use rogrid::compiler::features::imports;
 use rogrid::compiler::{CompileOptions, compile};
-use rogrid::constants;
 use serde_json::Value;
 
 #[test]
@@ -282,12 +283,12 @@ local _d = require("@shared/Missing")
         assert!(diag.span.is_some());
     }
 
-    assert_eq!(counts.get(constants::DIAG_IMPORT_UNKNOWN_ALIAS), Some(&1));
-    assert_eq!(counts.get(constants::DIAG_IMPORT_NOT_FOUND), Some(&1));
+    assert_eq!(counts.get(diagnostics::DIAG_IMPORT_UNKNOWN_ALIAS), Some(&1));
+    assert_eq!(counts.get(diagnostics::DIAG_IMPORT_NOT_FOUND), Some(&1));
     // client->server (2) + shared->server (1) + preload->shared (1) = 4
-    assert_eq!(counts.get(constants::DIAG_IMPORT_CROSS_REALM), Some(&4));
+    assert_eq!(counts.get(diagnostics::DIAG_IMPORT_CROSS_REALM), Some(&4));
     // gameplay->arena (1) + root->lobby (1) + lobby->arena (1) + lobby->gameplay (1) = 4
-    assert_eq!(counts.get(constants::DIAG_IMPORT_CROSS_PLACE), Some(&4));
+    assert_eq!(counts.get(diagnostics::DIAG_IMPORT_CROSS_PLACE), Some(&4));
 }
 
 #[test]
@@ -311,7 +312,7 @@ fn reports_duplicate_logical_module_key_collision() {
         out.diagnostics
             .items()
             .iter()
-            .any(|d| d.code == constants::DIAG_IMPORT_DUPLICATE_MODULE)
+            .any(|d| d.code == imports::DIAG_IMPORT_DUPLICATE_MODULE)
     );
 }
 
@@ -384,7 +385,7 @@ fn invalid_luaurc_reports_diagnostic_and_does_not_overwrite_file() {
         out.diagnostics
             .items()
             .iter()
-            .any(|d| d.code == constants::DIAG_LAYOUT_INVALID_LUAURC)
+            .any(|d| d.code == diagnostics::DIAG_LAYOUT_INVALID_LUAURC)
     );
     assert!(out.emit_summary.is_none());
     assert_eq!(
@@ -407,7 +408,7 @@ fn invalid_luaurc_reports_diagnostic_and_does_not_overwrite_file() {
             .diagnostics
             .items()
             .iter()
-            .any(|d| d.code == constants::DIAG_LAYOUT_INVALID_LUAURC)
+            .any(|d| d.code == diagnostics::DIAG_LAYOUT_INVALID_LUAURC)
     );
     assert_eq!(
         fs::read_to_string(dir.path().join(".luaurc")).unwrap(),
@@ -452,7 +453,7 @@ return {
         .diagnostics
         .items()
         .iter()
-        .filter(|d| d.code == constants::DIAG_LAYOUT_OUTPUT_COLLISION)
+        .filter(|d| d.code == diagnostics::DIAG_LAYOUT_OUTPUT_COLLISION)
         .count();
     assert_eq!(collision_count, 2, "{:?}", out.diagnostics);
     assert!(out.emit_summary.is_none());
@@ -483,7 +484,7 @@ return {
         .diagnostics
         .items()
         .iter()
-        .find(|d| d.code == constants::DIAG_LAYOUT_MODULE_FOLDER_COLLISION)
+        .find(|d| d.code == diagnostics::DIAG_LAYOUT_MODULE_FOLDER_COLLISION)
         .expect("expected module-folder-collision diagnostic");
     assert!(
         diag.message.contains("src/server/Shop/init.luau"),

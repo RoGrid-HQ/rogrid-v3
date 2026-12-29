@@ -1,3 +1,4 @@
+pub mod constants;
 mod discover;
 mod graph;
 mod ir;
@@ -9,7 +10,7 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::feature::Feature;
 use crate::compiler::features::packages::ir::PackagesIr;
 use crate::compiler::ir::{EmitPlan, ParsedFile, ProjectIr, ServiceMount};
-use crate::constants;
+use crate::constants as common;
 
 pub struct PackagesFeature;
 
@@ -23,8 +24,8 @@ impl Feature for PackagesFeature {
     }
 
     fn extract(&self, file: &ParsedFile, project: &mut ProjectIr, _diagnostics: &mut Diagnostics) {
-        let pkg_prefix = format!("@{}/", constants::ALIAS_PKG);
-        let server_pkg_prefix = format!("@{}/", constants::ALIAS_SERVER_PKG);
+        let pkg_prefix = format!("@{}/", common::ALIAS_PKG);
+        let server_pkg_prefix = format!("@{}/", common::ALIAS_SERVER_PKG);
 
         let mut imports_shared = false;
         let mut imports_server = false;
@@ -55,7 +56,7 @@ impl Feature for PackagesFeature {
             project.add_service_mount(
                 file.source.scope.clone(),
                 ServiceMount {
-                    service: constants::SERVICE_REPLICATED_STORAGE.to_string(),
+                    service: common::SERVICE_REPLICATED_STORAGE.to_string(),
                     instance_name: constants::PACKAGES_MOUNT_FOLDER.to_string(),
                     target_path: dir,
                 },
@@ -66,7 +67,7 @@ impl Feature for PackagesFeature {
             project.add_service_mount(
                 file.source.scope.clone(),
                 ServiceMount {
-                    service: constants::SERVICE_SERVER_SCRIPT_SERVICE.to_string(),
+                    service: common::SERVICE_SERVER_SCRIPT_SERVICE.to_string(),
                     instance_name: constants::PACKAGES_MOUNT_FOLDER.to_string(),
                     target_path: dir,
                 },

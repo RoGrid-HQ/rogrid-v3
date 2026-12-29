@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::constants;
 use super::ir::{Instance, PackageDiagnostic, PackagesIr};
 use super::{graph, sourcemap};
 use crate::compiler::ir::{ProjectIr, Realm, Scope, VirtualModule};
 use crate::compiler::{layout, luau};
-use crate::constants;
+use crate::constants as common;
 
 /// Detects Wally and Pesde package directories, registers `.luaurc` aliases and
 /// virtual modules for every importable package entry, and records any layout conflicts.
@@ -15,43 +16,40 @@ pub fn init(project: &mut ProjectIr) {
     // `import/not-found` even before `wally install` / `pesde install` has run.
     project
         .virtual_alias_prefixes
-        .insert(constants::ALIAS_PKG.to_string());
+        .insert(common::ALIAS_PKG.to_string());
     project
         .virtual_alias_prefixes
-        .insert(constants::ALIAS_SERVER_PKG.to_string());
+        .insert(common::ALIAS_SERVER_PKG.to_string());
 
     let mut ir = PackagesIr::default();
 
     ir.shared_dir = detect_package_dir(
         &project.root_dir,
-        constants::WALLY_SHARED_DIR,
-        constants::PESDE_SHARED_DIR,
+        common::WALLY_SHARED_DIR,
+        common::PESDE_SHARED_DIR,
         "shared",
         &mut ir.init_diagnostics,
     );
     ir.server_dir = detect_package_dir(
         &project.root_dir,
-        constants::WALLY_SERVER_DIR,
-        constants::PESDE_SERVER_DIR,
+        common::WALLY_SERVER_DIR,
+        common::PESDE_SERVER_DIR,
         "server",
         &mut ir.init_diagnostics,
     );
 
-    ir.tree = Instance::new(constants::ROJO_DATA_MODEL_CLASS);
-    let stubs = project
-        .config
-        .out_dir_path()
-        .join(constants::STUBS_DIR_NAME);
+    ir.tree = Instance::new(common::ROJO_DATA_MODEL_CLASS);
+    let stubs = project.config.out_dir_path().join(common::STUBS_DIR_NAME);
     for (dir, alias, service) in [
         (
             &ir.shared_dir,
-            constants::ALIAS_PKG,
-            constants::SERVICE_REPLICATED_STORAGE,
+            common::ALIAS_PKG,
+            common::SERVICE_REPLICATED_STORAGE,
         ),
         (
             &ir.server_dir,
-            constants::ALIAS_SERVER_PKG,
-            constants::SERVICE_SERVER_SCRIPT_SERVICE,
+            common::ALIAS_SERVER_PKG,
+            common::SERVICE_SERVER_SCRIPT_SERVICE,
         ),
     ] {
         if let Some(dir) = dir {
@@ -69,16 +67,16 @@ pub fn init(project: &mut ProjectIr) {
     // using unrepresentable instance names in editor paths.
     for (index, (path, module)) in ir.modules.iter_mut().enumerate() {
         if module.link.is_some() && module.stub.is_none() {
-            let kind = if path[0] == constants::SERVICE_REPLICATED_STORAGE {
-                constants::REALM_SHARED
+            let kind = if path[0] == common::SERVICE_REPLICATED_STORAGE {
+                common::REALM_SHARED
             } else {
-                constants::REALM_SERVER
+                common::REALM_SERVER
             };
             module.stub = Some(
                 stubs
                     .join(constants::PACKAGE_LINKERS_DIR)
                     .join(kind)
-                    .join(format!("m{index}{}", constants::LUAU_DOT_EXTENSION)),
+                    .join(format!("m{index}{}", common::LUAU_DOT_EXTENSION)),
             );
         }
     }
@@ -102,7 +100,7 @@ fn register_modules(project: &mut ProjectIr, ir: &mut PackagesIr, stubs: &Path) 
                 .file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| {
-                    constants::FORBIDDEN_SCRIPT_SUFFIXES
+                    common::FORBIDDEN_SCRIPT_SUFFIXES
                         .iter()
                         .any(|suffix| s.ends_with(suffix))
                 })
@@ -118,11 +116,11 @@ fn register_modules(project: &mut ProjectIr, ir: &mut PackagesIr, stubs: &Path) 
         }) {
             continue;
         }
-        let shared = service == constants::SERVICE_REPLICATED_STORAGE;
+        let shared = service == common::SERVICE_REPLICATED_STORAGE;
         let alias = if shared {
-            constants::ALIAS_PKG
+            common::ALIAS_PKG
         } else {
-            constants::ALIAS_SERVER_PKG
+            common::ALIAS_SERVER_PKG
         };
         let key = stubs.join(alias).join(segments.iter().collect::<PathBuf>());
         candidates.push((path.clone(), key, alias));
@@ -144,7 +142,7 @@ fn register_modules(project: &mut ProjectIr, ir: &mut PackagesIr, stubs: &Path) 
         ir.modules.get_mut(path).unwrap().stub = Some(stub);
         let service = &path[0];
         let segments = &path[2..];
-        let allowed_realms = if service == constants::SERVICE_REPLICATED_STORAGE {
+        let allowed_realms = if service == common::SERVICE_REPLICATED_STORAGE {
             vec![Realm::Server, Realm::Client, Realm::Shared]
         } else {
             vec![Realm::Server]
@@ -246,7 +244,7 @@ fn validate_wally_toml(
     has_server: bool,
     errors: &mut Vec<PackageDiagnostic>,
 ) {
-    let rel = PathBuf::from(constants::WALLY_CONFIG_FILE);
+    let rel = PathBuf::from(common::WALLY_CONFIG_FILE);
     let path = root_dir.join(&rel);
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
@@ -256,7 +254,7 @@ fn validate_wally_toml(
         Err(err) => {
             errors.push(PackageDiagnostic {
                 code: constants::DIAG_PKG_MOUNT_MISMATCH,
-                message: format!("failed to parse `{}`: {err}", constants::WALLY_CONFIG_FILE),
+                message: format!("failed to parse `{}`: {err}", common::WALLY_CONFIG_FILE),
                 file: Some(rel),
             });
             return;
@@ -274,7 +272,7 @@ fn validate_wally_toml(
             code: constants::DIAG_PKG_MOUNT_MISMATCH,
             message: format!(
                 "`[place].shared-packages` in `{}` is `{shared}`, but RoGrid mounts shared packages at `{}`",
-                constants::WALLY_CONFIG_FILE,
+                common::WALLY_CONFIG_FILE,
                 constants::PACKAGES_SHARED_DM_PATH
             ),
             file: Some(rel.clone()),
@@ -289,7 +287,7 @@ fn validate_wally_toml(
             code: constants::DIAG_PKG_MOUNT_MISMATCH,
             message: format!(
                 "`[place].server-packages` in `{}` is `{server}`, but RoGrid mounts server packages at `{}`",
-                constants::WALLY_CONFIG_FILE,
+                common::WALLY_CONFIG_FILE,
                 constants::PACKAGES_SERVER_DM_PATH
             ),
             file: Some(rel),
@@ -303,7 +301,7 @@ fn validate_pesde_toml(
     has_server: bool,
     errors: &mut Vec<PackageDiagnostic>,
 ) {
-    let rel = PathBuf::from(constants::PESDE_CONFIG_FILE);
+    let rel = PathBuf::from(common::PESDE_CONFIG_FILE);
     let path = root_dir.join(&rel);
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
@@ -313,7 +311,7 @@ fn validate_pesde_toml(
         Err(err) => {
             errors.push(PackageDiagnostic {
                 code: constants::DIAG_PKG_MOUNT_MISMATCH,
-                message: format!("failed to parse `{}`: {err}", constants::PESDE_CONFIG_FILE),
+                message: format!("failed to parse `{}`: {err}", common::PESDE_CONFIG_FILE),
                 file: Some(rel),
             });
             return;
@@ -331,7 +329,7 @@ fn validate_pesde_toml(
             code: constants::DIAG_PKG_MOUNT_MISMATCH,
             message: format!(
                 "`[place].shared` in `{}` is `{shared}`, but RoGrid mounts shared packages at `{}`",
-                constants::PESDE_CONFIG_FILE,
+                common::PESDE_CONFIG_FILE,
                 constants::PACKAGES_SHARED_DM_PATH
             ),
             file: Some(rel.clone()),
@@ -346,7 +344,7 @@ fn validate_pesde_toml(
             code: constants::DIAG_PKG_MOUNT_MISMATCH,
             message: format!(
                 "`[place].server` in `{}` is `{server}`, but RoGrid mounts server packages at `{}`",
-                constants::PESDE_CONFIG_FILE,
+                common::PESDE_CONFIG_FILE,
                 constants::PACKAGES_SERVER_DM_PATH
             ),
             file: Some(rel),

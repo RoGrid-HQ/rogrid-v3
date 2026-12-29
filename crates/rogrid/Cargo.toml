@@ -3,6 +3,9 @@ name = "rogrid"
 version.workspace = true
 edition.workspace = true
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true

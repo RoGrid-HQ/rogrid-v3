@@ -14,6 +14,12 @@ use crate::compiler::layout::{
 use crate::compiler::luau;
 use crate::constants;
 
+/// Maximum seconds `ReplicatedFirst/RoGrid/_Boot.client.luau` waits for each preload module to replicate.
+pub const PRELOAD_REPLICATION_TIMEOUT_SECS: u32 = 10;
+
+pub const DIAG_ENTRYPOINT_RETURN_VALUE: &str = "entrypoint/return-value";
+pub const DIAG_ENTRYPOINT_EXPORT_FORBIDDEN: &str = "entrypoint/export-forbidden";
+
 #[derive(Debug, Default)]
 pub struct EntrypointsIr {
     pub by_module: BTreeMap<PathBuf, EntrypointMeta>,
@@ -173,7 +179,7 @@ fn check_top_level_exports(stat: &Stat, rel_path: &Path, diagnostics: &mut Diagn
 
     if let Some(span) = export_span {
         diagnostics.error(
-            constants::DIAG_ENTRYPOINT_EXPORT_FORBIDDEN,
+            DIAG_ENTRYPOINT_EXPORT_FORBIDDEN,
             format!(
                 "entrypoint `{}` cannot export values or types because entrypoints cannot be required; move exports into a regular `.luau` module",
                 display_forward_slashes(rel_path)
@@ -190,7 +196,7 @@ fn check_chunk_returns(stat: &Stat, rel_path: &Path, diagnostics: &mut Diagnosti
     match stat {
         Stat::Return { values, span } if !values.is_empty() => {
             diagnostics.error(
-                constants::DIAG_ENTRYPOINT_RETURN_VALUE,
+                DIAG_ENTRYPOINT_RETURN_VALUE,
                 format!(
                     "entrypoint `{}` cannot return a value; use a bare `return` for early exit or move shared code into a regular `.luau` module",
                     display_forward_slashes(rel_path)
@@ -302,7 +308,7 @@ fn build_preload_wait_block(preload_modules: &[&ModuleIr], is_multi_place: bool)
     out.push_str("\tif _root then\n");
     out.push_str(&format!(
         "\t\tlocal _timeout = {}\n",
-        constants::PRELOAD_REPLICATION_TIMEOUT_SECS
+        PRELOAD_REPLICATION_TIMEOUT_SECS
     ));
     emit_preload_wait_children(&root, "_root", 2, 0, &mut out);
     out.push_str("\tend\n");

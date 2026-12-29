@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::constants;
 use crate::compiler::features::state::ir::{
     StateDeclIr, StateIr, StateKind, StateModuleIr, StateVisibility,
 };
@@ -7,20 +8,15 @@ use crate::compiler::ir::{EmitPlan, ProjectIr};
 use crate::compiler::layout::generated_module_file_path;
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
-use crate::constants;
+use crate::constants as common;
 
 pub fn emit_stubs(project: &ProjectIr, state_ir: &StateIr, emit_plan: &mut EmitPlan) {
-    let stubs_root = project
-        .config
-        .out_dir_path()
-        .join(constants::STUBS_DIR_NAME);
+    let stubs_root = project.config.out_dir_path().join(common::STUBS_DIR_NAME);
 
     // Emit `@rogrid/state` stub once into `.rogrid/stubs/rogrid/state.luau`.
-    let state_file_name = format!("{}.{}", constants::ALIAS_STATE, constants::LUAU_EXTENSION);
+    let state_file_name = format!("{}.{}", common::ALIAS_STATE, common::LUAU_EXTENSION);
     emit_plan.insert(
-        stubs_root
-            .join(constants::ALIAS_ROGRID)
-            .join(state_file_name),
+        stubs_root.join(common::ALIAS_ROGRID).join(state_file_name),
         build_rogrid_state_stub(),
     );
 
@@ -37,7 +33,7 @@ pub fn emit_stubs(project: &ProjectIr, state_ir: &StateIr, emit_plan: &mut EmitP
         };
 
         let stub_path = stubs_root
-            .join(constants::ALIAS_STATE)
+            .join(common::ALIAS_STATE)
             .join(generated_module_file_path(
                 &state_mod.state_rel_path,
                 &all_state_paths,

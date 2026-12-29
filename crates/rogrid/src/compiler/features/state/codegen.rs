@@ -1,12 +1,13 @@
 use std::path::Path;
 
+use super::constants;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{StateIr, StateModuleIr};
 use crate::compiler::features::state::stubs;
 use crate::compiler::ir::{BootPhase, EmitPlan, ModuleIr, ProjectIr, Realm};
 use crate::compiler::layout::{generated_module_file_path, realm_rogrid_dir};
 use crate::compiler::luau;
-use crate::constants;
+use crate::constants as common;
 
 const STATE_SERVER_RUNTIME_TEMPLATE: &str = include_str!("runtime_server.luau");
 const STATE_CLIENT_RUNTIME_TEMPLATE: &str = include_str!("runtime_client.luau");
@@ -44,7 +45,7 @@ fn emit_place_state_runtime(
     diagnostics: &mut Diagnostics,
 ) {
     let is_multi_place = place_name.is_some();
-    let out_dir = base_dir.join(constants::OUT_SUBDIR_NAME);
+    let out_dir = base_dir.join(common::OUT_SUBDIR_NAME);
 
     let mut active_state_modules: Vec<(&ModuleIr, &StateModuleIr)> = Vec::new();
     for module in &project.modules {
@@ -70,22 +71,22 @@ fn emit_place_state_runtime(
     //    replication/diffing/viewer code stays in ServerScriptService and is never replicated.
     let flush_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
         "{}.{}",
-        constants::GENERATED_FLUSH_MODULE,
-        constants::LUAU_EXTENSION
+        common::GENERATED_FLUSH_MODULE,
+        common::LUAU_EXTENSION
     ));
     emit_plan.insert(flush_path, luau::FLUSH_RUNTIME_SOURCE);
 
     let server_runtime_path = realm_rogrid_dir(&out_dir, Realm::Server).join(format!(
         "{}.{}",
         constants::GENERATED_STATE_SERVER_RUNTIME_MODULE,
-        constants::LUAU_EXTENSION
+        common::LUAU_EXTENSION
     ));
     emit_plan.insert(server_runtime_path, state_server_runtime_source());
 
     let client_runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
         "{}.{}",
         constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE,
-        constants::LUAU_EXTENSION
+        common::LUAU_EXTENSION
     ));
     emit_plan.insert(client_runtime_path, state_client_runtime_source());
 
@@ -100,8 +101,7 @@ fn emit_place_state_runtime(
                     .is_some_and(|f| !f.edits.is_empty())
         }) {
             emit_plan.add_boot_block(
-                realm_rogrid_dir(&out_dir, Realm::Server)
-                    .join(constants::GENERATED_SERVER_BOOT_FILE),
+                realm_rogrid_dir(&out_dir, Realm::Server).join(common::GENERATED_SERVER_BOOT_FILE),
                 BootPhase::Prepare,
                 build_server_prepare_block(0),
             );
@@ -136,7 +136,7 @@ fn emit_place_state_runtime(
     //    - `Modules` loads each declaring server module in its own `task.spawn` and
     //      registers each exported state table under its canonical wire ID.
     let server_boot_path =
-        realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_SERVER_BOOT_FILE);
+        realm_rogrid_dir(&out_dir, Realm::Server).join(common::GENERATED_SERVER_BOOT_FILE);
     emit_plan.add_boot_block(
         &server_boot_path,
         BootPhase::Prepare,
@@ -155,7 +155,7 @@ fn emit_place_state_runtime(
 
     // 4. Contribute to shared `_Boot.client.luau` (connects client sync listener first on frame 1)
     let client_boot_path =
-        realm_rogrid_dir(&out_dir, Realm::Client).join(constants::GENERATED_CLIENT_BOOT_FILE);
+        realm_rogrid_dir(&out_dir, Realm::Client).join(common::GENERATED_CLIENT_BOOT_FILE);
     emit_plan.add_boot_block(
         client_boot_path,
         BootPhase::Prepare,
@@ -343,10 +343,7 @@ fn runtime_source(template: &str, server: bool) -> String {
     let source = luau::render_template(
         template,
         &[
-            (
-                "__ROGRID_REMOTES_FOLDER__",
-                constants::ROBLOX_REMOTES_FOLDER,
-            ),
+            ("__ROGRID_REMOTES_FOLDER__", common::ROBLOX_REMOTES_FOLDER),
             ("__ROGRID_STATE_REMOTE__", constants::ROBLOX_STATE_REMOTE),
             (
                 "__ROGRID_OP_REMOVE__",

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::compiler::luau::{compute_line_starts, position_to_byte};
 use serde_json::{Map, Value, json};
 
-use crate::compiler::diagnostics::Diagnostics;
+use crate::compiler::diagnostics::{self, Diagnostics};
 use crate::compiler::ir::{
     EmitMode, EmitPlan, ModuleIr, ModuleKind, ProjectIr, Realm, Scope, ServiceMount, TextEdit,
 };
@@ -97,7 +97,7 @@ fn validate_module_folder_collisions(project: &ProjectIr, diagnostics: &mut Diag
                 let suggested =
                     display_forward_slashes(&folder_rel.join(constants::LUAU_INIT_FILE));
                 diagnostics.error(
-                    constants::DIAG_LAYOUT_MODULE_FOLDER_COLLISION,
+                    diagnostics::DIAG_LAYOUT_MODULE_FOLDER_COLLISION,
                     format!(
                         "`{rel_display}` conflicts with folder `{folder_display}/` (Roblox cannot have a script and a folder with the same name). Move it to `{suggested}`."
                     ),
@@ -191,7 +191,7 @@ fn emit_place_package(
 
         if let Some(gen_path) = colliding_gen {
             diagnostics.error(
-                constants::DIAG_LAYOUT_OUTPUT_COLLISION,
+                diagnostics::DIAG_LAYOUT_OUTPUT_COLLISION,
                 format!(
                     "output file `{}` collides with RoGrid-generated `{}` (rename `{}`)",
                     display_forward_slashes(&dest),
@@ -311,7 +311,7 @@ fn build_root_luaurc_contents(
             Ok(Value::Object(map)) => map,
             Ok(_) => {
                 diagnostics.error(
-                    constants::DIAG_LAYOUT_INVALID_LUAURC,
+                    diagnostics::DIAG_LAYOUT_INVALID_LUAURC,
                     format!(
                         "`{}` must contain a JSON object",
                         constants::LUAURC_FILE_NAME
@@ -323,7 +323,7 @@ fn build_root_luaurc_contents(
             }
             Err(err) => {
                 diagnostics.error(
-                    constants::DIAG_LAYOUT_INVALID_LUAURC,
+                    diagnostics::DIAG_LAYOUT_INVALID_LUAURC,
                     format!(
                         "failed to parse `{}` as JSON: {err}",
                         constants::LUAURC_FILE_NAME
@@ -337,7 +337,7 @@ fn build_root_luaurc_contents(
         Err(err) if err.kind() == io::ErrorKind::NotFound => Map::new(),
         Err(err) => {
             diagnostics.error(
-                constants::DIAG_LAYOUT_INVALID_LUAURC,
+                diagnostics::DIAG_LAYOUT_INVALID_LUAURC,
                 format!("failed to read `{}`: {err}", constants::LUAURC_FILE_NAME),
                 Some(rel_path.to_path_buf()),
                 None,

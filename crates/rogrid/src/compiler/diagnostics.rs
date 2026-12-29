@@ -2,6 +2,25 @@ use std::path::PathBuf;
 
 use rogrid_luau::Span;
 
+/// Diagnostic codes emitted by the base compiler and module resolver.
+pub const DIAG_SYNTAX_ERROR: &str = "syntax/parse-error";
+pub const DIAG_LAYOUT_AMBIGUOUS_SRC: &str = "layout/ambiguous-src";
+pub const DIAG_LAYOUT_MISSING_GROUP: &str = "layout/missing-group";
+pub const DIAG_LAYOUT_MISSING_PLACE: &str = "layout/missing-place";
+pub const DIAG_LAYOUT_MODULE_FOLDER_COLLISION: &str = "layout/module-folder-collision";
+pub const DIAG_LAYOUT_OUTPUT_COLLISION: &str = "layout/output-collision";
+pub const DIAG_LAYOUT_INVALID_LUAURC: &str = "layout/invalid-luaurc";
+pub const DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX: &str = "layout/forbidden-script-suffix";
+pub const DIAG_LAYOUT_ROOT_INIT_FORBIDDEN: &str = "layout/root-init-forbidden";
+pub const DIAG_LAYOUT_ENTRYPOINT_CASE: &str = "layout/entrypoint-case";
+pub const DIAG_LAYOUT_SHARED_ENTRYPOINT: &str = "layout/shared-entrypoint";
+pub const DIAG_LAYOUT_LUA_EXTENSION: &str = "layout/unsupported-lua-extension";
+pub const DIAG_IMPORT_UNKNOWN_ALIAS: &str = "import/unknown-alias";
+pub const DIAG_IMPORT_NOT_FOUND: &str = "import/not-found";
+pub const DIAG_IMPORT_CROSS_REALM: &str = "import/cross-realm";
+pub const DIAG_IMPORT_CROSS_PLACE: &str = "import/cross-place";
+pub const DIAG_IMPORT_ENTRYPOINT: &str = "import/entrypoint";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
