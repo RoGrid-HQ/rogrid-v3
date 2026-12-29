@@ -6,7 +6,6 @@ local Transport = require("./transport")
 export type PluginSettings = {
 	host: string,
 	port: number,
-	autoConnect: boolean,
 	active: boolean,
 }
 
@@ -23,16 +22,12 @@ function Settings.load(plugin: Plugin): PluginSettings
 		then rawPort
 		else Config.DEFAULT_PORT
 
-	local rawAuto = plugin:GetSetting(Config.SETTINGS.AUTO_CONNECT)
-	local autoConnect = if type(rawAuto) == "boolean" then rawAuto else true
-
 	local rawActive = plugin:GetSetting(Config.SETTINGS.ACTIVE)
-	local active = if type(rawActive) == "boolean" then rawActive else autoConnect
+	local active = if type(rawActive) == "boolean" then rawActive else true
 
 	return {
 		host = host,
 		port = port,
-		autoConnect = autoConnect,
 		active = active,
 	}
 end
@@ -43,10 +38,6 @@ end
 
 function Settings.setPort(plugin: Plugin, port: number)
 	plugin:SetSetting(Config.SETTINGS.PORT, port)
-end
-
-function Settings.setAutoConnect(plugin: Plugin, enabled: boolean)
-	plugin:SetSetting(Config.SETTINGS.AUTO_CONNECT, enabled)
 end
 
 function Settings.setActive(plugin: Plugin, active: boolean)

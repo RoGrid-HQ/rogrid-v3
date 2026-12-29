@@ -32,7 +32,6 @@ local Config = {
 	SETTINGS = {
 		HOST = "rogrid.companion.host",
 		PORT = "rogrid.companion.port",
-		AUTO_CONNECT = "rogrid.companion.autoConnect",
 		ACTIVE = "rogrid.companion.active",
 	},
 }

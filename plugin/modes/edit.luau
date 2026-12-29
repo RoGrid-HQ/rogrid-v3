@@ -47,7 +47,6 @@ function EditMode.start(plugin: Plugin): () -> ()
 		onDisconnect = session.disconnect,
 		onSetHost = session.setHost,
 		onSetPort = session.setPort,
-		onToggleAutoConnect = session.toggleAutoConnect,
 	})
 
 	local function syncButtonActive()

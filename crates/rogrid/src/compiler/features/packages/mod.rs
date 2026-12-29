@@ -1,6 +1,6 @@
-pub mod discover;
+mod discover;
 mod graph;
-pub mod ir;
+mod ir;
 mod linker;
 mod sourcemap;
 mod types;

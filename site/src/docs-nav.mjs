@@ -6,14 +6,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 
 function readWorkspaceVersion() {
-	try {
-		const cargoToml = fs.readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
-		const match = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
-		if (match) return `v${match[1]}`;
-	} catch {
-		// Fall back if Cargo.toml is unavailable.
+	const cargoToml = fs.readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
+	const match = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+	if (!match) {
+		throw new Error('Could not find [workspace.package] version in Cargo.toml');
 	}
-	return 'v0.1.0';
+	return `v${match[1]}`;
 }
 
 // Single source of truth for sidebar ordering, site URL, version metadata, and llms.txt generation.

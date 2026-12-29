@@ -26,7 +26,7 @@ use crate::constants;
 ///   alongside `Shop/Stock.luau`).
 /// - Applies all feature-contributed `TextEdit`s to each user module and inserts the
 ///   compiled modules into `EmitPlan`.
-/// - Emits root and per-realm `.luaurc` files (preserving non-`aliases` user settings).
+/// - Emits root `.luaurc` (preserving non-`aliases` user settings).
 /// - Emits per-place `default.project.json` manifests (and dev `init.meta.json`).
 pub fn link(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {
     emit_plan.finalize_boot_scripts();
@@ -291,28 +291,20 @@ fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut 
         aliases.insert(alias.clone(), format_luaurc_path(target_path));
     }
 
-    let root_luaurc = Path::new(constants::LUAURC_FILE_NAME);
-    if let Some(serialized) = build_luaurc_contents(
-        project,
-        root_luaurc,
-        aliases,
-        Some(constants::LUAU_LANGUAGE_MODE),
-        diagnostics,
-    ) {
-        emit_plan.insert(root_luaurc, serialized);
+    if let Some(serialized) = build_root_luaurc_contents(project, aliases, diagnostics) {
+        emit_plan.insert(Path::new(constants::LUAURC_FILE_NAME), serialized);
     }
 }
 
-/// Merges RoGrid's managed `"aliases"` (and optional default `"languageMode"`) into
-/// an existing `.luaurc` while preserving all other user-configured Luau settings
+/// Merges RoGrid's managed `"aliases"` (and default `"languageMode"`) into the
+/// root `.luaurc` while preserving all other user-configured Luau settings
 /// (`lint`, `lintErrors`, `globals`, explicit `languageMode`, etc.).
-fn build_luaurc_contents(
+fn build_root_luaurc_contents(
     project: &ProjectIr,
-    rel_path: &Path,
     aliases: BTreeMap<String, String>,
-    default_language_mode: Option<&str>,
     diagnostics: &mut Diagnostics,
 ) -> Option<String> {
+    let rel_path = Path::new(constants::LUAURC_FILE_NAME);
     let full_path = project.root_dir.join(rel_path);
     let mut obj = match fs::read_to_string(&full_path) {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
@@ -322,7 +314,7 @@ fn build_luaurc_contents(
                     constants::DIAG_LAYOUT_INVALID_LUAURC,
                     format!(
                         "`{}` must contain a JSON object",
-                        display_forward_slashes(rel_path)
+                        constants::LUAURC_FILE_NAME
                     ),
                     Some(rel_path.to_path_buf()),
                     None,
@@ -334,7 +326,7 @@ fn build_luaurc_contents(
                     constants::DIAG_LAYOUT_INVALID_LUAURC,
                     format!(
                         "failed to parse `{}` as JSON: {err}",
-                        display_forward_slashes(rel_path)
+                        constants::LUAURC_FILE_NAME
                     ),
                     Some(rel_path.to_path_buf()),
                     None,
@@ -346,10 +338,7 @@ fn build_luaurc_contents(
         Err(err) => {
             diagnostics.error(
                 constants::DIAG_LAYOUT_INVALID_LUAURC,
-                format!(
-                    "failed to read `{}`: {err}",
-                    display_forward_slashes(rel_path)
-                ),
+                format!("failed to read `{}`: {err}", constants::LUAURC_FILE_NAME),
                 Some(rel_path.to_path_buf()),
                 None,
             );
@@ -357,10 +346,8 @@ fn build_luaurc_contents(
         }
     };
 
-    if let Some(language_mode) = default_language_mode {
-        obj.entry("languageMode".to_string())
-            .or_insert_with(|| Value::String(language_mode.to_string()));
-    }
+    obj.entry("languageMode".to_string())
+        .or_insert_with(|| Value::String(constants::LUAU_LANGUAGE_MODE.to_string()));
 
     let aliases_map: Map<String, Value> = aliases
         .into_iter()

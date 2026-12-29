@@ -46,16 +46,27 @@ function listDocsTags() {
 }
 
 async function readTagSidebar(tag, extractDir) {
+	let navSrc;
 	try {
-		const navSrc = git(['show', `${tag}:site/src/docs-nav.mjs`], {
+		navSrc = git(['show', `${tag}:site/src/docs-nav.mjs`], {
 			stdio: ['ignore', 'pipe', 'ignore'],
 		});
-		const navFile = path.join(extractDir, 'docs-nav.mjs');
-		fs.writeFileSync(navFile, navSrc);
-		const mod = await import(`${pathToFileURL(navFile).href}?t=${Date.now()}`);
-		return mod.DEFAULT_SIDEBAR || mod.DOCS_SIDEBAR || null;
 	} catch {
 		return null;
+	}
+	const navFile = path.join(extractDir, 'docs-nav.mjs');
+	fs.writeFileSync(navFile, navSrc);
+	const prevVersion = process.env.ROGRID_DOCS_VERSION;
+	process.env.ROGRID_DOCS_VERSION = tag;
+	try {
+		const mod = await import(`${pathToFileURL(navFile).href}?t=${Date.now()}`);
+		return mod.DEFAULT_SIDEBAR || mod.DOCS_SIDEBAR || null;
+	} finally {
+		if (prevVersion === undefined) {
+			delete process.env.ROGRID_DOCS_VERSION;
+		} else {
+			process.env.ROGRID_DOCS_VERSION = prevVersion;
+		}
 	}
 }
 

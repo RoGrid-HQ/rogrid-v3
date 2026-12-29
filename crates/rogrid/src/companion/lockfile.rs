@@ -21,7 +21,6 @@ pub struct CompanionLockfile {
     pub port: u16,
     pub pid: u32,
     pub project: String,
-    #[serde(default)]
     pub project_root: String,
     pub places: Vec<String>,
 }
@@ -45,19 +44,38 @@ impl CompanionLockfile {
                 "companion lockfile path has no parent directory",
             )
         })?;
+        if parent.exists() {
+            if !parent.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to write lockfile into non-directory `{}`",
+                        parent.display()
+                    ),
+                ));
+            }
+            verify_owned_parent_dir(parent)?;
+        }
+
         fs::create_dir_all(parent)?;
         reject_symlinks_under(project_root, path)?;
 
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.is_file()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing to overwrite non-file lockfile `{}`",
-                    path.display()
-                ),
-            ));
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-file lockfile `{}`",
+                        path.display()
+                    ),
+                ));
+            }
+            if Self::read_from(path).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to overwrite unmanaged file `{}`", path.display()),
+                ));
+            }
         }
 
         let json = serde_json::to_string_pretty(self)
@@ -137,6 +155,52 @@ fn reject_symlinks_under(base_dir: &Path, target: &Path) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn verify_owned_parent_dir(parent: &Path) -> io::Result<()> {
+    if parent.join(constants::OUT_MANIFEST_FILE_NAME).is_file() {
+        return Ok(());
+    }
+    let has_foreign = fs::read_dir(parent)?.any(|entry| {
+        let Ok(entry) = entry else { return true };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            return true;
+        }
+        let name = entry.file_name();
+        if name == constants::COMPANION_LOCKFILE_NAME {
+            return CompanionLockfile::read_from(&entry.path()).is_none();
+        }
+        !is_emit_temp_file(&name)
+    });
+    if has_foreign {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write lockfile into unmanaged non-empty directory `{}`",
+                parent.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn is_emit_temp_file(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_prefix(constants::EMIT_TEMP_PREFIX)
+        .and_then(|s| s.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn atomic_write_file(parent: &Path, dest: &Path, bytes: &[u8]) -> io::Result<()> {

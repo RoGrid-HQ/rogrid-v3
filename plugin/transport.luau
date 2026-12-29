@@ -12,7 +12,6 @@ export type ServerMessage = {
 	type: string,
 	server: ServerInfo?,
 	message: string?,
-	reason: string?,
 	retryable: boolean?,
 	resolvedPlace: string?,
 }
@@ -160,7 +159,6 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 				type = tbl.type,
 				server = parseServerInfo(tbl.server),
 				message = if type(tbl.message) == "string" then tbl.message else nil,
-				reason = if type(tbl.reason) == "string" then tbl.reason else nil,
 				retryable = if type(tbl.retryable) == "boolean" then tbl.retryable else nil,
 				resolvedPlace = if type(tbl.resolvedPlace) == "string" then tbl.resolvedPlace else nil,
 			})

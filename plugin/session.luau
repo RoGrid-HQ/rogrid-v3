@@ -8,7 +8,6 @@ local Types = require("./types")
 
 export type SessionOptions = {
 	plugin: Plugin,
-	autoStart: boolean?,
 	onChange: ((state: Types.ViewState) -> ())?,
 }
 
@@ -18,7 +17,6 @@ export type SessionHandle = {
 	disconnect: () -> (),
 	setHost: (host: string) -> (),
 	setPort: (port: number) -> (),
-	toggleAutoConnect: () -> (),
 	destroy: () -> (),
 }
 
@@ -45,7 +43,6 @@ function Session.create(options: SessionOptions): SessionHandle
 		status = "disconnected",
 		host = saved.host,
 		port = saved.port,
-		autoConnect = saved.autoConnect,
 		identity = Studio.readIdentity(),
 		server = nil,
 		lastError = nil,
@@ -153,7 +150,7 @@ function Session.create(options: SessionOptions): SessionHandle
 					closeSocket()
 					state.status = "error"
 					state.server = nil
-					state.lastError = msg.reason or msg.message or "Rejected by rogrid dev"
+					state.lastError = msg.message or "Rejected by rogrid dev"
 					if msg.retryable == false then
 						reconnectBlocked = true
 						Settings.setActive(plugin, false)
@@ -219,13 +216,6 @@ function Session.create(options: SessionOptions): SessionHandle
 		attemptConnect(false)
 	end
 
-	local function shouldAutoReconnect(): boolean
-		if options.autoStart ~= nil then
-			return options.autoStart
-		end
-		return state.autoConnect
-	end
-
 	-- Reconnect loop + live identity sync (e.g. if Rojo syncs ReplicatedStorage.RoGrid after connect).
 	local loopThread = task.spawn(function()
 		while alive do
@@ -260,8 +250,7 @@ function Session.create(options: SessionOptions): SessionHandle
 					end
 				end
 			elseif
-				shouldAutoReconnect()
-				and not manuallyDisconnected
+				not manuallyDisconnected
 				and not reconnectBlocked
 				and not connectingInFlight
 				and Transport.isLoopbackHost(state.host)
@@ -299,11 +288,6 @@ function Session.create(options: SessionOptions): SessionHandle
 				Settings.setPort(plugin, port)
 				notify()
 			end
-		end,
-		toggleAutoConnect = function()
-			state.autoConnect = not state.autoConnect
-			Settings.setAutoConnect(plugin, state.autoConnect)
-			notify()
 		end,
 		destroy = function()
 			alive = false

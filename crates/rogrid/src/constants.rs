@@ -78,6 +78,7 @@ pub const LUAU_LANGUAGE_MODE: &str = "strict";
 pub const ROJO_PROJECT_FILE_NAME: &str = "default.project.json";
 pub const OUT_SUBDIR_NAME: &str = "out";
 pub const OUT_MANIFEST_FILE_NAME: &str = ".rogrid-manifest.json";
+pub const OUT_MANIFEST_OWNER: &str = "rogrid";
 pub const EMIT_TEMP_PREFIX: &str = ".rogrid.tmp";
 pub const EMIT_RENAME_RETRIES: usize = 5;
 pub const EMIT_RENAME_RETRY_DELAY_MS: u64 = 20;

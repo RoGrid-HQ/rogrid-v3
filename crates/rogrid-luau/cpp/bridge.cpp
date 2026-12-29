@@ -47,7 +47,7 @@ extern "C" bool rogrid_luau_set_bool_flag(const char* name_ptr, size_t name_len,
     }
 }
 
-extern "C" RoGridLuauParseResult* rogrid_luau_parse(const char* source_ptr, size_t source_len, bool capture_comments)
+extern "C" RoGridLuauParseResult* rogrid_luau_parse(const char* source_ptr, size_t source_len)
 {
     try
     {
@@ -59,7 +59,6 @@ extern "C" RoGridLuauParseResult* rogrid_luau_parse(const char* source_ptr, size
         Luau::AstNameTable names(allocator);
 
         Luau::ParseOptions options;
-        options.captureComments = capture_comments;
         options.storeCstData = true; // Explicit pack locations need the closing parenthesis.
 
         Luau::ParseResult result = Luau::Parser::parse(safePtr, source_len, names, allocator, options);

@@ -810,7 +810,7 @@ fn interrupted_build_recovers_without_pruning_another_writers_temps() {
     let root = dir.path();
     write_file(&root.join("rogrid.toml"), "[project]\nname = \"temp\"\n");
     let managed = root.join(".rogrid");
-    let temp = |id| managed.join(format!("{}.{id}", constants::EMIT_TEMP_PREFIX));
+    let temp = |id| managed.join(format!("{}.1.{id}", constants::EMIT_TEMP_PREFIX));
     let active = temp(1);
     let stale = temp(2);
     write_file(&active, "in progress");

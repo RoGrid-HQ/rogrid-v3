@@ -369,41 +369,92 @@ fn refuses_symlinked_output_dir_or_destination_file() {
 }
 
 #[test]
-fn stale_manifest_never_deletes_non_luaurc_external_files() {
-    let dir = TempDir::new("manifest-only-luaurc");
-    write_minimal_config(dir.path());
-    fs::create_dir_all(dir.path().join("src/server")).unwrap();
-    let user_file = dir.path().join("src/server/KeepMe.luau");
-    fs::write(&user_file, "--!strict\nreturn { ok = true }\n").unwrap();
+fn refuses_malformed_manifest_and_foreign_companion_entries_without_deleting_files() {
+    // 1. Malformed or foreign `.rogrid-manifest.json` must be rejected without touching user files.
+    for bad_manifest in [
+        "[]",
+        "{}",
+        "{\"external_files\": false}",
+        "{\"owner\": \"other\"}",
+    ] {
+        let dir = TempDir::new("bad-manifest");
+        fs::write(
+            dir.path().join(constants::CONFIG_FILE_NAME),
+            "[project]\nname = \"safe-out\"\nout = \"assets\"\n",
+        )
+        .unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let keep = assets.join("keep.txt");
+        fs::write(&keep, "untouched").unwrap();
+        fs::write(assets.join(constants::OUT_MANIFEST_FILE_NAME), bad_manifest).unwrap();
 
-    let first = compile(&CompileOptions {
-        root_dir: dir.path().to_path_buf(),
-        out_dir: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(!first.diagnostics.has_errors());
+        let err = compile(&CompileOptions {
+            root_dir: dir.path().to_path_buf(),
+            out_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .err()
+        .unwrap_or_else(|| panic!("expected manifest `{bad_manifest}` to be rejected"));
+        assert!(
+            err.to_string().contains("manifest"),
+            "unexpected error for `{bad_manifest}`: {err}"
+        );
+        assert_eq!(fs::read_to_string(&keep).unwrap(), "untouched");
+    }
 
-    // Simulate a corrupted/tampered manifest listing a user source file as an external file.
-    let manifest_path = dir
-        .path()
-        .join(".rogrid")
-        .join(constants::OUT_MANIFEST_FILE_NAME);
+    // 2. A directory named `companion.json` or a foreign file named `companion.json`
+    //    must NOT grant ownership of an unmanaged output directory.
+    let dir_case = TempDir::new("foreign-companion-dir");
     fs::write(
-        &manifest_path,
-        "{\n  \"external_files\": [\"src/server/KeepMe.luau\", \".luaurc\"]\n}\n",
+        dir_case.path().join(constants::CONFIG_FILE_NAME),
+        "[project]\nname = \"safe-out\"\nout = \"assets\"\n",
     )
     .unwrap();
-
-    let second = compile(&CompileOptions {
-        root_dir: dir.path().to_path_buf(),
-        out_dir: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(!second.diagnostics.has_errors());
+    let fixture = dir_case
+        .path()
+        .join("assets")
+        .join(constants::COMPANION_LOCKFILE_NAME)
+        .join("fixture.txt");
+    fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+    fs::write(&fixture, "keep").unwrap();
     assert!(
-        user_file.is_file(),
-        "emit must never delete non-.luaurc files listed in stale manifest"
+        compile(&CompileOptions {
+            root_dir: dir_case.path().to_path_buf(),
+            out_dir: Some(dir_case.path().to_path_buf()),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&fixture).unwrap(), "keep");
+
+    let file_case = TempDir::new("foreign-companion-file");
+    fs::write(
+        file_case.path().join(constants::CONFIG_FILE_NAME),
+        "[project]\nname = \"safe-out\"\nout = \"assets\"\n",
+    )
+    .unwrap();
+    let foreign_lock = file_case
+        .path()
+        .join("assets")
+        .join(constants::COMPANION_LOCKFILE_NAME);
+    fs::create_dir_all(foreign_lock.parent().unwrap()).unwrap();
+    fs::write(&foreign_lock, "{\"unrelated\": true}\n").unwrap();
+    let cfg = rogrid::config::load(file_case.path()).unwrap();
+    assert!(
+        rogrid::companion::CompanionServer::start(file_case.path(), &cfg, 0).is_err(),
+        "companion server must refuse to overwrite a foreign companion.json"
+    );
+    assert!(
+        compile(&CompileOptions {
+            root_dir: file_case.path().to_path_buf(),
+            out_dir: Some(file_case.path().to_path_buf()),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(&foreign_lock).unwrap(),
+        "{\"unrelated\": true}\n"
     );
 }

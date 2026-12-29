@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::companion::lockfile::{CompanionLockfile, canonical_project_root};
-use crate::companion::state::{SchemaResponse, StatusResponse};
+use crate::companion::state::{PingResponse, SchemaResponse, StatusResponse};
 use crate::constants;
 
 #[derive(Debug)]
@@ -31,7 +31,7 @@ impl CompanionClient {
             return Err(CompanionClientError::NotRunning);
         }
         let expected_project_root = canonical_project_root(project_root);
-        if lock.project_root.is_empty() || lock.project_root != expected_project_root {
+        if lock.project_root != expected_project_root {
             return Err(CompanionClientError::NotRunning);
         }
         Ok(Self {
@@ -45,7 +45,7 @@ impl CompanionClient {
         if status.protocol_version != constants::COMPANION_PROTOCOL_VERSION {
             return Err(CompanionClientError::NotRunning);
         }
-        if status.project_root.is_empty() || status.project_root != self.expected_project_root {
+        if status.project_root != self.expected_project_root {
             return Err(CompanionClientError::NotRunning);
         }
         Ok(status)
@@ -59,11 +59,28 @@ impl CompanionClient {
             Some(p) if !p.is_empty() => format!("/v1/schema?place={}", percent_encode(p)),
             _ => "/v1/schema".to_string(),
         };
-        let schema: SchemaResponse = self.get_json(&path)?;
-        if schema.project_root.is_empty() || schema.project_root != self.expected_project_root {
+        let schema: SchemaResponse = match self.get_json(&path) {
+            Ok(schema) => schema,
+            Err(err @ CompanionClientError::BadRequest(_)) => {
+                self.verify_server_identity()?;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        if schema.project_root != self.expected_project_root {
             return Err(CompanionClientError::NotRunning);
         }
         Ok(schema)
+    }
+
+    fn verify_server_identity(&self) -> Result<(), CompanionClientError> {
+        let ping: PingResponse = self.get_json("/v1/ping")?;
+        if ping.protocol_version != constants::COMPANION_PROTOCOL_VERSION
+            || ping.project_root != self.expected_project_root
+        {
+            return Err(CompanionClientError::NotRunning);
+        }
+        Ok(())
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, CompanionClientError> {

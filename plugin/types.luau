@@ -32,7 +32,6 @@ export type ViewState = {
 	status: ConnectionStatus,
 	host: string,
 	port: number,
-	autoConnect: boolean,
 	identity: StudioIdentity,
 	server: ServerInfo?,
 	lastError: string?,
@@ -43,7 +42,6 @@ export type WidgetActions = {
 	onDisconnect: () -> (),
 	onSetHost: (host: string) -> (),
 	onSetPort: (port: number) -> (),
-	onToggleAutoConnect: () -> (),
 }
 
 return {}

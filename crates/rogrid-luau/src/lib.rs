@@ -39,11 +39,6 @@ pub struct SyntaxError {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ParseOptions {
-    pub capture_comments: bool,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseOutput {
     pub lines: usize,
@@ -84,16 +79,12 @@ fn ensure_default_flags_initialized() {
 }
 
 pub fn parse(source: &str) -> ParseOutput {
-    parse_with_options(source, &ParseOptions::default())
-}
-
-pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
     if source.len() >= constants::PARSER_LARGE_STACK_THRESHOLD_BYTES
         && let Ok(output) = std::thread::scope(|s| {
             std::thread::Builder::new()
                 .name("rogrid-luau-parse".to_string())
                 .stack_size(constants::PARSER_THREAD_STACK_BYTES)
-                .spawn_scoped(s, || parse_on_current_thread(source, options))
+                .spawn_scoped(s, || parse_on_current_thread(source))
                 .and_then(|handle| {
                     handle
                         .join()
@@ -104,7 +95,7 @@ pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
         return output;
     }
 
-    parse_on_current_thread(source, options)
+    parse_on_current_thread(source)
 }
 
 fn parse_error_output(source: &str, message: String) -> ParseOutput {
@@ -126,13 +117,12 @@ fn parse_error_output(source: &str, message: String) -> ParseOutput {
     }
 }
 
-fn parse_on_current_thread(source: &str, options: &ParseOptions) -> ParseOutput {
+fn parse_on_current_thread(source: &str) -> ParseOutput {
     ensure_default_flags_initialized();
 
     // SAFETY: `source` is a valid UTF-8 buffer of `source.len()` bytes; `ParseResultGuard`
     // frees the returned C++ buffer unconditionally even if decoding unwinds.
-    let raw =
-        unsafe { ffi::rogrid_luau_parse(source.as_ptr(), source.len(), options.capture_comments) };
+    let raw = unsafe { ffi::rogrid_luau_parse(source.as_ptr(), source.len()) };
     if raw.is_null() {
         return parse_error_output(
             source,
