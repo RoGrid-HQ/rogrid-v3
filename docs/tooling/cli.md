@@ -77,7 +77,7 @@ rogrid dev
 ```
 
 ```text
-rogrid v0.4.0
+rogrid v0.5.0
 
   build       3 modules in 1ms
   companion   127.0.0.1:34873
@@ -233,7 +233,7 @@ rogrid --version
 ```
 
 ```text
-rogrid 0.4.0
+rogrid 0.5.0
 ```
 
 ## Run it in CI
