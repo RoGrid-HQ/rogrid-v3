@@ -1,6 +1,7 @@
 mod http;
 pub mod lockfile;
 pub mod state;
+pub mod telemetry;
 mod ws;
 
 use std::fmt;

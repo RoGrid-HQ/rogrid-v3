@@ -150,7 +150,20 @@ impl DevServices {
             Err(err) => {
                 output::print_compile_error(&err);
                 if let Some(server) = &self.companion {
-                    server.state().update_compile_error(&err.to_string());
+                    use crate::compiler::CompileError;
+                    let message = match &err {
+                        CompileError::Io(_) | CompileError::Config(ConfigError::Io { .. }) => {
+                            "Could not read or write project files. Check the rogrid dev terminal."
+                        }
+                        CompileError::Config(ConfigError::NotFound { .. }) => {
+                            "Could not find rogrid.toml."
+                        }
+                        CompileError::Config(
+                            ConfigError::Parse { message, .. }
+                            | ConfigError::Validation { message },
+                        ) => message,
+                    };
+                    server.state().update_compile_error(message);
                 }
                 return load_out_dir_rel(root);
             }

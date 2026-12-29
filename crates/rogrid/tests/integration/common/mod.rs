@@ -45,13 +45,10 @@ pub fn assert_strict_luau(output: &rogrid::compiler::CompileOutput) {
             .extension()
             .is_some_and(|ext| ext == rogrid::constants::LUAU_EXTENSION)
         {
-            assert!(text.starts_with("--!strict\n"), "{}", path.display());
-            for tail in text.split(':').skip(1) {
-                let bare_any = tail.trim_start().strip_prefix("any").is_some_and(|rest| {
-                    !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-                });
-                assert!(!bare_any, "{}\n{text}", path.display());
-            }
+            strict::assert_strict_luau_source(&path.display().to_string(), text);
         }
     }
 }
+
+#[path = "../../support/strict.rs"]
+mod strict;

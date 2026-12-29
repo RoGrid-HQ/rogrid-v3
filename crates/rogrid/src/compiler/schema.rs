@@ -55,6 +55,46 @@ pub struct ProjectSchema {
 }
 
 impl ProjectSchema {
+    pub fn filter(&self, place: Option<&str>, search: Option<&str>) -> Self {
+        let mut schema = self.filtered_for_place(place);
+        if let Some(search) = search {
+            let needle = search.to_lowercase();
+            let matches = |fields: &[&str]| {
+                fields
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&needle))
+            };
+            schema.endpoints.retain(|e| {
+                matches(&[
+                    &e.specifier,
+                    &e.name,
+                    &e.source_file,
+                    &e.direction,
+                    &e.kind,
+                    &wire_id(&e.specifier, &e.name).replace(':', "."),
+                    &e.return_types.join(", "),
+                    if e.await_void { "await" } else { "" },
+                    if e.has_check { "check" } else { "" },
+                    if e.unreliable { "unreliable" } else { "" },
+                ]) || e.params.iter().any(|p| matches(&[&p.name, &p.ty]))
+            });
+            schema.states.retain(|s| {
+                matches(&[
+                    &s.specifier,
+                    &s.name,
+                    &s.kind,
+                    &s.visibility,
+                    &s.value_type,
+                    s.dict_key_type.as_deref().unwrap_or(""),
+                    &s.source_file,
+                    &wire_id(&s.specifier, &s.name).replace(':', "."),
+                    if s.nullable { "nullable" } else { "" },
+                ])
+            });
+        }
+        schema
+    }
+
     pub fn filtered_for_place(&self, place: Option<&str>) -> Self {
         let Some(place) = place else {
             return self.clone();
@@ -88,4 +128,8 @@ pub fn matching_places(config: &ProjectConfig, scope: &Scope) -> Vec<String> {
         .filter(|place| config.includes_scope(scope, Some(place.as_str())))
         .cloned()
         .collect()
+}
+
+pub fn wire_id(specifier: &str, name: &str) -> String {
+    format!("{specifier}:{name}")
 }

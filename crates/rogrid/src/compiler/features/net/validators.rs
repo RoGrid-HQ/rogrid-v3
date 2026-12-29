@@ -11,6 +11,7 @@ pub struct ValidatorRegistry {
     helpers: Vec<LuauType>,
     indices: HashMap<LuauType, usize>,
     needs_finite_helper: bool,
+    pub report_slot: bool,
 }
 
 impl ValidatorRegistry {
@@ -23,7 +24,7 @@ impl ValidatorRegistry {
     /// Rejects extra unexpected trailing arguments (`select("#", ...) ~= 0`) and validates each
     /// positional argument against its resolved `LuauType`.
     pub fn generate_args_validator(&mut self, param_types: &[LuauType]) -> String {
-        if param_types.is_empty() {
+        if param_types.is_empty() && !self.report_slot {
             return "function(...: unknown): boolean return select(\"#\", ...) == 0 end"
                 .to_string();
         }
@@ -33,16 +34,39 @@ impl ValidatorRegistry {
             .map(|i| format!("a{i}: unknown"))
             .collect();
         param_names.push("...: unknown".to_string());
-        out.push_str(&format!("function({}): boolean\n", param_names.join(", ")));
-        out.push_str("\tif select(\"#\", ...) ~= 0 then return false end\n");
+        let result = if self.report_slot {
+            "(boolean, number?)"
+        } else {
+            "boolean"
+        };
+        let report = self.report_slot;
+        let fail = |i: usize| {
+            if report {
+                format!("false, {i}")
+            } else {
+                "false".to_owned()
+            }
+        };
+        out.push_str(&format!("function({}): {result}\n", param_names.join(", ")));
+        out.push_str(&format!(
+            "\tif select(\"#\", ...) ~= 0 then return {} end\n",
+            fail(0)
+        ));
 
         for (i, ty) in param_types.iter().enumerate() {
             let var = format!("a{i}");
             let expr = self.check_expr(ty, &var);
-            out.push_str(&format!("\tif not ({expr}) then return false end\n"));
+            out.push_str(&format!(
+                "\tif not ({expr}) then return {} end\n",
+                fail(i + 1)
+            ));
         }
 
-        out.push_str("\treturn true\nend");
+        out.push_str(if self.report_slot {
+            "\treturn true, nil\nend"
+        } else {
+            "\treturn true\nend"
+        });
         out
     }
 

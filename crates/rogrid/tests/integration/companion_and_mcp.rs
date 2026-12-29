@@ -47,23 +47,9 @@ fn write_file(base: &Path, rel: &str, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
-fn build_masked_text_frame(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let mask = [0x37, 0xfa, 0x21, 0x3d];
-    let mut frame = vec![0x81];
-    if bytes.len() < 126 {
-        frame.push(0x80 | (bytes.len() as u8));
-    } else {
-        frame.push(0x80 | 126);
-        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-    }
-    frame.extend_from_slice(&mask);
-    for (i, b) in bytes.iter().enumerate() {
-        frame.push(b ^ mask[i % 4]);
-    }
-    frame
-}
-
+#[path = "../support/ws_frames.rs"]
+mod frames;
+use frames::{build_masked_text_frame, read_status_frame};
 fn open_ws(port: u16) -> TcpStream {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let handshake = format!(
@@ -85,27 +71,6 @@ fn open_ws(port: u16) -> TcpStream {
     stream
 }
 
-fn read_status_frame(stream: &mut TcpStream) -> Value {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut header = [0; 2];
-    stream.read_exact(&mut header).unwrap();
-    assert_eq!(header[0], 0x81);
-    let length = match header[1] {
-        126 => {
-            let mut size = [0; 2];
-            stream.read_exact(&mut size).unwrap();
-            u16::from_be_bytes(size) as usize
-        }
-        short @ 0..=125 => short as usize,
-        _ => panic!("unexpected status frame size"),
-    };
-    let mut payload = vec![0; length];
-    stream.read_exact(&mut payload).unwrap();
-    serde_json::from_slice(&payload).unwrap()
-}
-
 #[test]
 fn single_place_sync_is_live_in_studio_and_mcp_and_clears_on_exit() {
     let dir = TempDir::new("single-sync");
@@ -119,16 +84,19 @@ fn single_place_sync_is_live_in_studio_and_mcp_and_clears_on_exit() {
     let status = || {
         let response = mcp::handle_request_json(dir.path(),
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rogrid_status","arguments":{}}}"#).unwrap();
-        response["result"]["structuredContent"].clone()
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
     };
-    assert!(status().get("sync").is_none());
+    assert!(status().contains("sync off"));
     let sync = SyncInfo {
         tool: SyncTool::Argon,
         port: constants::DEFAULT_ARGON_PORT,
     };
     server.state().update_sync(ActiveSync::from([(None, sync)]));
     let expected = json!({"tool":"argon", "port": constants::DEFAULT_ARGON_PORT});
-    assert_eq!(status()["sync"], expected);
+    assert!(status().contains(&format!("argon on {}", sync.port)));
     let mut studio = open_ws(server.port());
     studio
         .write_all(&build_masked_text_frame(
@@ -146,7 +114,7 @@ fn single_place_sync_is_live_in_studio_and_mcp_and_clears_on_exit() {
     assert_eq!(update["type"], "compile_status");
     assert_eq!(update["server"]["revision"], accepted["server"]["revision"]);
     assert!(update["server"].get("sync").is_none());
-    assert!(status().get("sync").is_none());
+    assert!(status().contains("sync off"));
 }
 
 #[test]
@@ -456,14 +424,31 @@ return Combat
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rogrid_status","arguments":{}}}"#,
     )
     .unwrap();
-    let status_body = &status_resp["result"]["structuredContent"];
-    assert_eq!(status_body["running"], true);
-    assert_eq!(status_body["project"], "battle-royale");
-    assert_eq!(status_body["compile"]["status"], "ok");
-    assert_eq!(status_body["sessions"].as_array().unwrap().len(), 2);
-    assert!(status_body.get("sync").is_none());
-    assert_eq!(status_body["places"][0]["sync"], arena_info);
-    assert_eq!(status_body["places"][1]["sync"], lobby_info);
+    let body = status_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        body.contains("battle-royale: build") && body.contains("ok, 2 places"),
+        "{body}"
+    );
+    for (place, port, counts) in [
+        (
+            "arena",
+            constants::DEFAULT_ROJO_PORT + 2,
+            "0 edit, 1 play_server",
+        ),
+        (
+            "lobby",
+            constants::DEFAULT_ROJO_PORT,
+            "1 edit, 0 play_server",
+        ),
+    ] {
+        assert!(
+            body.lines()
+                .any(|l| l.starts_with(place) && l.contains(&format!("rojo on {port}, {counts}"))),
+            "{body}"
+        );
+    }
     sync.remove(&Some("arena".into()));
     server.state().update_from_compile(&rebuilt, sync);
     assert_eq!(
@@ -476,32 +461,22 @@ return Combat
             .is_none()
     );
 
-    // MCP `rogrid_places` groups each connected session under its place.
-    let places_resp = mcp::handle_request_json(
-        dir.path(),
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rogrid_places","arguments":{}}}"#,
-    )
-    .unwrap();
-    let places = places_resp["result"]["structuredContent"]["places"]
-        .as_array()
-        .unwrap();
-    assert_eq!(places.len(), 2);
-    for place in places {
-        assert_eq!(place["connectedSessions"].as_array().unwrap().len(), 1);
-    }
-
     // MCP `rogrid_schema` filters cleanly per place while including shared group states.
     let lobby_schema_resp = mcp::handle_request_json(
         dir.path(),
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rogrid_schema","arguments":{"place":"lobby"}}}"#,
     )
     .unwrap();
-    let lobby_schema = &lobby_schema_resp["result"]["structuredContent"];
-    assert_eq!(lobby_schema["source"], "live");
-    assert_eq!(lobby_schema["endpoints"].as_array().unwrap().len(), 1);
-    assert_eq!(lobby_schema["endpoints"][0]["name"], "join");
-    assert_eq!(lobby_schema["states"].as_array().unwrap().len(), 1);
-    assert_eq!(lobby_schema["states"][0]["name"], "banner");
+    let text = lobby_schema_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("1 remote, 1 state")
+            && text.contains(":join(")
+            && text.contains(":banner")
+            && !text.contains("Combat"),
+        "{text}"
+    );
 
     // Unknown place returns an MCP error live just like offline.
     let bad_place_resp = mcp::handle_request_json(
@@ -557,13 +532,14 @@ return Combat
         ] {
             let other_schema = mcp::handle_request_json(other_dir.path(), req).unwrap();
             assert_eq!(other_schema["result"]["isError"], false, "{other_schema}");
-            assert_eq!(
-                other_schema["result"]["structuredContent"]["source"],
-                "static"
-            );
-            assert_eq!(
-                other_schema["result"]["structuredContent"]["project"],
-                "other-game"
+            let text = other_schema["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(
+                text.contains("other-game")
+                    && text.contains("offline check")
+                    && !text.contains("battle-royale"),
+                "{text}"
             );
         }
     }
@@ -609,8 +585,7 @@ fn companion_hardening_rejects_origins_bad_fields_duplicate_sockets_and_slow_shu
         String::from_utf8_lossy(&buf[..n])
     );
 
-    // 2. Invalid mode, oversized instanceId, control chars, and place on single-place project are rejected.
-    let oversized_id = "x".repeat(constants::COMPANION_MAX_SESSION_FIELD_BYTES + 10);
+    // 2. Invalid mode, blank instanceId, control chars, and place on single-place project are rejected.
     for bad_hello in [
         json!({
             "type": "hello",
@@ -621,7 +596,7 @@ fn companion_hardening_rejects_origins_bad_fields_duplicate_sockets_and_slow_shu
         json!({
             "type": "hello",
             "protocolVersion": constants::COMPANION_PROTOCOL_VERSION,
-            "instanceId": oversized_id,
+            "instanceId": "   ",
             "mode": "edit"
         }),
         json!({
@@ -842,4 +817,380 @@ fn adding_place_ids_matches_an_already_connected_studio_window() {
     assert_eq!(synced["type"], "accepted");
     assert_eq!(synced["resolvedPlace"], "lobby");
     assert_eq!(synced["server"]["sync"], json!(lobby));
+}
+
+fn tool(dir: &Path, name: &str, args: Value) -> String {
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args}
+    });
+    let response = mcp::handle_request_json(dir, &call.to_string()).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn exchange(socket: &mut TcpStream, payload: Value) -> Value {
+    socket
+        .write_all(&build_masked_text_frame(&payload.to_string()))
+        .unwrap();
+    loop {
+        let reply = read_status_frame(socket);
+        if reply["type"] != "compile_status" {
+            return reply;
+        }
+    }
+}
+
+#[test]
+fn live_play_replay_sources_state_stop_and_freshness() {
+    let dir = TempDir::new("live-bridge");
+    write_file(dir.path(), "rogrid.toml", "[project]\nname='sky-arena'\n");
+    write_file(
+        dir.path(),
+        "src/server/Shop.luau",
+        r#"--!strict
+local Net = require("@rogrid/net")
+local State = require("@rogrid/state")
+local coins = State.player(0)
+local buy = Net.remote(function(player: Player, item: string): boolean
+    error("no price")
+end)
+return {coins=coins, buy=buy}
+"#,
+    );
+    write_file(dir.path(), "src/client/Hud.luau", "--!strict\nreturn {}\n");
+    let options = CompileOptions {
+        root_dir: dir.path().into(),
+        out_dir: Some(dir.path().into()),
+        emit_mode: EmitMode::Dev,
+    };
+    let compiled = compile(&options).unwrap();
+    assert!(
+        !compiled.diagnostics.has_errors(),
+        "{:?}",
+        compiled.diagnostics
+    );
+    let build = &compiled.dev.as_ref().unwrap().build;
+    assert_eq!(*build, compile(&options).unwrap().dev.unwrap().build);
+    let server = CompanionServer::start(dir.path(), &compiled.project.config, 0).unwrap();
+    server
+        .state()
+        .update_from_compile(&compiled, ActiveSync::new());
+    let mut ws = open_ws(server.port());
+    let hello = json!({"type":"hello","mode":"play_server","project":"sky-arena","instanceId":"play","protocolVersion":constants::COMPANION_PROTOCOL_VERSION});
+    assert_eq!(exchange(&mut ws, hello.clone())["type"], "accepted");
+    assert!(tool(dir.path(), "rogrid_state", json!({})).contains("Waiting for the dev recorder"));
+    let guid = "d970fd91-05e8-470c-b4af-c28586f67626";
+    let open = json!({"type":"live_open","build":build,"runId":guid,"buildMixed":false});
+    assert_eq!(exchange(&mut ws, open.clone())["type"], "live_ready");
+    let mut contender = open_ws(server.port());
+    let mut other = hello.clone();
+    other["instanceId"] = json!("other-play");
+    assert_eq!(exchange(&mut contender, other)["type"], "accepted");
+    let mut other_open = open.clone();
+    other_open["runId"] = json!("e970fd91-05e8-470c-b4af-c28586f67626");
+    for _ in 0..2 {
+        assert_eq!(
+            exchange(&mut contender, other_open.clone())["type"],
+            "live_conflict"
+        );
+        assert_eq!(server.state().status_response().conflicting_owners, 1);
+        assert!(
+            tool(dir.path(), "rogrid_status", json!({})).contains("Conflicting Play servers: 1")
+        );
+    }
+    for _ in 0..100 {
+        assert_eq!(
+            exchange(&mut contender, json!({"type":"ping"}))["type"],
+            "pong"
+        );
+    }
+    let sam = json!({"id":-1,"name":"007Bond"});
+    let store = "@state/server/Shop:coins";
+    let batch = |seq: u64, records: Value, terminal: bool| {
+        json!({
+            "type":"live_batch","seq":seq,"atMs":seq*100,"runId":guid,"build":build,"players":[sam],"playersPartial":false,"final":terminal,
+            "dropped":{"normal":0,"state":0,"problems":0,"logs":0},"records":records
+        })
+    };
+    let row = json!({"kind":"row","wire":store,"atMs":50,"snapshot":1,"key":{"kind":"player","player":sam},"op":"put","value":250,"grants":[],"viewersPartial":false});
+    let initial = batch(
+        1,
+        json!([
+            {"kind":"snapshot_begin","atMs":0,"snapshot":1},
+            {"kind":"store","atMs":0,"snapshot":1,"wire":store,"storeKind":"player","public":false,"ready":true,"partial":false,"rowCount":1},
+            row,{"kind":"snapshot_end","atMs":50,"snapshot":1,"partial":false}
+        ]),
+        false,
+    );
+    let ack = exchange(&mut ws, initial.clone());
+    assert_eq!(ack["throughSeq"], 1, "{ack}");
+    assert_eq!(ack["needSnapshot"], false);
+    // A localhost burst may contain many repeated batches during reconnect.
+    for _ in 0..128 {
+        assert_eq!(exchange(&mut ws, initial.clone()), ack);
+    }
+    let mut change = row.clone();
+    change.as_object_mut().unwrap().remove("snapshot");
+    change["value"] = json!(240);
+    let event = json!({"kind":"remote","wire":"@net/server/Shop:buy","atMs":150,"call":"request","actor":sam,"direction":"client_to_server","unreliable":false,"args":[{"name":"item","value":"IronSword"}],"checks":"none","validation":"passed","outcome":"handler_error","reason":"no price","count":1,"stack":[{"source":"ServerScriptService.RoGrid.Shop","line":6}]});
+    let client = json!({"kind":"log","side":"client","player":sam,"atMs":160,"level":"error","message":"Players.007Bond.PlayerScripts.RoGrid.Hud:2: no price"});
+    let ack = exchange(&mut ws, batch(2, json!([change, client, event]), false));
+    assert_eq!(ack["throughSeq"], 2, "{ack}");
+    let problems = tool(dir.path(), "rogrid_activity", json!({}));
+    assert!(
+        problems.contains("1 problem,")
+            && problems.contains("src/server/Shop.luau:6")
+            && problems.contains("IronSword"),
+        "{problems}"
+    );
+    let id = server.state().status_response().live[0].newest_id.unwrap();
+    let detail = tool(dir.path(), "rogrid_activity", json!({"event_id":id}));
+    assert!(
+        detail.contains("caller: src/client/Hud.luau:2")
+            && detail.contains("declared: src/server/Shop.luau:5"),
+        "{detail}"
+    );
+    let path = json!({"path":"Shop.coins[\"007Bond\"]"});
+    let state = tool(dir.path(), "rogrid_state", path.clone());
+    assert!(
+        state.contains("value: 240")
+            && state.contains("viewers: [007Bond]")
+            && state.contains("250 -> 240"),
+        "{state}"
+    );
+    let mut second = open_ws(server.port());
+    assert_eq!(exchange(&mut second, hello)["type"], "accepted");
+    assert_eq!(exchange(&mut second, open)["throughSeq"], 2);
+    drop(ws);
+    // Exercise the real WS, HTTP and MCP decoders past their old size and nesting ceilings.
+    let mut large = event.clone();
+    large["args"] = json!(
+        (0..10)
+            .map(|i| json!({
+                "name":format!("arg{i}"),"value":format!("{} end-{i}", "é".repeat(240))
+            }))
+            .collect::<Vec<_>>()
+    );
+    let mut deep = json!({"kind":"cut","reason":"depth"});
+    for _ in 0..constants::LIVE_MAX_RECURSION_DEPTH {
+        deep = json!({"kind":"table","entries":[{"key":"field","value":deep}],"count":1,"partial":false});
+    }
+    large["args"].as_array_mut().unwrap().extend([
+        json!({"name":"nested","value":deep}),
+        json!({"name":"text","value":format!("{} end-of-message", "é".repeat(300_000))}),
+    ]);
+    let ack = exchange(&mut second, batch(3, json!([large]), false));
+    assert_eq!(ack["throughSeq"], 3, "{ack}");
+    let newest = server.state().status_response().live[0].newest_id.unwrap();
+    let large_detail = tool(dir.path(), "rogrid_activity", json!({"event_id":newest}));
+    assert!(
+        large_detail.len() > 600_000
+            && large_detail.contains("end-9")
+            && large_detail.contains("end-of-message")
+            && large_detail.contains("<max depth>")
+            && large_detail.contains("Some values were shortened during capture.")
+    );
+    assert_eq!(
+        exchange(&mut contender, other_open.clone())["type"],
+        "live_conflict"
+    );
+    let stopped = exchange(&mut second, batch(4, json!([]), true));
+    assert_eq!(stopped["throughSeq"], 4);
+    write_file(
+        dir.path(),
+        "src/client/Hud.luau",
+        "--!strict\nreturn {new=true}\n",
+    );
+    let updated = compile(&options).unwrap();
+    assert_ne!(*build, updated.dev.as_ref().unwrap().build);
+    server
+        .state()
+        .update_from_compile(&updated, ActiveSync::new());
+    server.state().update_compile_error("invalid project");
+    for (name, args) in [
+        ("rogrid_status", json!({})),
+        ("rogrid_state", path),
+        ("rogrid_activity", json!({"event_id":id})),
+    ] {
+        let text = tool(dir.path(), name, args);
+        assert!(
+            text.contains("OUT OF DATE")
+                && text.contains("BUILD FAILED")
+                && text.contains("stopped at"),
+            "{text}"
+        );
+    }
+    assert_eq!(exchange(&mut contender, other_open)["type"], "live_ready");
+    assert_eq!(server.state().status_response().conflicting_owners, 0);
+    assert!(tool(dir.path(), "rogrid_activity", json!({"event_id":id})).contains("stopped at"));
+    assert!(
+        tool(
+            dir.path(),
+            "rogrid_activity",
+            json!({"show":"all","after_id":id})
+        )
+        .contains("A new Play session started")
+    );
+    let release = compile(&CompileOptions {
+        emit_mode: EmitMode::Release,
+        ..options
+    })
+    .unwrap();
+    assert!(release.dev.is_none());
+    for (path, text) in release.emit_plan.files() {
+        for needle in [
+            "_Inspector",
+            "__ROGRID_",
+            "__NET_",
+            "__STATE_",
+            "RoGridBuild",
+            "recorder",
+            "EXPOSE_SERVER_ERRORS",
+            "beginCall",
+            "IsStudio()",
+            "finishCall",
+        ] {
+            assert!(
+                !path.to_string_lossy().contains(needle) && !text.contains(needle),
+                "{}: {needle}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        !dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGrid/_Inspector.luau")
+            .exists()
+    );
+}
+
+#[test]
+fn studio_socket_cannot_repeat_hello_or_switch_identity() {
+    let dir = TempDir::new("live-identity");
+    let cfg = rogrid::config::parse_str("[project]\nname='studio'\n").unwrap();
+    let server = CompanionServer::start(dir.path(), &cfg, 0).unwrap();
+    for (field, value) in [
+        ("type", "hello"),
+        ("instanceId", "other"),
+        ("mode", "play_server"),
+    ] {
+        let mut ws = open_ws(server.port());
+        let mut msg = json!({
+            "type":"hello","mode":"edit","project":"studio","instanceId":field,
+            "protocolVersion":constants::COMPANION_PROTOCOL_VERSION
+        });
+        assert_eq!(exchange(&mut ws, msg.clone())["type"], "accepted");
+        msg["type"] = json!("identity");
+        msg[field] = json!(value);
+        let reply = exchange(&mut ws, msg);
+        assert_eq!(reply["type"], "rejected", "{reply}");
+        assert_eq!(reply["retryable"], false);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_build_stamp_tracks_linked_packages_and_configuration() {
+    let project = TempDir::new("build-inputs");
+    let packages = TempDir::new("linked-packages");
+    write_file(project.path(), "rogrid.toml", "[project]\nname='build'\n");
+    write_file(project.path(), "src/server/M.luau", "return {}\n");
+    write_file(packages.path(), "Package.luau", "return 1\n");
+    std::os::unix::fs::symlink(
+        packages.path(),
+        project.path().join(constants::WALLY_SHARED_DIR),
+    )
+    .unwrap();
+    let stamp = || {
+        compile(&CompileOptions {
+            root_dir: project.path().into(),
+            out_dir: Some(project.path().into()),
+            emit_mode: EmitMode::Dev,
+        })
+        .unwrap()
+        .dev
+        .unwrap()
+        .build
+    };
+    let first = stamp();
+    assert_eq!(first, stamp());
+    write_file(packages.path(), "Package.luau", "return 2\n");
+    let second = stamp();
+    assert_ne!(first, second);
+    write_file(project.path(), "rogrid.toml", "[project]\nname='changed'\n");
+    assert_ne!(second, stamp());
+}
+
+#[test]
+fn live_http_queries_and_loopback_policy() {
+    let dir = TempDir::new("live-http");
+    let cfg = rogrid::config::parse_str("[project]\nname='http'\n").unwrap();
+    let server = CompanionServer::start(dir.path(), &cfg, 0).unwrap();
+    let port = server.port();
+    let get = |path: &str, headers: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
+        )
+        .unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        text
+    };
+    for path in [
+        constants::PING_PATH,
+        constants::STATUS_PATH,
+        constants::SCHEMA_PATH,
+        constants::LIVE_ACTIVITY_PATH,
+        constants::LIVE_STATE_PATH,
+        constants::COMPANION_WS_PATH,
+    ] {
+        for header in [
+            "Sec-Fetch-Site: same-origin",
+            "Sec-Fetch-Site: same-site",
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Site: none, none",
+            "Sec-Fetch-Site: none\r\nSec-Fetch-Site: none",
+            "Origin: null",
+            "Origin:",
+            "Host: localhost",
+        ] {
+            let reply = get(path, &format!("{header}\r\n"));
+            assert!(reply.starts_with("HTTP/1.1 403"), "{header}: {reply}");
+        }
+        if path != constants::COMPANION_WS_PATH {
+            for headers in ["", "Sec-Fetch-Site: none\r\n"] {
+                let reply = get(path, headers);
+                assert!(
+                    reply.starts_with("HTTP/1.1 200") && reply.contains("cache-control: no-store"),
+                    "{reply}"
+                );
+            }
+        }
+    }
+    for path in [
+        "/v1/live/state?path=%FF",
+        "/v1/live/state?path=%0x",
+        "/v1/live/state?path=abc%",
+        "/v1/live/activity?limit=1&limit=2",
+        "/v1/live/activity?event_id=1&show=all",
+        "/v1/schema?place=",
+        "/v1/schema?unknown=yes",
+        "/v1/live/activity?after_id=-1",
+        "/v1/live/activity?show=all&%73how=logs",
+    ] {
+        let reply = get(path, "");
+        assert!(
+            reply.starts_with("HTTP/1.1 400") && reply.contains("\"error\""),
+            "{path} {reply}"
+        );
+    }
+    let long = format!("/v1/live/activity?match={}", "a".repeat(13_000));
+    assert!(get(&long, "").starts_with("HTTP/1.1 200"));
 }

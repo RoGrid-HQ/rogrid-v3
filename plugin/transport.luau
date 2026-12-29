@@ -14,9 +14,13 @@ export type ServerMessage = {
 	message: string?,
 	retryable: boolean?,
 	resolvedPlace: string?,
+	runId: string?,
+	throughSeq: number?,
+	needSnapshot: boolean?,
 }
 
 export type SocketHandle = {
+	sendLive: (raw: string, terminal: boolean) -> boolean,
 	send: (payload: { [string]: unknown }) -> boolean,
 	close: () -> (),
 }
@@ -94,6 +98,7 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 
 	local client = clientOrErr
 	local closed = false
+	local terminalSent = false
 	local conns: { RBXScriptConnection } = {}
 
 	local function cleanup(notifyReason: string?, shouldNotify: boolean)
@@ -105,6 +110,9 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 			conn:Disconnect()
 		end
 		table.clear(conns)
+		if terminalSent then
+			task.wait(Config.LIVE_FLUSH_PAUSE_MS / 1000)
+		end
 		pcall(function()
 			client:Close()
 		end)
@@ -114,6 +122,14 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 	end
 
 	local handle: SocketHandle = {
+		sendLive = function(raw: string, terminal: boolean): boolean
+			if closed or #raw > Config.COMPANION_MAX_WS_FRAME_BYTES then
+				return false
+			end
+			local sent = pcall(client.Send, client, raw)
+			terminalSent = terminalSent or (terminal and sent)
+			return sent
+		end,
 		send = function(payload: { [string]: unknown }): boolean
 			if closed then
 				return false
@@ -155,7 +171,27 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 			if type(tbl.type) ~= "string" then
 				return
 			end
+			if tbl.type == "accepted" and tbl.protocolVersion ~= Config.PROTOCOL_VERSION then
+				cleanup("Companion protocol mismatch", true)
+				return
+			end
+			local through = tbl.throughSeq
+			if tbl.type == "live_ready" or tbl.type == "live_ack" or tbl.type == "live_conflict" then
+				if
+					type(tbl.runId) ~= "string"
+					or type(through) ~= "number"
+					or through < 0
+					or through % 1 ~= 0
+					or through > Config.LIVE_SAFE_INTEGER
+					or type(tbl.needSnapshot) ~= "boolean"
+				then
+					return
+				end
+			end
 			callbacks.onMessage({
+				runId = if type(tbl.runId) == "string" then tbl.runId else nil,
+				throughSeq = if type(through) == "number" then through else nil,
+				needSnapshot = if type(tbl.needSnapshot) == "boolean" then tbl.needSnapshot else nil,
 				type = tbl.type,
 				server = parseServerInfo(tbl.server),
 				message = if type(tbl.message) == "string" then tbl.message else nil,
@@ -185,11 +221,15 @@ function Transport.connectWebSocket(host: string, port: number, callbacks: Socke
 	return handle, nil
 end
 
-function Transport.buildIdentityPayload(messageType: "hello" | "identity", identity: StudioIdentity): { [string]: unknown }
+function Transport.buildIdentityPayload(
+	messageType: "hello" | "identity",
+	identity: StudioIdentity
+): { [string]: unknown }
 	return {
 		type = messageType,
 		protocolVersion = Config.PROTOCOL_VERSION,
 		instanceId = identity.instanceId,
+		build = identity.build,
 		mode = identity.mode,
 		project = identity.project,
 		place = identity.place,

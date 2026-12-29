@@ -164,11 +164,12 @@ The result goes into `.rogrid/`, along with a project file for Rojo or Argon:
 
 ### Before you publish
 
-Always publish the `rogrid build` version. It differs from the `rogrid dev` version in two ways:
+Always publish the `rogrid build` version. Here's what changes when you build for players.
 
 | | `rogrid dev` | `rogrid build` |
 | --- | --- | --- |
-| When a server remote errors | The client sees the original error | The client sees a generic message |
+| When a server remote errors | The client sees the original error only in Studio | The client sees a generic message |
+| Play activity and state for your assistant | Available only in Studio | Left out |
 | Studio Companion details | Included, so the plugin recognizes your project | Left out |
 
 To publish an update:
@@ -213,6 +214,8 @@ You won't usually run this yourself. Your assistant starts it for you once it's 
 | Option | What it does |
 | --- | --- |
 | `--path <PATH>` | Project folder to read. Defaults to the current folder. |
+
+Your assistant can check your build and places with `rogrid_status` and look up types with `rogrid_schema`. To use `rogrid_activity` and `rogrid_state`, run `rogrid dev`, connect the Studio Companion, and press Play. If you use `--no-companion`, only local project details and type checks are available.
 
 ## Help and version
 

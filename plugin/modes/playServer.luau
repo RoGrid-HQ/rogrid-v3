@@ -1,5 +1,6 @@
 --!strict
 
+local Live = require("../live")
 local Session = require("../session")
 local Settings = require("../settings")
 
@@ -13,6 +14,7 @@ function PlayServerMode.start(plugin: Plugin): () -> ()
 
 	local session = Session.create({
 		plugin = plugin,
+		live = Live.create(),
 	})
 
 	return session.destroy

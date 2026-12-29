@@ -12,12 +12,13 @@ clap.workspace = true
 cliclack.workspace = true
 ctrlc.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 notify.workspace = true
 process-wrap.workspace = true
 rogrid-luau.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 tokio.workspace = true
 toml.workspace = true

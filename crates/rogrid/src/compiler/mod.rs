@@ -32,6 +32,7 @@ pub struct CompileOptions {
 }
 
 pub struct CompileOutput {
+    pub dev: Option<DevMetadata>,
     pub project: ProjectIr,
     pub emit_plan: EmitPlan,
     pub diagnostics: Diagnostics,
@@ -102,6 +103,9 @@ fn compile_internal(
         options.emit_mode,
         discovered.scope_roots,
     );
+    if project.emit_mode == EmitMode::Dev {
+        project.dev_build = Some(build_stamp(&project.root_dir, &parsed_files)?);
+    }
     for feature in features {
         feature.init(&mut project);
     }
@@ -183,11 +187,80 @@ fn compile_internal(
         None
     };
 
+    let dev = project
+        .dev_build
+        .clone()
+        .filter(|_| run_link_stage && !diagnostics.has_errors())
+        .map(|build| DevMetadata {
+            build,
+            sources: std::mem::take(&mut emit_plan.sources),
+        });
     Ok(CompileOutput {
+        dev,
         project,
         emit_plan,
         diagnostics,
         emit_summary,
         schema,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceEntry {
+    pub segments: Vec<String>,
+    pub file: String,
+    pub lines: usize,
+}
+pub type SourceIndex = std::collections::BTreeMap<Option<String>, Vec<SourceEntry>>;
+#[derive(Clone, Debug)]
+pub struct DevMetadata {
+    pub build: String,
+    pub sources: SourceIndex,
+}
+
+fn build_stamp(root: &std::path::Path, files: &[ir::ParsedFile]) -> io::Result<String> {
+    use crate::constants::*;
+    use std::{collections::BTreeMap, fs, path::Path};
+    fn collect(root: &Path, path: &Path, inputs: &mut BTreeMap<String, String>) -> io::Result<()> {
+        let full = root.join(path);
+        let meta = match full.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+        // Package mounts may themselves be symlinks. Do not recurse into
+        // directory links beneath a mount.
+        if meta.is_dir() || (meta.is_symlink() && path.components().count() == 1 && full.is_dir()) {
+            for entry in fs::read_dir(full)? {
+                collect(root, &path.join(entry?.file_name()), inputs)?;
+            }
+        } else if meta.is_file() || (meta.is_symlink() && full.is_file()) {
+            inputs.insert(
+                layout::display_forward_slashes(path),
+                crate::hash::sha256_hex(&fs::read(full)?),
+            );
+        }
+        Ok(())
+    }
+    let mut inputs = BTreeMap::new();
+    for file in files {
+        inputs.insert(
+            layout::display_forward_slashes(&file.source.relative_path),
+            crate::hash::sha256_hex(file.source.contents.as_bytes()),
+        );
+    }
+    for path in [CONFIG_FILE_NAME]
+        .iter()
+        .chain(PACKAGE_CONFIG_FILES)
+        .chain(PACKAGE_LOCK_FILES)
+        .chain(PACKAGE_ROOT_DIRS)
+    {
+        collect(root, Path::new(path), &mut inputs)?;
+    }
+    let mut bytes = env!("CARGO_PKG_VERSION").as_bytes().to_vec();
+    for (name, digest) in inputs {
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(digest.as_bytes());
+    }
+    Ok(crate::hash::sha256_hex(&bytes)[..LIVE_BUILD_BYTES * 2].to_owned())
 }

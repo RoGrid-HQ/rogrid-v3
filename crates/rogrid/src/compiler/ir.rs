@@ -192,6 +192,7 @@ pub struct ProjectIr {
     pub root_dir: PathBuf,
     pub config: ProjectConfig,
     pub emit_mode: EmitMode,
+    pub dev_build: Option<String>,
     /// Resolved code root directory (relative to `root_dir`) for each active scope.
     pub scope_roots: BTreeMap<Scope, PathBuf>,
     pub modules: Vec<ModuleIr>,
@@ -225,6 +226,7 @@ impl ProjectIr {
             root_dir,
             config,
             emit_mode,
+            dev_build: None,
             scope_roots,
             modules: Vec::new(),
             module_index: ModuleIndex::default(),
@@ -292,6 +294,7 @@ struct BootScript {
 /// Virtual output map produced by `generate` and `link` stages before touching disk.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EmitPlan {
+    pub(crate) sources: super::SourceIndex,
     files: BTreeMap<PathBuf, String>,
     deferred: BTreeSet<PathBuf>,
     luau_instance_keys: HashMap<PathBuf, PathBuf>,

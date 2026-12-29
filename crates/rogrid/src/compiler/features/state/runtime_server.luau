@@ -20,6 +20,7 @@ local OP_EDIT = __ROGRID_OP_EDIT__
 local GLOBAL_KEY: unknown = newproxy(false)
 
 -- __SERVER_TYPES__
+-- __STATE_INIT__
 
 type Map = { [unknown]: unknown }
 type Patch = { unknown }
@@ -224,6 +225,7 @@ local function registerStore(name: string, data: Map)
 	byName[name] = store
 	table.insert(stores, store)
 	late[store] = true
+	-- __STATE_REGISTER__
 	if store.kind == "player" then
 		for _, player in Players:GetPlayers() do
 			initPlayer(store, player)
@@ -336,7 +338,9 @@ local function scanRow(store: Store, key: unknown)
 	if store.kind == "dict" then
 		local kind = typeof(key)
 		if kind ~= "number" and kind ~= "string" and not (kind == "Instance" and (key :: Instance):IsA("Team")) then
-			if not store.invalid[key] then
+			if rawget(store.live, key) == nil then
+				store.invalid[key] = nil
+			elseif not store.invalid[key] then
 				warn("__ROGRID_INVALID_DICT_KEY__" .. store.name)
 				store.invalid[key] = true
 			end
@@ -353,6 +357,7 @@ local function scanRow(store: Store, key: unknown)
 		if not store.invalid[key] then
 			warn(string.format("__ROGRID_INVALID_STATE__", store.name, tostring(snapshot)))
 			store.invalid[key] = true
+			-- __STATE_INVALID__
 		end
 		-- Never expose a previous owner's snapshot to a replacement row's viewers.
 		if store.kind == "dict" and store.shadow[key] ~= nil then
@@ -362,6 +367,7 @@ local function scanRow(store: Store, key: unknown)
 		end
 		return
 	end
+	-- __STATE_RECOVER__
 	store.invalid[key] = nil
 	if patch then
 		if snapshot == nil then
@@ -379,6 +385,15 @@ end
 -- Resume a large map at the next key, never calling next with a removed key.
 -- Live and shadow are separate passes so deletes through held aliases are seen.
 local function scanStore(store: Store, deadline: number?): boolean
+	-- Invalid dict rows have no shadow, so neither normal pass sees a
+	-- deletion made through an alias. Reconcile those tombstones too.
+	if store.kind == "dict" and not store.cursor and not store.deleting then
+		for key in store.invalid do
+			if rawget(store.live, key) == nil then
+				scanRow(store, key)
+			end
+		end
+	end
 	if not deadline then
 		store.cursor = nil
 		store.deleting = false
@@ -584,6 +599,7 @@ local function flushReplication(remote: RemoteEvent)
 			warn("__ROGRID_CASCADE_WARNING__")
 		end
 	end
+	-- __STATE_FLUSH__
 	if not changed() and next(pending) == nil and next(late) == nil then
 		return
 	end

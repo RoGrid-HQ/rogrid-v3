@@ -204,6 +204,19 @@ fn emit_place_package(
             continue;
         }
 
+        if project.emit_mode == EmitMode::Dev {
+            emit_plan
+                .sources
+                .entry(place_name.map(str::to_owned))
+                .or_default()
+                .push(crate::compiler::SourceEntry {
+                    segments: crate::compiler::layout::path_segments(
+                        dest_key.strip_prefix(&out_dir).expect("mounted module"),
+                    ),
+                    file: display_forward_slashes(&module.relative_path),
+                    lines: module.source.lines().count(),
+                });
+        }
         emit_plan.insert_checked(
             dest,
             compiled_source,
@@ -221,7 +234,7 @@ fn emit_place_package(
 
     if project.emit_mode == EmitMode::Dev {
         active_realms.insert(Realm::Shared);
-        emit_dev_place_metadata(project, &out_dir, place_name, emit_plan);
+        emit_dev_place_metadata(project, &out_dir, place_name, emit_plan, diagnostics);
     }
 
     let project_json = build_rojo_project(
@@ -241,8 +254,13 @@ fn emit_dev_place_metadata(
     out_dir: &Path,
     place_name: Option<&str>,
     emit_plan: &mut EmitPlan,
+    diagnostics: &mut Diagnostics,
 ) {
     let mut attrs = Map::new();
+    attrs.insert(
+        constants::ATTR_ROGRID_BUILD.into(),
+        json!({"String":project.dev_build}),
+    );
     attrs.insert(
         constants::ATTR_ROGRID_PROJECT.into(),
         json!({ "String": project.config.project.name }),
@@ -261,7 +279,7 @@ fn emit_dev_place_metadata(
     });
     let serialized = serde_json::to_string_pretty(&meta).expect("serialize init.meta.json") + "\n";
     let dest = realm_rogrid_dir(out_dir, Realm::Shared).join(constants::ROJO_META_FILE_NAME);
-    emit_plan.insert(dest, serialized);
+    emit_plan.insert_deferred(dest, serialized, diagnostics);
 }
 
 fn emit_luaurc(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {

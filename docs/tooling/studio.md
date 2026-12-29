@@ -80,9 +80,9 @@ If you're trying out an unpublished place with `rogrid dev --place lobby` and no
 
 ## Edit and Play sessions
 
-If your Edit window is connected when you press **Play**, the running server and client connect to `rogrid dev` too. This happens in the background, and the panel doesn't list them. If you've clicked **Disconnect**, they stay disconnected as well.
+When you press **Play**, the server connects to RoGrid in the background. Your assistant can see remote calls, state changes, and messages from the server and each player. If you clicked **Disconnect**, connect again before you press Play.
 
-You can see all of them through the [`rogrid_status`](#use-it-with-ai-assistants) tool, where each one is marked as `edit`, `play_server`, or `play_client`.
+Use [`rogrid_status`](#use-it-with-ai-assistants) to check which build is running. If Edit hasn't synced your latest save, let the sync finish. Then stop the test and press Play again.
 
 ## Work with multiple places
 
@@ -156,16 +156,19 @@ If your assistant can't find the project, tell it where to look:
 "args": ["mcp", "--path", "/path/to/my-game"]
 ```
 
-Your assistant gets three tools. They only read information, so they never change your code or your place:
+Your assistant gets four read-only tools.
 
-| Tool | What it returns |
+| Tool | What you can ask |
 | --- | --- |
-| `rogrid_status` | Whether `rogrid dev` is running, the latest build errors, your places, active sync tools and ports, and connected Studio sessions |
-| `rogrid_places` | Every place in a multi-place project, its groups, and the Studio sessions connected to it |
-| `rogrid_schema` | Every remote and state in your project, with types, options, and source file. Accepts an optional `place`. |
+| `rogrid_status` | Did my last save build? Which places, sync ports, and Studio windows are connected? |
+| `rogrid_schema` | What arguments does `Shop.buy` take? Use `match` to find a name or `place` to narrow the list. |
+| `rogrid_activity` | Why did my purchase fail? Start with problems, then use `show: "all"` to see what happened around them. |
+| `rogrid_state` | How many coins does Sam have? Copy a path such as `Shop.coins.Sam` to see the value and who can see it. |
 
-Keep `rogrid dev` running to get live results, and don't use `--no-companion`, since the tools read from the Companion server. Without it, `rogrid_schema` still works by checking your project on the spot, while `rogrid_status` and `rogrid_places` return only what's in `rogrid.toml`.
+Try asking "Why couldn't Sam buy the IronSword?" Your assistant can use `event_id` to open one call or `after_id` to read newer activity. The number after `#` identifies an event. Times such as `2:12` start when you press Play. Busy updates may be grouped. RoGrid marks values that are too deeply nested or too large to send.
 
-If your latest save has an error, `rogrid_schema` returns the last version that built, marked with `stale: true`.
+After you stop, you can still ask what happened. RoGrid shows the latest test for each place. You can also look up retained events from the previous test by ID until the next test starts or you close `rogrid dev`. If the connection ended early, your assistant can tell you where the recording stopped.
 
-You don't need the Studio plugin to use `rogrid mcp`. It only adds the information about open Studio sessions.
+You can check your project's types without Studio or `rogrid dev`. If your latest save has errors, a running Companion can show the last working types. To see Play activity and values, leave `rogrid dev` running, connect the Studio Companion, sync your code, and press Play.
+
+Use test data you can share with your assistant. Private values and logs can appear in its replies. Other programs on your computer can read the local Companion. Keep secrets out of your logs and test data.

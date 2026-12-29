@@ -107,3 +107,10 @@ pub fn generated_module_file_path(rel_path: &Path, all_paths: &[&Path]) -> PathB
         PathBuf::from(os)
     }
 }
+
+pub fn generated_module_path(out: &Path, realm: Realm, name: &str) -> PathBuf {
+    realm_rogrid_dir(out, realm).join(format!("{name}{}", constants::LUAU_DOT_EXTENSION))
+}
+pub fn instance_segments(module: &ModuleIr, multi: bool) -> Vec<String> {
+    path_segments(&logical_key(&service_subpath(module, multi)))
+}

@@ -76,7 +76,11 @@ fn run_luau_analyze(cwd: &Path, defs: &Path, sourcemap: Option<&Path>, targets: 
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(
-        output.status.success() && !stdout.contains("TypeError:") && !stderr.contains("TypeError:"),
+        output.status.success()
+            && !stdout.contains("TypeError:")
+            && !stderr.contains("TypeError:")
+            && !stderr.contains("LocalUnused:")
+            && !stdout.contains("LocalUnused:"),
         "luau-lsp analyze failed (exit {:?}) in `{}`:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
         output.status.code(),
         cwd.display(),
@@ -510,63 +514,66 @@ end
 return adapters
 "#,
     );
-    let out = compile(&CompileOptions {
-        root_dir: dir.path().to_path_buf(),
-        out_dir: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+    for emit_mode in [
+        rogrid::compiler::EmitMode::Dev,
+        rogrid::compiler::EmitMode::Release,
+    ] {
+        let out = compile(&CompileOptions {
+            root_dir: dir.path().to_path_buf(),
+            out_dir: Some(dir.path().to_path_buf()),
+            emit_mode,
+        })
+        .unwrap();
+        assert!(!out.diagnostics.has_errors(), "{:?}", out.diagnostics);
+        // 1. Typecheck editor `src/` (using `.luaurc` + `.rogrid/stubs/`) and `.rogrid/stubs/`.
+        crate::common::assert_strict_luau(&out);
+        run_luau_analyze(
+            dir.path(),
+            &env.defs_none,
+            Some(Path::new(".rogrid/packages.sourcemap.json")),
+            &["src", ".rogrid/stubs"],
+        );
 
-    // 1. Typecheck editor `src/` (using `.luaurc` + `.rogrid/stubs/`) and `.rogrid/stubs/`.
-    crate::common::assert_strict_luau(&out);
-    run_luau_analyze(
-        dir.path(),
-        &env.defs_none,
-        Some(Path::new(".rogrid/packages.sourcemap.json")),
-        &["src", ".rogrid/stubs"],
-    );
+        // 2. Typecheck compiled `.rogrid/out/` (runtimes, typed `_Net`/`_State` proxies,
+        //    rewritten user modules, and `_Boot.{server,client}.luau`) with a DataModel sourcemap.
+        let out_root = dir.path().join(".rogrid/out");
+        let sourcemap = json!({
+            "name": "DataModel",
+            "className": "DataModel",
+            "children": [
+                build_sourcemap_node(
+                    "ServerScriptService",
+                    "ServerScriptService",
+                    &out_root.join("ServerScriptService"),
+                ),
+                build_sourcemap_node(
+                    "ReplicatedStorage",
+                    "ReplicatedStorage",
+                    &out_root.join("ReplicatedStorage"),
+                ),
+                {
+                    "name": "StarterPlayer",
+                    "className": "StarterPlayer",
+                    "children": [
+                        build_sourcemap_node(
+                            "StarterPlayerScripts",
+                            "StarterPlayerScripts",
+                            &out_root.join("StarterPlayer/StarterPlayerScripts"),
+                        )
+                    ]
+                },
+                build_sourcemap_node(
+                    "ReplicatedFirst",
+                    "ReplicatedFirst",
+                    &out_root.join("ReplicatedFirst"),
+                )
+            ]
+        });
+        let sm_path = dir.path().join(".rogrid/sourcemap.json");
+        write_file(&sm_path, &serde_json::to_string_pretty(&sourcemap).unwrap());
 
-    // 2. Typecheck compiled `.rogrid/out/` (runtimes, typed `_Net`/`_State` proxies,
-    //    rewritten user modules, and `_Boot.{server,client}.luau`) with a DataModel sourcemap.
-    let out_root = dir.path().join(".rogrid/out");
-    let sourcemap = json!({
-        "name": "DataModel",
-        "className": "DataModel",
-        "children": [
-            build_sourcemap_node(
-                "ServerScriptService",
-                "ServerScriptService",
-                &out_root.join("ServerScriptService"),
-            ),
-            build_sourcemap_node(
-                "ReplicatedStorage",
-                "ReplicatedStorage",
-                &out_root.join("ReplicatedStorage"),
-            ),
-            {
-                "name": "StarterPlayer",
-                "className": "StarterPlayer",
-                "children": [
-                    build_sourcemap_node(
-                        "StarterPlayerScripts",
-                        "StarterPlayerScripts",
-                        &out_root.join("StarterPlayer/StarterPlayerScripts"),
-                    )
-                ]
-            },
-            build_sourcemap_node(
-                "ReplicatedFirst",
-                "ReplicatedFirst",
-                &out_root.join("ReplicatedFirst"),
-            )
-        ]
-    });
-    let sm_path = dir.path().join(".rogrid/sourcemap.json");
-    write_file(&sm_path, &serde_json::to_string_pretty(&sourcemap).unwrap());
-
-    run_luau_analyze(dir.path(), &env.defs_none, Some(&sm_path), &[".rogrid/out"]);
-
+        run_luau_analyze(dir.path(), &env.defs_none, Some(&sm_path), &[".rogrid/out"]);
+    }
     // Each line must independently fail under the same Solver V2 configuration.
     let bad = r#"--!strict
 local Match = require("./Match")

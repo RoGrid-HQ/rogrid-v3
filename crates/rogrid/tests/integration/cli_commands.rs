@@ -675,3 +675,131 @@ fn init_never_follows_editor_symlinks() {
         assert!(!dir.path().join("rogrid.toml").exists());
     }
 }
+
+#[test]
+fn live_mcp_stdio_discovery_legacy_fallback_and_recovery() {
+    use rogrid::constants::*;
+    use serde_json::{Value, json};
+    use std::{io::Write, process::Stdio};
+    let dir = TempDir::new("live-stdio");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname='sky-arena'\n",
+    );
+    let mut child = Command::new(rogrid_bin())
+        .args(["mcp", "--path"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "\n \t\r\n   ").unwrap();
+    writeln!(input, "{}", "x".repeat(MCP_INPUT_BYTES + 1)).unwrap();
+    writeln!(input, "{{").unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    for native in [true, false] {
+        let meta = if native {
+            json!({"io.modelcontextprotocol/protocolVersion":MCP_NATIVE,"io.modelcontextprotocol/clientCapabilities":{}})
+        } else {
+            json!({})
+        };
+        for (method, params) in [
+            (
+                if native {
+                    "server/discover"
+                } else {
+                    "initialize"
+                },
+                if native {
+                    json!({"_meta":meta})
+                } else {
+                    json!({"protocolVersion":"2025-03-26"})
+                },
+            ),
+            ("tools/list", json!({"_meta":meta})),
+            ("tools/call", json!({"name":"rogrid_status","_meta":meta})),
+            ("tools/call", json!({"name":"rogrid_schema","_meta":meta})),
+            ("tools/call", json!({"name":"rogrid_activity","_meta":meta})),
+            ("tools/call", json!({"name":"rogrid_state","_meta":meta})),
+            ("ping", json!({"_meta":meta})),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc":"2.0","id":method,"method":method,"params":params})
+            )
+            .unwrap();
+        }
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 16);
+    assert_eq!(replies[0]["error"]["code"], -32600);
+    assert!(replies[0]["id"].is_null());
+    assert_eq!(replies[1]["error"]["code"], -32700);
+    for (i, group) in replies[2..].as_chunks::<7>().0.iter().enumerate() {
+        let init = &group[0]["result"];
+        assert_eq!(init["instructions"], MCP_INSTRUCTIONS);
+        assert!(MCP_INSTRUCTIONS.chars().count() <= MCP_INSTRUCTIONS_MAX_CHARS);
+        if i == 0 {
+            assert_eq!(init["supportedVersions"], json!([MCP_NATIVE]));
+            assert_eq!(
+                init["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+                "rogrid"
+            );
+        } else {
+            assert_eq!(init["protocolVersion"], "2025-03-26");
+        }
+        for msg in &group[..2] {
+            let result = &msg["result"];
+            if i == 0 {
+                assert_eq!(result["ttlMs"], 0);
+                assert_eq!(result["cacheScope"], "private");
+            } else {
+                assert!(result.get("ttlMs").is_none() && result.get("cacheScope").is_none());
+            }
+        }
+        for msg in &group[..6] {
+            let result = &msg["result"];
+            if i == 0 {
+                assert_eq!(result["resultType"], "complete");
+            } else {
+                assert!(result.get("resultType").is_none());
+            }
+            assert!(result.get("structuredContent").is_none());
+        }
+        let tools = group[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        for tool in tools {
+            assert_eq!(
+                tool["annotations"],
+                json!({"readOnlyHint":true,"openWorldHint":false})
+            );
+            assert!(tool.get("outputSchema").is_none());
+        }
+        for msg in &group[2..6] {
+            assert_eq!(msg["result"]["isError"], false, "{msg}");
+            assert_eq!(msg["result"]["content"].as_array().unwrap().len(), 1);
+            assert!(
+                msg["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sky-arena")
+            );
+        }
+        assert_eq!(group[6]["result"], json!({}));
+    }
+    assert!(!dir.path().join(".rogrid").exists());
+}
