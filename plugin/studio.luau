@@ -14,14 +14,14 @@ local Studio = {}
 
 local instanceId = HttpService:GenerateGUID(false)
 
-function Studio.getMode(): StudioMode
+function Studio.getMode(): StudioMode?
 	if RunService:IsEdit() then
 		return "edit"
 	end
 	if RunService:IsServer() then
 		return "play_server"
 	end
-	return "play_client"
+	return nil
 end
 
 local function readRoGridAttribute(name: string): string?
@@ -37,9 +37,11 @@ local function readRoGridAttribute(name: string): string?
 end
 
 function Studio.readIdentity(): StudioIdentity
+	local mode = assert(Studio.getMode())
 	return {
+		build = if mode == "edit" then readRoGridAttribute(Config.ATTR_BUILD) else nil,
 		instanceId = instanceId,
-		mode = Studio.getMode(),
+		mode = mode,
 		project = readRoGridAttribute(Config.ATTR_PROJECT),
 		place = readRoGridAttribute(Config.ATTR_PLACE),
 		placeId = game.PlaceId,

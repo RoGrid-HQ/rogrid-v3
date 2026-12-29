@@ -6,8 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
+use super::telemetry::*;
 use crate::compiler::CompileOutput;
-use crate::compiler::diagnostics::Severity;
+use crate::compiler::diagnostics::{Diagnostic, Severity};
 use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::schema::{EndpointSchema, ProjectSchema, StateSchema};
 use crate::config::{ProjectConfig, SyncTool};
@@ -22,7 +23,6 @@ pub fn now_unix_ms() -> u64 {
 
 #[derive(Debug, Clone)]
 pub enum OutboundCommand {
-    Text(String),
     Reject { reason: String, retryable: bool },
     Close,
 }
@@ -76,6 +76,7 @@ impl Default for CompileSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioSession {
+    pub build: Option<String>,
     pub instance_id: String,
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +128,11 @@ pub struct PlaceInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusResponse {
+    pub last_good_revision: Option<u64>,
+    pub last_good_build: Option<String>,
+    pub project_place_ids: Vec<u64>,
+    pub live: Vec<RunSummary>,
+    pub conflicting_owners: usize,
     pub protocol_version: u32,
     pub project: String,
     pub project_root: String,
@@ -141,6 +147,10 @@ pub struct StatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaResponse {
+    pub protocol_version: u32,
+    pub revision: u64,
+    pub last_good_revision: Option<u64>,
+    pub has_successful_build: bool,
     pub project: String,
     pub project_root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +163,7 @@ pub struct SchemaResponse {
 }
 
 struct SessionEntry {
+    binding: Option<String>,
     connection_id: u64,
     outbound: mpsc::UnboundedSender<OutboundCommand>,
     reported_project: Option<String>,
@@ -161,6 +172,8 @@ struct SessionEntry {
 }
 
 struct InnerState {
+    live: TelemetryStore,
+    last_good: Option<u64>,
     project_name: String,
     project_root: String,
     project_place_ids: Vec<u64>,
@@ -191,6 +204,8 @@ impl CompanionState {
         let (status_tx, _) = broadcast::channel(constants::COMPANION_BROADCAST_CAPACITY);
         Self {
             inner: RwLock::new(InnerState {
+                live: TelemetryStore::default(),
+                last_good: None,
                 project_name: config.project.name.clone(),
                 project_root,
                 project_place_ids: config.project.place_ids.clone(),
@@ -223,6 +238,11 @@ impl CompanionState {
         let invalid_sessions = {
             let mut inner = self.inner.write().expect("companion state lock");
             inner.sync = sync;
+            let changed = inner.project_name != output.project.config.project.name;
+            if changed {
+                inner.schema = ProjectSchema::default();
+                inner.last_good = None;
+            }
             inner.project_name = output.project.config.project.name.clone();
             inner.project_place_ids = output.project.config.project.place_ids.clone();
             inner.places.clear();
@@ -236,33 +256,14 @@ impl CompanionState {
                     .insert(name.clone(), (cfg.groups.clone(), cfg.place_ids.clone()));
             }
 
-            let mut error_count = 0usize;
-            let mut warning_count = 0usize;
-            let diagnostics: Vec<DiagnosticEntry> = output
+            let diagnostics: Vec<_> = output
                 .diagnostics
                 .items()
                 .iter()
-                .map(|d| {
-                    let severity = match d.severity {
-                        Severity::Error => {
-                            error_count += 1;
-                            "error"
-                        }
-                        Severity::Warning => {
-                            warning_count += 1;
-                            "warning"
-                        }
-                    };
-                    DiagnosticEntry {
-                        severity: severity.to_string(),
-                        code: d.code.clone(),
-                        message: d.message.clone(),
-                        file: d.file.as_deref().map(display_forward_slashes),
-                        line: d.span.map(|s| s.begin.line + 1),
-                        column: d.span.map(|s| s.begin.column + 1),
-                    }
-                })
+                .map(DiagnosticEntry::from_diagnostic)
                 .collect();
+            let error_count = diagnostics.iter().filter(|d| d.severity == "error").count();
+            let warning_count = diagnostics.len() - error_count;
 
             let next_rev = inner.compile.revision.saturating_add(1);
             inner.compile = CompileSnapshot {
@@ -281,13 +282,15 @@ impl CompanionState {
 
             if error_count == 0 {
                 inner.schema = output.schema.clone();
+                inner.last_good = Some(next_rev);
             }
 
+            inner.live.update(output, next_rev, changed);
             // Only Studio's attributes constrain a new resolution. A previous
             // match by PlaceId may have moved or disappeared since the last build.
             let mut invalid = Vec::new();
             let mut sessions = std::mem::take(&mut inner.sessions);
-            for entry in sessions.values_mut() {
+            sessions.retain(|_, entry| {
                 let session = &mut entry.session;
                 match validate_session_inner(
                     &inner,
@@ -297,12 +300,21 @@ impl CompanionState {
                     session.place_id,
                 ) {
                     Ok((project, place)) => {
+                        if session.place != place || changed {
+                            inner.live.detach(entry.connection_id);
+                            entry.binding = None;
+                        }
                         session.project = project;
                         session.place = place;
+                        true
                     }
-                    Err(reject) => invalid.push((entry.outbound.clone(), reject)),
+                    Err(reject) => {
+                        inner.live.detach(entry.connection_id);
+                        invalid.push((entry.outbound.clone(), reject));
+                        false
+                    }
                 }
-            }
+            });
             inner.sessions = sessions;
             invalid
         };
@@ -346,10 +358,22 @@ impl CompanionState {
         outbound: mpsc::UnboundedSender<OutboundCommand>,
         protocol_version: Option<u32>,
         mut session: StudioSession,
+        identity: bool,
     ) -> Result<(), SessionReject> {
         let now = now_unix_ms();
         let replaced_outbound = {
             let mut inner = self.inner.write().expect("companion state lock");
+            if identity
+                && !inner
+                    .sessions
+                    .get(&session.instance_id)
+                    .is_some_and(|entry| entry.connection_id == connection_id)
+            {
+                return Err(SessionReject {
+                    reason: "Studio connection expired.".into(),
+                    retryable: true,
+                });
+            }
             let reported_project = session.project.take();
             let reported_place = session.place.take();
             (session.project, session.place) = validate_session_inner(
@@ -377,10 +401,21 @@ impl CompanionState {
                 session.connected_at_ms = now;
                 None
             };
+            if let Some(old) = inner.sessions.get(&session.instance_id) {
+                let conn = old.connection_id;
+                if conn > connection_id {
+                    return Err(SessionReject {
+                        reason: "Replaced Studio connection.".into(),
+                        retryable: false,
+                    });
+                }
+                inner.live.detach(conn);
+            }
             session.last_seen_ms = now;
             inner.sessions.insert(
                 session.instance_id.clone(),
                 SessionEntry {
+                    binding: None,
                     connection_id,
                     outbound,
                     reported_project,
@@ -406,15 +441,6 @@ impl CompanionState {
         }
     }
 
-    /// Sends an outbound text frame directly to a connected Studio session by `instance_id`.
-    pub fn send_to_session(&self, instance_id: &str, payload: String) -> bool {
-        let inner = self.inner.read().expect("companion state lock");
-        inner
-            .sessions
-            .get(instance_id)
-            .is_some_and(|entry| entry.outbound.send(OutboundCommand::Text(payload)).is_ok())
-    }
-
     /// Removes `instance_id` only if it is still owned by `connection_id`, so an old closing
     /// WebSocket can never delete a newer reconnected session that reused the same `instance_id`.
     pub fn remove_session(&self, instance_id: &str, connection_id: u64) {
@@ -425,6 +451,7 @@ impl CompanionState {
             .is_some_and(|entry| entry.connection_id == connection_id)
         {
             inner.sessions.remove(instance_id);
+            inner.live.detach(connection_id);
         }
     }
 
@@ -463,7 +490,7 @@ impl CompanionState {
                 PlaceInfo {
                     name: name.clone(),
                     groups: groups.clone(),
-                    place_ids: place_ids.clone(),
+                    place_ids: sorted(place_ids),
                     sync: inner.sync.get(&Some(name.clone())).copied(),
                     connected_sessions,
                 }
@@ -474,6 +501,24 @@ impl CompanionState {
             protocol_version: constants::COMPANION_PROTOCOL_VERSION,
             project: inner.project_name.clone(),
             project_root: inner.project_root.clone(),
+            last_good_revision: inner.last_good,
+            last_good_build: inner.live.latest().map(str::to_owned),
+            project_place_ids: sorted(&inner.project_place_ids),
+            live: inner
+                .live
+                .summaries()
+                .into_iter()
+                .map(|mut run| {
+                    run.awaiting_recorder = inner.sessions.values().any(|entry| {
+                        entry.session.place == run.place
+                            && entry.session.mode == "play_server"
+                            && entry.binding.is_none()
+                            && !inner.live.conflicts.contains(&entry.connection_id)
+                    });
+                    run
+                })
+                .collect(),
+            conflicting_owners: inner.live.conflicts.len(),
             is_multi_place,
             places,
             compile: inner.compile.clone(),
@@ -482,24 +527,16 @@ impl CompanionState {
         }
     }
 
-    pub fn schema_response(&self, place: Option<&str>) -> Result<SchemaResponse, String> {
+    pub fn schema_response(&self, q: &SchemaQuery) -> Result<SchemaResponse, String> {
         let inner = self.inner.read().expect("companion state lock");
-        if let Some(target_place) = place {
-            if inner.places.is_empty() {
-                return Err(format!(
-                    "project `{}` is single-place and does not declare place `{target_place}`",
-                    inner.project_name
-                ));
-            }
-            if !inner.places.contains_key(target_place) {
-                return Err(format!(
-                    "unknown place `{target_place}` (declared places: {})",
-                    inner.places.keys().cloned().collect::<Vec<_>>().join(", ")
-                ));
-            }
-        }
-        let filtered = inner.schema.filtered_for_place(place);
+        let place = q.place.as_deref();
+        validate_declared_place(place, inner.places.keys())?;
+        let filtered = inner.schema.filter(place, q.search.as_deref());
         Ok(SchemaResponse {
+            protocol_version: constants::COMPANION_PROTOCOL_VERSION,
+            revision: inner.compile.revision,
+            last_good_revision: inner.last_good,
+            has_successful_build: inner.last_good.is_some(),
             project: inner.project_name.clone(),
             project_root: inner.project_root.clone(),
             place: place.map(ToString::to_string),
@@ -629,4 +666,121 @@ fn validate_session_inner(
         synced_project.map(ToString::to_string),
         synced_place.map(ToString::to_string),
     ))
+}
+
+fn sorted(ids: &[u64]) -> Vec<u64> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids
+}
+impl DiagnosticEntry {
+    pub fn from_diagnostic(d: &Diagnostic) -> Self {
+        Self {
+            severity: match d.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+            }
+            .into(),
+            code: d.code.clone(),
+            message: d.message.clone(),
+            file: d.file.as_deref().map(display_forward_slashes),
+            line: d.span.map(|s| s.begin.line + 1),
+            column: d.span.map(|s| s.begin.column + 1),
+        }
+    }
+}
+impl InnerState {
+    fn accepted(&self, id: &str, conn: u64) -> Result<&SessionEntry, String> {
+        self.sessions
+            .get(id)
+            .filter(|e| {
+                e.connection_id == conn
+                    && e.session.mode == "play_server"
+                    && e.reported_project.as_deref() == Some(&self.project_name)
+                    && (self.places.is_empty() || e.session.place.is_some())
+            })
+            .ok_or_else(|| "Live data requires a synced Play server.".into())
+    }
+}
+impl CompanionState {
+    pub(super) fn live_open(&self, id: &str, conn: u64, open: Open) -> Result<Ack, String> {
+        let mut inner = self.inner.write().expect("companion state lock");
+        let place = inner.accepted(id, conn)?.session.place.clone();
+        let run = open.run_id.clone();
+        let ack = inner.live.open(place, conn, open)?;
+        inner.sessions.get_mut(id).unwrap().binding = ack.ready().then_some(run);
+        Ok(ack)
+    }
+    pub(super) fn live_batch(&self, id: &str, conn: u64, mut batch: Batch) -> Result<Ack, String> {
+        if !batch.prepare() {
+            return Err("Invalid live batch.".into());
+        }
+        let mut inner = self.inner.write().expect("companion state lock");
+        let entry = inner.accepted(id, conn)?;
+        if entry.binding.as_deref() != Some(&batch.run_id) {
+            return Err("Open a Play run first.".into());
+        }
+        let place = entry.session.place.clone();
+        inner.live.commit(&place, conn, batch)
+    }
+    fn live_response<T: Serialize>(
+        &self,
+        place: Option<&str>,
+        id: Option<u64>,
+        read: impl FnOnce(&Run, u64, u64, usize) -> Result<T, String>,
+    ) -> Result<LiveResponse<T>, String> {
+        let inner = self.inner.read().expect("companion state lock");
+        let place = inner
+            .live
+            .select(place, id, inner.places.keys().cloned().collect())?;
+        let waiting = inner.sessions.values().any(|e| {
+            e.session.place == place
+                && e.session.mode == "play_server"
+                && e.binding.is_none()
+                && !inner.live.conflicts.contains(&e.connection_id)
+        });
+        let snapshot = inner.live.read(&place, id);
+        let mut response = LiveResponse {
+            protocol_version: constants::COMPANION_PROTOCOL_VERSION,
+            project_root: inner.project_root.clone(),
+            project: inner.project_name.clone(),
+            place,
+            revision: inner.compile.revision,
+            compile_status: inner.compile.status.clone(),
+            last_good_revision: inner.last_good,
+            phase: if waiting { "awaiting" } else { "never" }.into(),
+            run: None,
+            data: None,
+        };
+        drop(inner);
+        if let Some((run, summary, base, last)) = snapshot
+            && (!waiting || summary.phase == "playing" || id.is_some())
+        {
+            response.phase = summary.phase.clone();
+            response.run = Some(summary);
+            // The usual page allowance reserves room for run metadata. A
+            // large roster can need more space, so measure the outer object.
+            let overhead = cost(&response) + r#","data":"#.len();
+            let budget = constants::LIVE_PAGE_BYTES
+                .min(constants::COMPANION_MAX_BODY_BYTES.saturating_sub(overhead));
+            let page = read(&run, base, last, budget)?;
+            if cost(&page) > budget {
+                return Err("Play metadata exceeds the Companion HTTP body size.".into());
+            }
+            response.data = Some(page);
+        }
+        Ok(response)
+    }
+    pub fn activity(&self, q: &ActivityQuery) -> Result<LiveResponse<ActivityPage>, String> {
+        q.validate()?;
+        self.live_response(q.place.as_deref(), q.event_id, |r, b, l, budget| {
+            r.activity(q, b, l, budget)
+        })
+    }
+    pub fn state_page(&self, q: &StateQuery) -> Result<LiveResponse<StatePage>, String> {
+        q.validate()?;
+        self.live_response(q.place.as_deref(), None, |r, _, _, budget| {
+            r.state_page(q, budget)
+        })
+    }
 }

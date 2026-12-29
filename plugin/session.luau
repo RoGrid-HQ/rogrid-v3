@@ -4,10 +4,12 @@ local Config = require("./config")
 local Settings = require("./settings")
 local Studio = require("./studio")
 local Transport = require("./transport")
+local Live = require("./live")
 local Types = require("./types")
 
 export type SessionOptions = {
 	plugin: Plugin,
+	live: Live.Handle?,
 	onChange: ((state: Types.ViewState) -> ())?,
 }
 
@@ -24,6 +26,7 @@ local Session = {}
 
 local function identityChanged(a: Types.StudioIdentity, b: Types.StudioIdentity): boolean
 	return a.project ~= b.project
+		or a.build ~= b.build
 		or a.place ~= b.place
 		or a.placeId ~= b.placeId
 		or a.gameId ~= b.gameId
@@ -56,12 +59,53 @@ function Session.create(options: SessionOptions): SessionHandle
 		end
 	end
 
+	local live = options.live
+	local accepted = false
+	local function pause()
+		accepted = false
+		if live then
+			live.pause()
+		end
+	end
+
 	local function closeSocket()
+		pause()
 		if activeSocket then
 			local sock = activeSocket
 			activeSocket = nil
 			sock.close()
 		end
+	end
+
+	local function resume()
+		local socket = activeSocket
+		if live and accepted and socket and reportedIdentity.project then
+			local gen = connectionGen
+			live.resume(socket, function()
+				if alive and connectionGen == gen then
+					closeSocket()
+					state.status = "disconnected"
+				end
+			end)
+		end
+	end
+	if live then
+		live.onReady(function()
+			local socket = activeSocket
+			if socket and accepted and not reportedIdentity.project then
+				local identity = Studio.readIdentity()
+				if identity.project then
+					pause()
+					reportedIdentity = identity
+					if not socket.send(Transport.buildIdentityPayload("identity", identity)) then
+						closeSocket()
+						state.status = "disconnected"
+					end
+				end
+				return
+			end
+			resume()
+		end)
 	end
 
 	local function disconnect()
@@ -139,12 +183,16 @@ function Session.create(options: SessionOptions): SessionHandle
 						state.status = "connected"
 						state.lastError = nil
 						Settings.setActive(plugin, true)
+						accepted = true
+						resume()
 					end
 					state.server = msg.server
 					local identity = table.clone(reportedIdentity)
 					identity.place = msg.resolvedPlace or reportedIdentity.place
 					state.identity = identity
 					notify()
+				elseif (msg.type == "live_ready" or msg.type == "live_ack" or msg.type == "live_conflict") and live and accepted then
+					live.message(msg)
 				elseif msg.type == "rejected" or msg.type == "error" then
 					connectingInFlight = false
 					closeSocket()
@@ -162,6 +210,7 @@ function Session.create(options: SessionOptions): SessionHandle
 				if not alive or connectionGen ~= gen then
 					return
 				end
+				pause()
 				closedSynchronously = true
 				connectingInFlight = false
 				activeSocket = nil
@@ -238,6 +287,7 @@ function Session.create(options: SessionOptions): SessionHandle
 							state.server = nil
 							notify()
 						end
+						pause()
 						sent = socket.send(Transport.buildIdentityPayload("identity", nextIdentity))
 					else
 						sent = socket.send({ type = "ping" })
@@ -290,6 +340,9 @@ function Session.create(options: SessionOptions): SessionHandle
 			end
 		end,
 		destroy = function()
+			if live then
+				live.destroy()
+			end
 			alive = false
 			pcall(task.cancel, loopThread)
 			closeSocket()

@@ -1314,9 +1314,7 @@ assert(aliceShopState.wallet.coins == 78, "server state edit from buy(5) still r
         "{:?}",
         dev_out.diagnostics
     );
-    run_lune_script(
-        dir.path(),
-        r#"
+    let dev_script = r#"
 local serverBoot = world.services.ServerScriptService.RoGrid:WaitForChild("_Boot")
 world.server.require(serverBoot)
 local clientBoot = world.services.StarterPlayer.StarterPlayerScripts.RoGrid:WaitForChild("_Boot")
@@ -1335,8 +1333,100 @@ local co = coroutine.create(function()
 end)
 assert(coroutine.resume(co))
 world.stepHeartbeat()
-assert(errReceived ~= nil and string.find(errReceived, "intentional server boom", 1, true) ~= nil, "dev mode must surface raw server error, got: " .. tostring(errReceived))
-"#,
+assert(errReceived ~= nil)
+local grid = world.services.ServerScriptService.RoGrid
+local root = world.services.ReplicatedStorage.RoGrid
+if not world.server.game:GetService("RunService"):IsStudio() then
+	assert(errReceived:find("internal server error",1,true))
+	assert(not grid._Inspector.Live and not root._InspectorLog)
+else
+	assert(errReceived:find("intentional server boom",1,true),errReceived)
+	local bridge = assert(grid._Inspector.Live, "server recorder did not start")
+	assert(not bridge:GetAttribute("BuildMixed"))
+	local read = bridge.Read
+	local _,seq,encoded = read:Invoke(0,true)
+	assert(seq==1 and encoded, "missing startup history")
+	local http = world.server.game:GetService("HttpService")
+	local enum = require("@lune/roblox").Enum
+	assert(root._InspectorLog, "Studio relay not installed")
+	aliceClient.log:_fire("client warning",enum.MessageType.MessageWarning)
+	world.server.log:_fire("Stack Begin",enum.MessageType.MessageInfo)
+	world.server.log:_fire("server warning",enum.MessageType.MessageWarning)
+	world.advance(1)
+	aliceClient.heartbeat:_fire()
+	world.stepHeartbeat()
+	local _,latest,raw=read:Invoke(1,false)
+	assert(latest>1 and raw,"missing bridge batch")
+	local batch=http:JSONDecode(raw)
+	local seen={}
+	for _,record in batch.records do
+		seen[record.kind]=true
+		if record.kind=="remote" then
+			assert(record.outcome=="handler_error" and record.reason:find("intentional server boom",1,true),raw)
+			assert(record.actor.id==alice.UserId and record.args and #record.args==0,raw)
+		elseif record.kind=="log" then
+			assert(record.message~="Stack Begin")
+			seen[record.side]=true
+			if record.side=="client" then assert(record.player.name=="Alice") end
+		end
+	end
+	assert(seen.remote and seen.server and seen.client and seen.store and seen.row and seen.snapshot_end,raw)
+
+	-- Direct sends still throw, and a queued request still gets its fallback reply.
+	local hud = world.server.require(root._Net.client.Hud)
+	world.failNextFireClient(alice)
+	local ok, err = pcall(hud.onBought.fire, alice, {item="sword",tag="direct"})
+	assert(not ok and tostring(err):find("Simulated FireClient",1,true),tostring(err))
+	local reply = world.services.ReplicatedStorage.RoGridRemotes["@net/server/Shop:pingCoins"]
+	local fire = reply.FireClient
+	local failed = false
+	reply.FireClient = function(self, player, id, success, ...)
+		if success then
+			failed = true
+			error("queued FireClient failure")
+		end
+		fire(self, player, id, success, ...)
+	end
+	world.server.require(grid.Shop).wallet[alice].coins -= 1
+	local fallback
+	local pending = coroutine.create(function()
+		local success, msg = pcall(aliceShopNet.pingCoins)
+		assert(not success)
+		fallback = tostring(msg)
+	end)
+	assert(coroutine.resume(pending))
+	assert(not failed and coroutine.status(pending) == "suspended")
+	world.stepHeartbeat()
+	assert(failed and fallback and fallback:find("failed to send response",1,true),tostring(fallback))
+	hud.onBought.fire({alice,alice}, {item="sword",tag="duplicates"})
+	world.advance(1)
+	world.stepHeartbeat()
+	local _,after,sendBatch = read:Invoke(latest,false)
+	local sends, unique = {}, false
+	for _,record in http:JSONDecode(sendBatch).records do
+		if record.outcome == "ok" and record.wire == "@net/client/Hud:onBought" then
+			assert(record.target.count == 1 and #record.target.players == 1, sendBatch)
+			unique = true
+		elseif record.outcome == "send_error" then
+			sends[record.wire] = record.queued
+		end
+	end
+	assert(unique,sendBatch)
+	assert(sends["@net/client/Hud:onBought"] == false and sends["@net/server/Shop:pingCoins"] == true,sendBatch)
+	latest = after
+	world.close()
+	local final=false
+	for i=latest,latest+5 do
+		local _,_,last=read:Invoke(i,false)
+		if last and http:JSONDecode(last).final then final=true break end
+	end
+	assert(final,"BindToClose did not seal final")
+end
+"#;
+    run_lune_script(dir.path(), dev_script);
+    run_lune_script(
+        dir.path(),
+        &format!("world = Harness.new(outDir,false)\n{dev_script}"),
     );
 }
 
@@ -2247,4 +2337,52 @@ assert(#world.warnings == 1 and string.find(world.warnings[1], "cascade limit", 
 assert(#world.spawnedErrors == 0)
 "#,
     );
+}
+
+#[test]
+fn lune_dev_event_stack_delayed_plugin_replay_and_shutdown() {
+    if !require_lune() {
+        return;
+    }
+    let dir = TempDir::new("live-replay");
+    write_file(
+        &dir.path().join("rogrid.toml"),
+        "[project]\nname='replay'\n",
+    );
+    write_file(
+        &dir.path().join("src/server/Game.luau"),
+        r#"--!strict
+local Net = require("@rogrid/net")
+local function deny(_p: Player): boolean
+    error("check reason")
+end
+local throw = Net.remote(function(_p: Player, count: number)
+    error("event reason")
+end)
+local blocked = Net.remote({check=deny},function(_p: Player)
+    error("never called")
+end)
+local poke = Net.remote(function(_p: Player, _i: number) end)
+local State = require("@rogrid/state")
+local score = State.global({value = 0})
+local bids = State.dict({} :: {[string]: {amount: number}})
+return {throw=throw,blocked=blocked,poke=poke,score=score,bids=bids}
+"#,
+    );
+    let output = compile(&CompileOptions {
+        root_dir: dir.path().into(),
+        out_dir: Some(dir.path().into()),
+        emit_mode: rogrid::compiler::EmitMode::Dev,
+    })
+    .unwrap();
+    assert!(!output.diagnostics.has_errors(), "{:?}", output.diagnostics);
+    write_file(
+        &dir.path().join("live.luau"),
+        include_str!("../../../../plugin/live.luau"),
+    );
+    write_file(
+        &dir.path().join("config.luau"),
+        include_str!("../../../../plugin/config.luau"),
+    );
+    run_lune_script(dir.path(), include_str!("../lune/live.luau"));
 }

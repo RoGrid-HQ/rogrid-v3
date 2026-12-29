@@ -4,7 +4,7 @@ use super::constants;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{StateIr, StateModuleIr};
 use crate::compiler::features::state::stubs;
-use crate::compiler::ir::{BootPhase, EmitPlan, ModuleIr, ProjectIr, Realm};
+use crate::compiler::ir::{BootPhase, EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm};
 use crate::compiler::layout::{generated_module_file_path, realm_rogrid_dir};
 use crate::compiler::luau;
 use crate::constants as common;
@@ -69,25 +69,28 @@ fn emit_place_state_runtime(
 
     // 1. Emit shared `_Flush.luau` coordinator plus split server & client runtimes so server
     //    replication/diffing/viewer code stays in ServerScriptService and is never replicated.
-    let flush_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
-        "{}.{}",
+    let flush_path = crate::compiler::layout::generated_module_path(
+        &out_dir,
+        Realm::Shared,
         common::GENERATED_FLUSH_MODULE,
-        common::LUAU_EXTENSION
-    ));
+    );
     emit_plan.insert(flush_path, luau::FLUSH_RUNTIME_SOURCE);
 
-    let server_runtime_path = realm_rogrid_dir(&out_dir, Realm::Server).join(format!(
-        "{}.{}",
+    let server_runtime_path = crate::compiler::layout::generated_module_path(
+        &out_dir,
+        Realm::Server,
         constants::GENERATED_STATE_SERVER_RUNTIME_MODULE,
-        common::LUAU_EXTENSION
-    ));
-    emit_plan.insert(server_runtime_path, state_server_runtime_source());
+    );
+    emit_plan.insert(
+        server_runtime_path,
+        state_server_runtime_source(project.emit_mode),
+    );
 
-    let client_runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
-        "{}.{}",
+    let client_runtime_path = crate::compiler::layout::generated_module_path(
+        &out_dir,
+        Realm::Shared,
         constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE,
-        common::LUAU_EXTENSION
-    ));
+    );
     emit_plan.insert(client_runtime_path, state_client_runtime_source());
 
     if active_state_modules.is_empty() {
@@ -163,10 +166,6 @@ fn emit_place_state_runtime(
     );
 }
 
-fn state_wire_id(state_mod: &StateModuleIr, export_name: &str) -> String {
-    format!("{}:{export_name}", state_mod.state_specifier)
-}
-
 fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
     let mut out = String::from(luau::GENERATED_HEADER);
     out.push_str(&luau::runtime_require_line(
@@ -180,7 +179,10 @@ fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
 
     for decl in &state_mod.decls {
         let key = luau::format_table_type_key(&decl.name);
-        let wire_id = luau::escape_string(&state_wire_id(state_mod, &decl.name));
+        let wire_id = luau::escape_string(&crate::compiler::schema::wire_id(
+            &state_mod.state_specifier,
+            &decl.name,
+        ));
         out.push_str(&format!("\t{key} = \"{wire_id}\",\n"));
     }
 
@@ -189,18 +191,11 @@ fn build_client_proxy_module(state_mod: &StateModuleIr) -> String {
 }
 
 fn build_server_prepare_block(count: usize) -> String {
-    let mut out = String::from("do\n\t");
-    out.push_str(
-        luau::server_runtime_require_line(constants::GENERATED_STATE_SERVER_RUNTIME_MODULE)
-            .trim_end(),
-    );
-    out.push('\n');
-    out.push_str(&format!(
-        "\tRuntime.{}({count})\n",
+    luau::boot_block(&format!(
+        "{}Runtime.{}({count})",
+        luau::server_runtime_require_line(constants::GENERATED_STATE_SERVER_RUNTIME_MODULE),
         constants::STATE_INTERNAL_START_SERVER
-    ));
-    out.push_str("end\n");
-    out
+    ))
 }
 
 fn build_server_modules_block(
@@ -219,7 +214,10 @@ fn build_server_modules_block(
         out.push_str("\ttask.spawn(function()\n\t\tlocal ok, err = pcall(function()\n");
         out.push_str(&format!("\t\t\tlocal _m = require({req_expr})\n"));
         for decl in &state_mod.decls {
-            let wire_id = luau::escape_string(&state_wire_id(state_mod, &decl.name));
+            let wire_id = luau::escape_string(&crate::compiler::schema::wire_id(
+                &state_mod.state_specifier,
+                &decl.name,
+            ));
             let mut field = String::from("_m");
             luau::append_index(&mut field, &decl.name);
             out.push_str(&format!(
@@ -239,17 +237,11 @@ fn build_server_modules_block(
 }
 
 fn build_client_prepare_block() -> String {
-    let mut out = String::from("do\n\t");
-    out.push_str(
-        luau::runtime_require_line(constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE).trim_end(),
-    );
-    out.push('\n');
-    out.push_str(&format!(
-        "\tRuntime.{}()\n",
+    luau::boot_block(&format!(
+        "{}Runtime.{}()",
+        luau::runtime_require_line(constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE),
         constants::STATE_INTERNAL_START_CLIENT
-    ));
-    out.push_str("end\n");
-    out
+    ))
 }
 
 fn runtime_api(server: bool) -> String {
@@ -353,15 +345,19 @@ fn runtime_source(template: &str, server: bool) -> String {
             ("__ROGRID_OP_EDIT__", &constants::STATE_OP_EDIT.to_string()),
         ],
     );
-    source
-        .replace(
-            "-- __REACTIVE__",
-            &(stubs::signal_types() + "\n" + &scheduler),
-        )
-        .replace("-- __RUNTIME_API__", &runtime_api(server))
+    luau::splice_template(
+        &source,
+        &[
+            (
+                "-- __REACTIVE__",
+                &(stubs::signal_types() + "\n" + &scheduler),
+            ),
+            ("-- __RUNTIME_API__", &runtime_api(server)),
+        ],
+    )
 }
 
-fn state_server_runtime_source() -> String {
+fn state_server_runtime_source(mode: EmitMode) -> String {
     let src = luau::render_template(
         STATE_SERVER_RUNTIME_TEMPLATE,
         &[
@@ -392,7 +388,47 @@ fn state_server_runtime_source() -> String {
         ],
     );
     let src = luau::render_template(&src, constants::STATE_SERVER_MESSAGES);
-    runtime_source(&src, true).replace("-- __SERVER_TYPES__", &stubs::server_types())
+    let source = luau::splice_template(
+        &runtime_source(&src, true),
+        &[("-- __SERVER_TYPES__", &stubs::server_types())],
+    );
+    luau::dev_probes(
+        &source,
+        mode,
+        &[
+            ("-- __STATE_INIT__", luau::INSPECTOR_RECORDER_TYPE),
+            (
+                "-- __STATE_REGISTER__",
+                "if recorder then recorder.registerStore(name, store.kind, store.public) end",
+            ),
+            (
+                "-- __STATE_INVALID__",
+                "if recorder then\n\tlocal access = store.access[key]\n\trecorder.observeRow(store.name, key, nil, if access then access.players else nil, true)\nend",
+            ),
+            (
+                "-- __STATE_RECOVER__",
+                "if recorder and store.invalid[key] and not patch then\n\tlocal access = store.access[key]\n\trecorder.observeRow(store.name, key, store.shadow[key], if access then access.players else nil, false)\nend",
+            ),
+            (
+                "-- __STATE_FLUSH__",
+                r#"if recorder then
+	for _, store in stores do
+		local function observe(key: unknown)
+			if not store.invalid[key] and recorder then
+				local access = store.access[key]
+				recorder.observeRow(store.name, key, store.shadow[key], if access then access.players else nil, false)
+			end
+		end
+		for key in store.patches do observe(key) end
+		for key in store.visibility do
+			if not store.patches[key] then observe(key) end
+		end
+		recorder.storeStatus(store.name, store.shadowSize, next(store.invalid) ~= nil)
+	end
+end"#,
+            ),
+        ],
+    )
 }
 
 fn state_client_runtime_source() -> String {
@@ -415,9 +451,14 @@ mod tests {
     fn embedded_state_runtimes_parse_strictly_with_no_any_or_placeholders() {
         for (label, template, rendered) in [
             (
+                "server dev",
+                STATE_SERVER_RUNTIME_TEMPLATE,
+                state_server_runtime_source(EmitMode::Dev),
+            ),
+            (
                 "server",
                 STATE_SERVER_RUNTIME_TEMPLATE,
-                state_server_runtime_source(),
+                state_server_runtime_source(EmitMode::Release),
             ),
             (
                 "client",
@@ -427,15 +468,7 @@ mod tests {
         ] {
             assert!(rendered.starts_with("--!strict\n"));
             for source in [template, rendered.as_str()] {
-                assert_eq!(source.lines().next(), Some("--!strict"));
-                assert!(!source.contains(":: any"));
-                assert!(!source.contains(": any"));
-                let parsed = rogrid_luau::parse(source);
-                assert!(
-                    !parsed.has_errors(),
-                    "{label} state runtime failed to parse: {:?}",
-                    parsed.errors
-                );
+                crate::strict::assert_strict_luau_source(label, source);
             }
             assert!(!rendered.contains("__ROGRID_"));
         }

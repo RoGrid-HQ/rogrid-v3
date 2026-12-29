@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::companion::lockfile::{CompanionLockfile, canonical_project_root};
 use crate::companion::state::{PingResponse, SchemaResponse, StatusResponse};
+use crate::companion::telemetry::*;
 use crate::constants;
 
 #[derive(Debug)]
@@ -41,40 +42,44 @@ impl CompanionClient {
     }
 
     pub fn fetch_status(&self) -> Result<StatusResponse, CompanionClientError> {
-        let status: StatusResponse = self.get_json("/v1/status")?;
-        if status.protocol_version != constants::COMPANION_PROTOCOL_VERSION {
-            return Err(CompanionClientError::NotRunning);
-        }
-        if status.project_root != self.expected_project_root {
-            return Err(CompanionClientError::NotRunning);
-        }
-        Ok(status)
+        self.fetch_verified(constants::STATUS_PATH)
     }
-
-    pub fn fetch_schema(
+    pub fn fetch_schema(&self, q: &SchemaQuery) -> Result<SchemaResponse, CompanionClientError> {
+        self.fetch_verified(&QueryBuilder::path(constants::SCHEMA_PATH, q)?)
+    }
+    pub fn fetch_activity(
         &self,
-        place: Option<&str>,
-    ) -> Result<SchemaResponse, CompanionClientError> {
-        let path = match place {
-            Some(p) if !p.is_empty() => format!("/v1/schema?place={}", percent_encode(p)),
-            _ => "/v1/schema".to_string(),
-        };
-        let schema: SchemaResponse = match self.get_json(&path) {
-            Ok(schema) => schema,
-            Err(err @ CompanionClientError::BadRequest(_)) => {
+        q: &ActivityQuery,
+    ) -> Result<LiveResponse<ActivityPage>, CompanionClientError> {
+        self.fetch_verified(&QueryBuilder::path(constants::LIVE_ACTIVITY_PATH, q)?)
+    }
+    pub fn fetch_state(
+        &self,
+        q: &StateQuery,
+    ) -> Result<LiveResponse<StatePage>, CompanionClientError> {
+        self.fetch_verified(&QueryBuilder::path(constants::LIVE_STATE_PATH, q)?)
+    }
+    fn fetch_verified<T: DeserializeOwned>(&self, path: &str) -> Result<T, CompanionClientError> {
+        self.verify_server_identity()?;
+        let data: Value = match self.get_json(path) {
+            Err(e @ CompanionClientError::BadRequest(_)) => {
                 self.verify_server_identity()?;
-                return Err(err);
+                return Err(e);
             }
-            Err(err) => return Err(err),
+            other => other?,
         };
-        if schema.project_root != self.expected_project_root {
+        if data["projectRoot"] != self.expected_project_root
+            || data["protocolVersion"] != constants::COMPANION_PROTOCOL_VERSION
+        {
             return Err(CompanionClientError::NotRunning);
         }
-        Ok(schema)
+        serde_json::from_value(data)
+            .map_err(|_| CompanionClientError::Http("Invalid Companion response.".into()))
     }
-
     fn verify_server_identity(&self) -> Result<(), CompanionClientError> {
-        let ping: PingResponse = self.get_json("/v1/ping")?;
+        let ping: PingResponse = self
+            .get_json(constants::PING_PATH)
+            .map_err(|_| CompanionClientError::NotRunning)?;
         if ping.protocol_version != constants::COMPANION_PROTOCOL_VERSION
             || ping.project_root != self.expected_project_root
         {
@@ -146,7 +151,7 @@ impl CompanionClient {
             )));
         }
 
-        serde_json::from_slice(body).map_err(|err| {
+        decode_live(body).map_err(|err| {
             CompanionClientError::Http(format!("invalid JSON from companion: {err}"))
         })
     }
@@ -166,4 +171,27 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+struct QueryBuilder;
+impl QueryBuilder {
+    fn path(path: &str, query: &impl Query) -> Result<String, CompanionClientError> {
+        query.validate().map_err(CompanionClientError::BadRequest)?;
+        let value = serde_json::to_value(query).expect("serializable query");
+        let mut path = path.to_owned();
+        let mut separator = '?';
+        for (name, value) in value.as_object().expect("query object") {
+            if value.is_null() {
+                continue;
+            }
+            path.push(separator);
+            path.push_str(name);
+            path.push('=');
+            path.push_str(&percent_encode(
+                value.as_str().unwrap_or(&value.to_string()),
+            ));
+            separator = '&';
+        }
+        Ok(path)
+    }
 }

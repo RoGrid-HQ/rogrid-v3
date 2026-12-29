@@ -4,6 +4,14 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 
+local serde = require("@lune/serde")
+local Http = {
+	GenerateGUID = function() return "d970fd91-05e8-470c-b4af-c28586f67626" end,
+	JSONEncode = function(_, value)
+		return (serde.encode("json", value):gsub("{}", "[]"))
+	end,
+	JSONDecode = function(_, text) return serde.decode("json",text) end,
+}
 local Harness = {}
 
 local function createSignal()
@@ -67,10 +75,14 @@ local INSTANCE_TAG = newproxy(false)
 
 local function makeInstance(className, name)
 	local children = {}
+	local attributes = {}
 	local propSignals = {}
 	local props = {
 		ClassName = className,
 		Destroying = createSignal(),
+		ChildAdded = createSignal(),
+		SetAttribute = function(_, key, value) attributes[key] = value end,
+		GetAttribute = function(_, key) return attributes[key] end,
 		Name = name or className,
 		Parent = nil,
 		[INSTANCE_TAG] = true,
@@ -87,6 +99,14 @@ local function makeInstance(className, name)
 			elseif key == "IsA" then
 				return function(_s, query)
 					return isA(props.ClassName, query)
+				end
+			elseif key == "IsAncestorOf" then
+				return function(_, other)
+					while other.Parent do
+						other = other.Parent
+						if other == obj then return true end
+					end
+					return false
 				end
 			elseif key == "GetPropertyChangedSignal" then
 				return function(_s, propName)
@@ -137,6 +157,7 @@ local function makeInstance(className, name)
 					local newChildren = rawget(value, "_children")
 					if newChildren then
 						newChildren[props.Name] = obj
+						value.ChildAdded:_fire(obj)
 					end
 				end
 			elseif key == "Name" then
@@ -225,7 +246,10 @@ local function mountDirectory(dirPath, parentInst)
 	end
 end
 
-function Harness.new(outDir)
+function Harness.new(outDir, studio)
+	local close = {}
+	local elapsed = 0
+	local userId = 0
 	local origTypeof = typeof
 	local mockTypeof = maketypeof(origTypeof)
 
@@ -243,6 +267,13 @@ function Harness.new(outDir)
 	mountDirectory(outDir .. "/StarterPlayer/StarterPlayerScripts", starterPlayerScripts)
 	mountDirectory(outDir .. "/ReplicatedFirst", services.ReplicatedFirst)
 
+	local metaPath = outDir .. "/ReplicatedStorage/RoGrid/init.meta.json"
+	if fs.isFile(metaPath) then
+		local meta = Http:JSONDecode(fs.readFile(metaPath))
+		for key, value in meta.properties.Attributes do
+			services.ReplicatedStorage.RoGrid:SetAttribute(key, value.String)
+		end
+	end
 	local playersList = {}
 	local serverPlayerAdded = createSignal()
 	local serverPlayerRemoving = createSignal()
@@ -254,7 +285,7 @@ function Harness.new(outDir)
 	local mockOs = table.clone(os)
 	-- Deterministic virtual clock by default so CI preemption never trips the 2 ms diff budget.
 	mockOs.clock = function()
-		return 0
+		return elapsed
 	end
 	local spawnedErrors = {}
 	local failNextFireClientFor = nil
@@ -298,7 +329,7 @@ function Harness.new(outDir)
 	end
 
 	local function wrapRemoteForClient(rawRemote, player)
-		if rawRemote:IsA("BaseRemoteEvent") then
+		if mockTypeof(rawRemote)=="Instance" and rawRemote:IsA("BaseRemoteEvent") then
 			local proxy = {}
 			return setmetatable(proxy, {
 				__index = function(_self, key)
@@ -365,7 +396,9 @@ function Harness.new(outDir)
 			end,
 		}
 
+		local log, scriptError = createSignal(), createSignal()
 		local runService = {
+			IsStudio = function() return studio ~= false end,
 			IsServer = function(_self)
 				return isServer
 			end,
@@ -380,10 +413,16 @@ function Harness.new(outDir)
 			then services.ReplicatedStorage
 			else setmetatable({}, {
 				__index = function(_self, key)
-					if key == "FindFirstChild" then
+					if key == "ChildAdded" then
+						return {Connect=function(_, callback)
+							return services.ReplicatedStorage.ChildAdded:Connect(function(child)
+								callback(if child.Name == "RoGrid" then wrapFolderForClient(child, localPlayer) else child)
+							end)
+						end}
+					elseif key == "FindFirstChild" then
 						return function(_s, name)
 							local child = services.ReplicatedStorage:FindFirstChild(name)
-							if child ~= nil and name == "RoGridRemotes" then
+							if child ~= nil and (name == "RoGridRemotes" or name=="RoGrid") then
 								return wrapFolderForClient(child, localPlayer)
 							end
 							return child
@@ -391,7 +430,7 @@ function Harness.new(outDir)
 					elseif key == "WaitForChild" then
 						return function(_s, name)
 							local child = services.ReplicatedStorage:WaitForChild(name)
-							if name == "RoGridRemotes" then
+							if name == "RoGridRemotes" or name=="RoGrid" then
 								return wrapFolderForClient(child, localPlayer)
 							end
 							return child
@@ -399,14 +438,19 @@ function Harness.new(outDir)
 					elseif key == INSTANCE_TAG then
 						return true
 					else
+						if key=="RoGrid" then return wrapFolderForClient(services.ReplicatedStorage.RoGrid,localPlayer) end
 						return services.ReplicatedStorage[key]
 					end
 				end,
 			})
 
 		local mockGame = {
+			BindToClose = function(_,callback) table.insert(close, callback) end,
 			GetService = function(_self, name)
-				if name == "Players" then
+				if name == "HttpService" then return Http
+				elseif name == "LogService" then return {MessageOut=log}
+				elseif name == "ScriptContext" then return {Error=scriptError}
+				elseif name == "Players" then
 					return playersService
 				elseif name == "RunService" then
 					return runService
@@ -424,11 +468,19 @@ function Harness.new(outDir)
 				if className == "RemoteEvent" or className == "UnreliableRemoteEvent" then
 					return createRemoteInstance(className)
 				end
-				return makeInstance(className, className)
+				local instance=makeInstance(className,className)
+				if className=="BindableEvent" then
+					instance.Event=createSignal()
+					instance.Fire=function(_,...) instance.Event:_fire(...) end
+				elseif className=="BindableFunction" then
+					instance.Invoke=function(_,...) return instance.OnInvoke(...) end
+				end
+				return instance
 			end,
 		}
 
 		local mockTask = {
+			wait=function() elapsed+=1/60 return 1/60 end,
 			delay = function(seconds, fn)
 				table.insert(delayed, {seconds = seconds, fn = fn})
 			end,
@@ -490,6 +542,7 @@ function Harness.new(outDir)
 
 			local env = setmetatable({
 				game = mockGame,
+				Enum = require("@lune/roblox").Enum,
 				os = mockOs,
 				warn = function(message) table.insert(warnings, message) end,
 				script = inst,
@@ -514,6 +567,9 @@ function Harness.new(outDir)
 		end
 
 		return {
+			log=log,
+			scriptError=scriptError,
+			heartbeat=runService.Heartbeat,
 			require = loadScript,
 			boot = function(inst) return mockTask.spawn(loadScript, inst) end,
 			render = function() runService.PreRender:_fire(1 / 60) end,
@@ -526,6 +582,8 @@ function Harness.new(outDir)
 
 	local world = {
 		server = server,
+		advance=function(seconds) elapsed+=seconds end,
+		close=function() for _,fn in close do fn() end end,
 		services = services,
 		spawnedErrors = spawnedErrors,
 		warnings = warnings,
@@ -583,6 +641,8 @@ function Harness.new(outDir)
 	function world.addPlayer(name, team)
 		local player = makeInstance("Player", name)
 		player.Parent = services.ReplicatedStorage -- live parent so `player.Parent ~= nil`
+		userId+=1
+		player.UserId=userId
 		player.Team = team
 		player.Neutral = (team == nil)
 		table.insert(playersList, player)

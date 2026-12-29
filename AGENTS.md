@@ -37,6 +37,7 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 - Never hardcode values that may need tweaking later—including platform/engine limits (e.g., Roblox/Luau limits like max local variables/registers per file or scope), thresholds, timeouts, batch sizes, or other tunables—inline inside implementation code.
 - Define all such limits and defaults in centralized configuration/constants (and expose them as configurable options where appropriate) so updates only require changing one place.
 - If a limit or tunable value comes up and it is unclear whether it should be a centralized constant or a user-facing config option, ask the user first.
+- Never invent arbitrary caps, rate limits, or silent truncation limits without explicit user approval; only propose bounds when strictly required by platform/engine physics or to prevent unbounded memory growth.
 
 ## Architecture Over Hacks
 
@@ -58,9 +59,10 @@ You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar 
 
 - Studio plugin Luau source lives at top-level `plugin/` (not inside `crates/`), must be `--!strict` with zero `:: any` casts, and keeps `plugin/ui/` decoupled from networking and Studio lifecycle (`transport.luau`, `session.luau`, `modes/`).
 - Keep Rust CLI constants (`crates/rogrid/src/constants.rs`) and Studio plugin config (`plugin/config.luau`) separate; verify shared wire values (port, protocol version, WS path, attribute names) stay in sync via tests rather than merging or codegenning them.
-- Companion/dev metadata, raw server remote error forwarding (`EXPOSE_SERVER_ERRORS`), and future inspector hooks must only emit in `EmitMode::Dev` and never leak into `rogrid build` (`EmitMode::Release`).
+- Companion/dev metadata, raw server remote error forwarding (`EXPOSE_SERVER_ERRORS`), and inspector hooks must only emit in `EmitMode::Dev` (never `rogrid build` / `EmitMode::Release`) and stay inactive outside Studio (`RunService:IsStudio()`).
 - `crates/rogrid/src/plugin/`, `companion/`, `mcp/`, and `sync/` must not import from `compiler/features/*` internals; read compiler metadata through `CompileOutput` / `ProjectSchema` (`Feature::collect_schema`).
 - The local Companion server binds strictly to `127.0.0.1` and validates `Host` and browser `Origin`.
+- `rogrid mcp` supports MCP `2026-07-28` (`server/discover`, `resultType`) alongside `initialize` fallback (`2024-11-05` through `2025-11-25`), sends concise server `instructions`, marks every tool read-only (`readOnlyHint: true`, `openWorldHint: false`), and returns concise plain text (`content` text only, no `structuredContent` or `outputSchema`).
 
 ## Documentation
 

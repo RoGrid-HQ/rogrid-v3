@@ -9,7 +9,7 @@ local Flush = require(game:GetService("ReplicatedStorage").RoGrid._Flush)
 
 local REMOTES_FOLDER = "__ROGRID_REMOTES_FOLDER__"
 local MAX_RELIABLE_QUEUE_LEN = assert(tonumber("__ROGRID_MAX_RELIABLE_QUEUE_LEN__"))
-local EXPOSE_SERVER_ERRORS = "__ROGRID_EXPOSE_SERVER_ERRORS__" == "true"
+-- __NET_DEV_INIT__
 
 export type Check<A...> = ((Player) -> boolean) | ((A...) -> boolean)
 
@@ -92,12 +92,16 @@ local function sendReplyNow(
 	reqId: number,
 	ok: boolean,
 	args: PackedArgs
+	-- __NET_REPLY_PARAM__
 )
 	if player.Parent == nil then
 		return
 	end
 	if ok then
-		local sentOk = pcall(ev.FireClient, ev, player, reqId, true, args.n, table.unpack(args, 1, args.n))
+		local sentOk
+			-- __NET_REPLY_ERROR__
+			= pcall(ev.FireClient, ev, player, reqId, true, args.n, table.unpack(args, 1, args.n))
+		-- __NET_REPLY_FAIL__
 		if not sentOk and player.Parent ~= nil then
 			pcall(
 				ev.FireClient,
@@ -110,7 +114,9 @@ local function sendReplyNow(
 			)
 		end
 	else
-		pcall(ev.FireClient, ev, player, reqId, false, args.n, table.unpack(args, 1, args.n))
+		-- __NET_ERROR_REPLY_START__
+			pcall(ev.FireClient, ev, player, reqId, false, args.n, table.unpack(args, 1, args.n))
+		-- __NET_ERROR_REPLY_END__
 	end
 end
 
@@ -125,11 +131,15 @@ local function flushReliableQueue()
 			local args = item.args
 			for _, player in item.players do
 				if player.Parent ~= nil then
-					pcall(item.ev.FireClient, item.ev, player, table.unpack(args, 1, args.n))
+					-- __NET_QUEUED_EVENT_START__
+						pcall(item.ev.FireClient, item.ev, player, table.unpack(args, 1, args.n))
+					-- __NET_QUEUED_EVENT_END__
 				end
 			end
 		else
-			sendReplyNow(item.id, item.ev, item.player, item.reqId, item.ok, item.args)
+			sendReplyNow(item.id, item.ev, item.player, item.reqId, item.ok, item.args
+				-- __NET_REPLY_QUEUED__
+			)
 		end
 	end
 end
@@ -166,18 +176,27 @@ local function normalizeChecks(checkOpt: unknown): { RuntimeCheckFn }?
 	return nil
 end
 
-local function runChecks(checks: { RuntimeCheckFn }?, player: Player, ...: unknown): boolean
+local function protectedCall(fn: (...unknown) -> unknown, ...: unknown): (boolean, unknown, ...string)
+	-- __NET_TRACE__
+	return pcall(fn, ...)
+end
+
+local function runChecks(checks: { RuntimeCheckFn }?, player: Player, ...: unknown): (boolean, ...unknown)
 	if checks == nil then
 		return true
 	end
-	for _, checkFn in checks do
-		local ok, allowed = pcall(checkFn, player, ...)
+	for _index, checkFn in checks do
+		local ok, allowed
+			-- __NET_CHECK_TRACE__
+			= protectedCall(checkFn, player, ...)
 		if not ok then
 			warn("RoGrid: remote check threw an error: " .. tostring(allowed))
 			return false
+				-- __NET_THREW__
 		end
 		if not allowed then
 			return false
+				-- __NET_BLOCKED__
 		end
 	end
 	return true
@@ -276,7 +295,7 @@ local function registerServerEvent<A...>(
 	id: string,
 	unreliable: boolean,
 	minChecks: number,
-	validator: (...unknown) -> boolean,
+	validator: (...unknown) -> (boolean, ...number?),
 	handler: (Player, A...) -> ()
 )
 	local ev = ensureEvent(id, unreliable)
@@ -294,13 +313,24 @@ local function registerServerEvent<A...>(
 	end
 	local erasedHandler = (handler :: unknown) :: ErasedServerEventHandler
 	local function onEvent(player: Player, ...: unknown)
-		if not validator(...) then
+		-- __NET_EVENT_BEGIN__
+		local valid
+			-- __NET_EVENT_VALIDATE__
+			= validator(...)
+		if not valid then
+			-- __NET_EVENT_VALIDATE_FAIL__
 			return
 		end
-		if not runChecks(checks, player, ...) then
+		local allowed
+			-- __NET_EVENT_CHECK__
+			= runChecks(checks, player, ...)
+		if not allowed then
+			-- __NET_EVENT_CHECK_FAIL__
 			return
 		end
+		-- __NET_EVENT_START__
 		erasedHandler(player, ...)
+		-- __NET_EVENT_FINISH__
 	end
 	if ev:IsA("UnreliableRemoteEvent") then
 		ev.OnServerEvent:Connect(onEvent)
@@ -312,7 +342,7 @@ end
 local function registerServerRequest<A..., R...>(
 	id: string,
 	minChecks: number,
-	validator: (...unknown) -> boolean,
+	validator: (...unknown) -> (boolean, ...number?),
 	handler: (Player, A...) -> R...
 )
 	ensureFlushHook()
@@ -331,6 +361,7 @@ local function registerServerRequest<A..., R...>(
 	end
 	local erasedHandler = (handler :: unknown) :: ErasedServerRequestHandler
 	ev.OnServerEvent:Connect(function(player: Player, rawReqId: unknown, ...: unknown)
+		-- __NET_REQUEST_BEGIN__
 		if
 			typeof(rawReqId) ~= "number"
 			or rawReqId ~= rawReqId
@@ -338,33 +369,45 @@ local function registerServerRequest<A..., R...>(
 			or rawReqId < 1
 			or math.floor(rawReqId) ~= rawReqId
 		then
+			-- __NET_BAD_ID__
 			return
 		end
 		local reqId = rawReqId :: number
 
-		if not validator(...) then
+		local valid
+			-- __NET_REQUEST_VALIDATE__
+			= validator(...)
+		if not valid then
+			-- __NET_REQUEST_VALIDATE_FAIL__
 			dispatchReply(id, ev, player, reqId, false, { "RoGrid: invalid arguments for " .. id, n = 1 })
 			return
 		end
-		if not runChecks(checks, player, ...) then
+		local allowed
+			-- __NET_REQUEST_CHECK__
+			= runChecks(checks, player, ...)
+		if not allowed then
+			-- __NET_REQUEST_CHECK_FAIL__
 			dispatchReply(id, ev, player, reqId, false, { "RoGrid: check failed for " .. id, n = 1 })
 			return
 		end
 
-		local callOk, resultOrErr = pcall(function(...: unknown): PackedArgs
+		-- __NET_HANDLER_START__
+		local callOk, resultOrErr
+			-- __NET_HANDLER_TRACE__
+			= protectedCall(function(...: unknown): PackedArgs
 			return table.pack(erasedHandler(player, ...))
 		end, ...)
 
 		if not callOk then
 			local errText = tostring(resultOrErr)
 			warn("RoGrid: remote `" .. id .. "` threw an error: " .. errText)
-			local clientErr = if EXPOSE_SERVER_ERRORS
-				then errText
-				else "RoGrid: internal server error for " .. id
+			local clientErr = "RoGrid: internal server error for " .. id
+			-- __NET_CLIENT_ERROR__
 			dispatchReply(id, ev, player, reqId, false, { clientErr, n = 1 })
 			return
 		end
 
+		-- __NET_HANDLER_OK__
 		dispatchReply(id, ev, player, reqId, true, resultOrErr :: PackedArgs)
 	end)
 end
@@ -471,13 +514,13 @@ local function fireSingle(ev: BaseRemoteEvent, player: Player, ...: unknown)
 	end
 end
 
-local function enqueueReliableEvent(ev: RemoteEvent, players: { Player }, ...: unknown)
+local function enqueueReliableEvent(ev: RemoteEvent, players: { Player }, ...: unknown): boolean
 	if #players == 0 then
-		return
+		return true
 	end
 	if #reliableQueue >= MAX_RELIABLE_QUEUE_LEN then
 		warn("RoGrid: reliable outbox reached capacity; dropping event `" .. ev.Name .. "`")
-		return
+		return false
 	end
 	local entry: QueuedReliable = {
 		kind = "event",
@@ -486,6 +529,7 @@ local function enqueueReliableEvent(ev: RemoteEvent, players: { Player }, ...: u
 		args = deepCopyPacked(table.pack(...)),
 	}
 	table.insert(reliableQueue, entry)
+	return true
 end
 
 local function makeClientEventProxy(id: string, unreliable: boolean)
@@ -512,10 +556,13 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 					else
 						table.insert(recipients, target)
 					end
-					enqueueReliableEvent(ev, recipients, ...)
+					-- __NET_fire_QUEUE__
+						enqueueReliableEvent(ev, recipients, ...)
+					-- __NET_fire_QUEUED__
 					return
 				end
 			end
+			-- __NET_fire_BEGIN__
 			if typeof(target) == "table" then
 				for _, player in target do
 					fireSingle(ev, player, ...)
@@ -523,21 +570,27 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 			else
 				fireSingle(ev, target, ...)
 			end
+			-- __NET_fire_SENT__
 		end,
 		fireAll = function(...: unknown)
 			local ev = getEvent()
 			if not unreliable and ev:IsA("RemoteEvent") then
 				ensureFlushHook()
 				if shouldQueueReliable() then
-					enqueueReliableEvent(ev, Players:GetPlayers(), ...)
+					local recipients = Players:GetPlayers()
+					-- __NET_fireAll_QUEUE__
+						enqueueReliableEvent(ev, recipients, ...)
+					-- __NET_fireAll_QUEUED__
 					return
 				end
 			end
+			-- __NET_fireAll_BEGIN__
 			if ev:IsA("UnreliableRemoteEvent") then
 				ev:FireAllClients(...)
 			elseif ev:IsA("RemoteEvent") then
 				ev:FireAllClients(...)
 			end
+			-- __NET_fireAll_SENT__
 		end,
 		fireExcept = function(excluded: PlayerTarget, ...: unknown)
 			local ev = getEvent()
@@ -558,20 +611,25 @@ local function makeClientEventProxy(id: string, unreliable: boolean)
 							table.insert(recipients, player)
 						end
 					end
-					enqueueReliableEvent(ev, recipients, ...)
+					-- __NET_fireExcept_QUEUE__
+						enqueueReliableEvent(ev, recipients, ...)
+					-- __NET_fireExcept_QUEUED__
 					return
 				end
 			end
+			-- __NET_fireExcept_BEGIN__
 			for _, player in Players:GetPlayers() do
 				if not skip[player] then
 					fireSingle(ev, player, ...)
 				end
 			end
+			-- __NET_fireExcept_SENT__
 		end,
 	}
 end
 
 return {
+	-- __NET_DESCRIBE__
 	remote = remote :: (<A..., R...>(handler: (A...) -> R...) -> (A...) -> R...)
 		& (<A..., R...>(options: RemoteOptions<A...>, handler: (A...) -> R...) -> (A...) -> R...),
 	ensureEvent = ensureEvent,

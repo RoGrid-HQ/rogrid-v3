@@ -9,11 +9,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::state::{CompanionState, OutboundCommand, SessionReject, StudioSession};
+use super::telemetry::{self, Batch, Open};
 use super::wait_for_shutdown;
 use crate::constants;
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StudioHelloPayload {
     #[serde(default)]
     protocol_version: Option<u32>,
@@ -27,6 +28,7 @@ struct StudioHelloPayload {
     place_id: i64,
     #[serde(default)]
     game_id: i64,
+    build: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +37,8 @@ enum WsClientMessage {
     Hello(StudioHelloPayload),
     Identity(StudioHelloPayload),
     Ping,
+    LiveOpen(Open),
+    LiveBatch(Batch),
 }
 
 fn rejected_frame(reason: &str, retryable: bool) -> Message {
@@ -62,15 +66,6 @@ fn status_frame(state: &CompanionState, instance_id: &str, kind: &str) -> Messag
 }
 
 fn validate_session_field(label: &str, value: &str) -> Result<(), SessionReject> {
-    if value.len() > constants::COMPANION_MAX_SESSION_FIELD_BYTES {
-        return Err(SessionReject {
-            reason: format!(
-                "invalid hello: `{label}` exceeds maximum length of {} bytes",
-                constants::COMPANION_MAX_SESSION_FIELD_BYTES
-            ),
-            retryable: false,
-        });
-    }
     if value.chars().any(char::is_control) {
         return Err(SessionReject {
             reason: format!("invalid hello: `{label}` contains control characters"),
@@ -91,6 +86,16 @@ fn validate_hello_payload(payload: &StudioHelloPayload) -> Result<(), SessionRej
     if !constants::COMPANION_ALLOWED_MODES.contains(&payload.mode.as_str()) {
         return Err(SessionReject {
             reason: format!("invalid hello: unsupported Studio mode `{}`", payload.mode),
+            retryable: false,
+        });
+    }
+    if payload
+        .build
+        .as_deref()
+        .is_some_and(|b| !telemetry::valid_build(b))
+    {
+        return Err(SessionReject {
+            reason: "Invalid build stamp.".into(),
             retryable: false,
         });
     }
@@ -171,7 +176,7 @@ pub(super) async fn handle_studio_websocket(
         }
     };
 
-    let register = |payload: StudioHelloPayload| {
+    let register = |payload: StudioHelloPayload, identity: bool| {
         validate_hello_payload(&payload)?;
         state.register_session(
             conn_id,
@@ -179,6 +184,7 @@ pub(super) async fn handle_studio_websocket(
             payload.protocol_version,
             StudioSession {
                 instance_id: payload.instance_id,
+                build: payload.build,
                 mode: payload.mode,
                 project: payload.project,
                 place: payload.place,
@@ -188,10 +194,12 @@ pub(super) async fn handle_studio_websocket(
                 connected_at_ms: 0,
                 last_seen_ms: 0,
             },
+            identity,
         )
     };
-    let mut registered_id = hello_payload.instance_id.clone();
-    if let Err(reject) = register(hello_payload) {
+    let mode = hello_payload.mode.clone();
+    let registered_id = hello_payload.instance_id.clone();
+    if let Err(reject) = register(hello_payload, false) {
         let _ = ws_tx
             .send(rejected_frame(&reject.reason, reject.retryable))
             .await;
@@ -223,11 +231,6 @@ pub(super) async fn handle_studio_websocket(
             }
             cmd = outbound_rx.recv() => {
                 match cmd {
-                    Some(OutboundCommand::Text(text)) => {
-                        if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                            break;
-                        }
-                    }
                     Some(OutboundCommand::Reject { reason, retryable }) => {
                         let _ = ws_tx.send(rejected_frame(&reason, retryable)).await;
                         break;
@@ -250,14 +253,17 @@ pub(super) async fn handle_studio_websocket(
                 idle_sleep.as_mut().reset(Instant::now() + idle_duration);
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
-                        match serde_json::from_str::<WsClientMessage>(&text) {
-                            Ok(WsClientMessage::Hello(payload))
-                            | Ok(WsClientMessage::Identity(payload)) => {
-                                if registered_id != payload.instance_id {
-                                    state.remove_session(&registered_id, conn_id);
-                                    registered_id = payload.instance_id.clone();
+                        match telemetry::decode_live::<WsClientMessage>(text.as_bytes()) {
+                            Ok(WsClientMessage::Hello(_)) => {
+                                let _ = ws_tx.send(rejected_frame("Only one hello is allowed.", false)).await;
+                                break;
+                            }
+                            Ok(WsClientMessage::Identity(payload)) => {
+                                if registered_id != payload.instance_id || mode != payload.mode {
+                                    let _ = ws_tx.send(rejected_frame("Studio identity changed.", false)).await;
+                                    break;
                                 }
-                                if let Err(reject) = register(payload) {
+                                if let Err(reject) = register(payload, true) {
                                     let _ = ws_tx
                                         .send(rejected_frame(&reject.reason, reject.retryable))
                                         .await;
@@ -268,6 +274,20 @@ pub(super) async fn handle_studio_websocket(
                                     .await
                                     .is_err()
                                 {
+                                    break;
+                                }
+                            }
+                            Ok(message @ (WsClientMessage::LiveOpen(_) | WsClientMessage::LiveBatch(_))) => {
+                                let result = match message {
+                                    WsClientMessage::LiveOpen(open) => state.live_open(&registered_id, conn_id, open),
+                                    WsClientMessage::LiveBatch(batch) => state.live_batch(&registered_id, conn_id, batch),
+                                    _ => unreachable!(),
+                                };
+                                let reply = match result {
+                                    Ok(ack) => json!(ack),
+                                    Err(reason) => json!({"type":"error","message":reason,"retryable":true}),
+                                };
+                                if ws_tx.send(Message::Text(reply.to_string().into())).await.is_err() {
                                     break;
                                 }
                             }
@@ -316,6 +336,9 @@ pub(super) async fn handle_studio_websocket(
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/ws_frames.rs"]
+mod frames;
+#[cfg(test)]
 mod tests {
     use std::io::{self, Read, Write};
     use std::net::TcpStream;
@@ -341,22 +364,8 @@ mod tests {
         dir
     }
 
-    fn build_masked_text_frame(text: &str) -> Vec<u8> {
-        let bytes = text.as_bytes();
-        let mask = [0x11, 0x22, 0x33, 0x44];
-        let mut frame = vec![0x81];
-        if bytes.len() < 126 {
-            frame.push(0x80 | (bytes.len() as u8));
-        } else {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (i, b) in bytes.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        frame
-    }
+    use super::frames;
+    use frames::{build_masked_text_frame, read_status_frame};
 
     // Timed socket reads can be interrupted when a parallel test reaps a child.
     fn read_reply(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
@@ -443,14 +452,10 @@ groups = ["shared_ui"]
         let n = read_reply(&mut ws_client, &mut resp_buf);
         assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("\"type\":\"pong\""));
 
-        // Direct per-session outbound push works cleanly.
-        assert!(
-            server
-                .state()
-                .send_to_session("studio-lobby-1", r#"{"type":"custom_push"}"#.to_string())
-        );
-        let n = read_reply(&mut ws_client, &mut resp_buf);
-        assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("custom_push"));
+        ws_client
+            .write_all(&build_masked_text_frame(&hello))
+            .unwrap();
+        assert_eq!(read_status_frame(&mut ws_client)["type"], "rejected");
 
         // Closing the WebSocket removes the session immediately.
         drop(ws_client);

@@ -119,7 +119,7 @@ else
 end
 ```
 
-If your server function errors while you're using `rogrid dev`, the client sees the original error to help you debug. With `rogrid build`, players only see a generic message, and the full error stays in your server logs.
+When you test a `rogrid dev` build in Studio, the client sees the original server error to help you debug. RoGrid checks `RunService:IsStudio()` before sharing it. Outside Studio or with `rogrid build`, the client sees a generic message and the full error stays in your server logs.
 
 This only applies when the client is waiting for an answer. If a one-way remote is rejected, the call is simply ignored.
 

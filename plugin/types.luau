@@ -1,6 +1,6 @@
 --!strict
 
-export type StudioMode = "edit" | "play_server" | "play_client"
+export type StudioMode = "edit" | "play_server"
 
 export type ConnectionStatus = "disconnected" | "connecting" | "connected" | "error"
 
@@ -8,6 +8,7 @@ export type CompileStatus = "unknown" | "ok" | "error"
 
 export type StudioIdentity = {
 	instanceId: string,
+	build: string?,
 	mode: StudioMode,
 	place: string?,
 	project: string?,

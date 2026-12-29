@@ -5,9 +5,7 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{EndpointDirection, EndpointKind, NetIr, NetModuleIr};
 use crate::compiler::features::net::{stubs, validators};
 use crate::compiler::ir::{BootPhase, EmitMode, EmitPlan, ModuleIr, ProjectIr, Realm};
-use crate::compiler::layout::{
-    generated_module_file_path, logical_key, path_segments, realm_rogrid_dir, service_subpath,
-};
+use crate::compiler::layout::{generated_module_file_path, instance_segments, realm_rogrid_dir};
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
 use crate::constants as common;
@@ -63,18 +61,18 @@ fn emit_place_net_runtime(
     }
 
     // 1. Emit shared `_Flush.luau` and `_Runtime.luau` into ReplicatedStorage/RoGrid/
-    let flush_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
-        "{}.{}",
+    let flush_path = crate::compiler::layout::generated_module_path(
+        &out_dir,
+        Realm::Shared,
         common::GENERATED_FLUSH_MODULE,
-        common::LUAU_EXTENSION
-    ));
+    );
     emit_plan.insert(flush_path, luau::FLUSH_RUNTIME_SOURCE);
 
-    let runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
-        "{}.{}",
+    let runtime_path = crate::compiler::layout::generated_module_path(
+        &out_dir,
+        Realm::Shared,
         constants::GENERATED_RUNTIME_MODULE,
-        common::LUAU_EXTENSION
-    ));
+    );
     emit_plan.insert(runtime_path, runtime_module_source(project.emit_mode));
 
     if active_net_modules.is_empty() {
@@ -106,7 +104,7 @@ fn emit_place_net_runtime(
     let server_boot_path =
         realm_rogrid_dir(&out_dir, Realm::Server).join(common::GENERATED_SERVER_BOOT_FILE);
     let (prepare_block, register_block) =
-        build_server_boot_blocks(&active_net_modules, is_multi_place);
+        build_server_boot_blocks(&active_net_modules, is_multi_place, project.emit_mode);
     if !prepare_block.is_empty() {
         emit_plan.add_boot_block(&server_boot_path, BootPhase::Prepare, prepare_block);
     }
@@ -141,7 +139,10 @@ fn build_proxy_module(net_mod: &NetModuleIr) -> String {
     out.push_str("\nlocal Net: { [string]: unknown } = {}\n\n");
 
     for ep in &net_mod.endpoints {
-        let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
+        let id = luau::escape_string(&crate::compiler::schema::wire_id(
+            &net_mod.net_specifier,
+            &ep.name,
+        ));
         let mut target = String::from("Net");
         luau::append_index(&mut target, &ep.name);
 
@@ -172,13 +173,10 @@ fn build_proxy_module(net_mod: &NetModuleIr) -> String {
     out
 }
 
-fn endpoint_wire_id(net_mod: &NetModuleIr, ep_name: &str) -> String {
-    format!("{}:{}", net_mod.net_specifier, ep_name)
-}
-
 fn build_server_boot_blocks(
     active_modules: &[(&ModuleIr, &NetModuleIr)],
     is_multi_place: bool,
+    mode: EmitMode,
 ) -> (String, String) {
     // Phase 1 (`Prepare`): pre-create all remote instances synchronously on frame 1
     // before any user server modules load so yielding startup never stalls remote discovery.
@@ -194,7 +192,21 @@ fn build_server_boot_blocks(
                 prepare.push('\n');
                 precreated_any = true;
             }
-            let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
+            let id = luau::escape_string(&crate::compiler::schema::wire_id(
+                &net_mod.net_specifier,
+                &ep.name,
+            ));
+            if mode == EmitMode::Dev
+                && let Some(sig) = &ep.resolved
+            {
+                let names = sig
+                    .payload_params
+                    .iter()
+                    .map(|(name, _)| format!("\"{}\"", luau::escape_string(name)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                prepare.push_str(&format!("\tif game:GetService(\"RunService\"):IsStudio() then Runtime.describe(\"{id}\", {{{names}}}) end\n"));
+            }
             match (ep.direction, ep.kind()) {
                 (EndpointDirection::ClientToServer, EndpointKind::Request) => {
                     prepare.push_str(&format!("\tRuntime.ensureRequest(\"{id}\")\n"));
@@ -215,6 +227,7 @@ fn build_server_boot_blocks(
     // Phase 2 (`Modules`): register C->S handlers, spawning each user module independently
     // so a yielding or failing user module never stalls other modules' remotes.
     let mut registry = validators::ValidatorRegistry::new();
+    registry.report_slot = mode == EmitMode::Dev;
     let mut registrations = String::new();
 
     for (module, net_mod) in active_modules {
@@ -236,7 +249,10 @@ fn build_server_boot_blocks(
                 continue;
             }
 
-            let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
+            let id = luau::escape_string(&crate::compiler::schema::wire_id(
+                &net_mod.net_specifier,
+                &ep.name,
+            ));
             let Some(sig) = &ep.resolved else {
                 continue;
             };
@@ -310,9 +326,7 @@ fn build_client_boot_block(
             continue;
         }
 
-        let subpath = service_subpath(module, is_multi_place);
-        let logical = logical_key(&subpath);
-        let segments = path_segments(&logical);
+        let segments = instance_segments(module, is_multi_place);
 
         // `_Boot.client.luau` sits inside `StarterPlayerScripts/RoGrid/`, so Luau
         // require-by-string (`require("./...")`) resolves sibling/nested client modules
@@ -329,7 +343,10 @@ fn build_client_boot_block(
             if ep.direction != EndpointDirection::ServerToClient {
                 continue;
             }
-            let id = luau::escape_string(&endpoint_wire_id(net_mod, &ep.name));
+            let id = luau::escape_string(&crate::compiler::schema::wire_id(
+                &net_mod.net_specifier,
+                &ep.name,
+            ));
             let mut handler_expr = String::from("_m");
             luau::append_index(&mut handler_expr, &ep.name);
             out.push_str(&format!(
@@ -348,18 +365,161 @@ const NET_RUNTIME_TEMPLATE: &str = include_str!("runtime.luau");
 
 fn runtime_module_source(emit_mode: EmitMode) -> String {
     let max_queue = constants::NET_MAX_RELIABLE_QUEUE_LEN.to_string();
-    let expose_errors = match emit_mode {
-        EmitMode::Dev => "true",
-        EmitMode::Release => "false",
-    };
-    luau::render_template(
+    let source = luau::render_template(
         NET_RUNTIME_TEMPLATE,
         &[
             ("__ROGRID_REMOTES_FOLDER__", common::ROBLOX_REMOTES_FOLDER),
-            ("__ROGRID_MAX_RELIABLE_QUEUE_LEN__", max_queue.as_str()),
-            ("__ROGRID_EXPOSE_SERVER_ERRORS__", expose_errors),
+            ("__ROGRID_MAX_RELIABLE_QUEUE_LEN__", &max_queue),
         ],
-    )
+    );
+    let mut sites = Vec::new();
+    let mut insert =
+        |name: &str, body: &str| sites.push((format!("-- __NET_{name}__"), body.to_owned()));
+    insert(
+        "DEV_INIT",
+        &format!(
+            "{}\nlocal EXPOSE_SERVER_ERRORS = RunService:IsStudio()",
+            luau::INSPECTOR_RECORDER_TYPE
+        ),
+    );
+    insert(
+        "TRACE",
+        r#"if recorder then
+	local trace = ""
+	local ok, value = xpcall(fn, function(err: unknown)
+		trace = debug.traceback(nil, 2)
+		return err
+	end, ...)
+	return ok, value, trace
+end"#,
+    );
+    insert("CHECK_TRACE", r#", trace"#);
+    insert("THREW", r#", _index, tostring(allowed), trace"#);
+    insert("BLOCKED", r#", _index"#);
+    insert(
+        "BAD_ID",
+        r#"if recorder then recorder.finishCall(ticket, "rejected", nil, "invalid request ID", nil, nil, nil) end"#,
+    );
+    insert(
+        "HANDLER_START",
+        r#"local started = if recorder then os.clock() else nil"#,
+    );
+    insert("HANDLER_TRACE", r#", handlerStack"#);
+    insert(
+        "CLIENT_ERROR",
+        r#"if EXPOSE_SERVER_ERRORS then clientErr = errText end
+if recorder then recorder.finishCall(ticket, "handler_error", nil, errText, handlerStack, started, nil) end"#,
+    );
+    insert(
+        "HANDLER_OK",
+        r#"if recorder then recorder.finishCall(ticket, "ok", nil, nil, nil, started, resultOrErr) end"#,
+    );
+    insert("REPLY_PARAM", ", fromQueue: boolean?");
+    insert("REPLY_QUEUED", ", true");
+    insert("REPLY_ERROR", ", failure");
+    insert(
+        "REPLY_FAIL",
+        r#"if not sentOk and recorder then recorder.send(id, false, "fire", player, nil, fromQueue == true, failure or "failed to send response") end"#,
+    );
+    insert(
+        "DESCRIBE",
+        r#"describe = function(id: string, names: {string})
+	if recorder then recorder.describe(id, names) end
+end,"#,
+    );
+
+    // Both server registrations use the same validator and check result packs.
+    for (site, request, reliability) in [("EVENT", false, "unreliable"), ("REQUEST", true, "false")]
+    {
+        insert(
+            &format!("{site}_BEGIN"),
+            &format!(
+                "local ticket = if recorder then recorder.beginCall(id, player, {request}, {reliability}, checks ~= nil, ...) else nil"
+            ),
+        );
+        insert(&format!("{site}_VALIDATE"), ", slot");
+        insert(
+            &format!("{site}_VALIDATE_FAIL"),
+            r#"if recorder then
+	local rawArg = if slot and slot > 0 then select(slot, ...) else nil
+	recorder.finishCall(ticket, "rejected", slot, typeof(rawArg), nil, nil, nil)
+end"#,
+        );
+        insert(&format!("{site}_CHECK"), ", ordinal, reason, stack");
+        insert(
+            &format!("{site}_CHECK_FAIL"),
+            r#"if recorder then recorder.finishCall(ticket, if reason then "check_error" else "blocked", ordinal, reason, stack, nil, nil) end"#,
+        );
+    }
+    insert(
+        "EVENT_START",
+        r#"local started = if recorder then os.clock() else nil
+local function invoke(...: unknown)"#,
+    );
+    insert(
+        "EVENT_FINISH",
+        r#"return true
+end
+if recorder then
+	local ok, err, trace = protectedCall(invoke, ...)
+	if not ok then
+		recorder.finishCall(ticket, "handler_error", nil, tostring(err), trace, started, nil)
+		error(tostring(err) .. "\n" .. trace, 0)
+	end
+	recorder.finishCall(ticket, "ok", nil, nil, nil, started, nil)
+else
+	invoke(...)
+end"#,
+    );
+    for (site, id, queued) in [
+        ("ERROR_REPLY", "id", "fromQueue == true"),
+        ("QUEUED_EVENT", "item.ev.Name", "true"),
+    ] {
+        insert(&format!("{site}_START"), "local sent, failure =");
+        insert(
+            &format!("{site}_END"),
+            &format!(
+                r#"local sink = recorder
+if sink and not sent then sink.send({id}, false, "fire", player, nil, {queued}, failure or "failed to send") end"#
+            ),
+        );
+    }
+    // One observation per logical send, including multi-recipient operations.
+    for (mode, players, excluded) in [
+        ("fire", "target", "nil"),
+        ("fireAll", "Players:GetPlayers()", "nil"),
+        ("fireExcept", "Players:GetPlayers()", "skip"),
+    ] {
+        insert(&format!("{mode}_QUEUE"), "local queued =");
+        insert(
+            &format!("{mode}_QUEUED"),
+            &format!(
+                r#"if recorder then recorder.send(id, unreliable, "{mode}", recipients, nil, queued, if queued then nil else "reliable outbox reached capacity", ...) end"#
+            ),
+        );
+        insert(
+            &format!("{mode}_BEGIN"),
+            "local function dispatch(...: unknown)",
+        );
+        insert(
+            &format!("{mode}_SENT"),
+            &format!(
+                r#"end
+if recorder then
+	local ok, err = pcall(dispatch, ...)
+	recorder.send(id, unreliable, "{mode}", {players}, {excluded}, false, if ok then nil else err, ...)
+	if not ok then error(err, 0) end
+else
+	dispatch(...)
+end"#
+            ),
+        );
+    }
+    let sites: Vec<_> = sites
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    luau::dev_probes(&source, emit_mode, &sites)
 }
 
 #[cfg(test)]
@@ -372,15 +532,7 @@ mod tests {
             let rendered = runtime_module_source(emit_mode);
             assert!(rendered.starts_with("--!strict\n"));
             for source in [NET_RUNTIME_TEMPLATE, rendered.as_str()] {
-                assert_eq!(source.lines().next(), Some("--!strict"));
-                assert!(!source.contains(":: any"));
-                assert!(!source.contains(": any"));
-                let parsed = rogrid_luau::parse(source);
-                assert!(
-                    !parsed.has_errors(),
-                    "net runtime failed to parse: {:?}",
-                    parsed.errors
-                );
+                crate::strict::assert_strict_luau_source("net", source);
             }
             assert!(!rendered.contains("__ROGRID_"));
         }
