@@ -1,8 +1,6 @@
 # AGENTS.md
 
-RoGrid is a strict-Luau framework and compiler for Roblox games. Developers write normal Luau modules while the `rogrid` CLI compiles the client/server boundary, runtime validation, realm isolation, and editor type definitions—eliminating manual RemoteEvent plumbing and boilerplate.
-
-You can think of RoGrid as a compiler-driven meta-framework for Roblox (similar in spirit to SvelteKit, Next.js, or tRPC on the web), replacing hand-wired remotes, duplicated types, and glue code with plain Luau.
+RoGrid is a compiler-driven meta-framework and toolchain for Roblox games (similar in spirit to SvelteKit, Next.js, or Laravel on the web). Developers write plain strict Luau while the `rogrid` CLI compiles typed networking (`@rogrid/net`), synced reactive state (`@rogrid/state`), realm and multi-place boundaries, zero-config Wally/Pesde editor types, and the Studio Companion plugin + Live MCP server for Play Solo debugging.
 
 ## Modifying This File
 
