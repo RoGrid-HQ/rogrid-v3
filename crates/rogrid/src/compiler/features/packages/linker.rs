@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
+use super::constants;
 use super::graph::file_key;
 use super::ir::{Export, ExportKind, InstancePath, Module, TypePart, TypeText};
 use super::sourcemap;
 use crate::compiler::luau::{GENERATED_HEADER, escape_string};
-use crate::constants;
 
 type Modules = BTreeMap<InstancePath, Module>;
 

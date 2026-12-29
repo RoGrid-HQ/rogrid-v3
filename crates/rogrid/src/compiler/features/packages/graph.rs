@@ -7,16 +7,14 @@ use std::thread;
 
 use rogrid_luau::{AstType, Expr, LocalId, Stat};
 
+use super::constants;
 use super::ir::{Export, InstancePath, Link, Module, TypePart};
 use super::{sourcemap, types};
 use crate::compiler::layout;
-use crate::constants;
+use crate::constants as common;
 
 pub(super) fn file_key(file: &Path) -> Vec<String> {
-    let path = if file
-        .file_name()
-        .is_some_and(|s| s == constants::LUA_INIT_FILE)
-    {
+    let path = if file.file_name().is_some_and(|s| s == common::LUA_INIT_FILE) {
         file.parent().unwrap_or(file).to_path_buf()
     } else {
         layout::logical_key(file)
@@ -341,7 +339,7 @@ mod tests {
         let mut modules = sources
             .keys()
             .map(|&name| {
-                let file = Path::new(name).with_extension(constants::LUAU_EXTENSION);
+                let file = Path::new(name).with_extension(common::LUAU_EXTENSION);
                 let stub = matches!(name, "Public" | "Direct").then(|| file.clone());
                 (
                     vec![name.to_owned()],

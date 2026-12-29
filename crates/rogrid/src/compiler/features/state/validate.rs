@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use rogrid_luau::Span;
 
+use super::constants;
 use super::ir::{
     HintKey, ResolvedStateSchema, StateDeclIr, StateIr, StateKind, StoreRef, StoreUse,
 };
@@ -9,7 +10,6 @@ use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::ir::{ModuleIr, ModuleKind, ProjectIr, TextEdit};
 use crate::compiler::resolve::ResolvedTarget;
 use crate::compiler::types::{LuauType, resolve_type};
-use crate::constants;
 
 struct SchemaError {
     code: &'static str,

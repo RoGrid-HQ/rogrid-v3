@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rogrid_luau::{ParseOutput, Span};
 
 use crate::compiler::analysis::ModuleAnalysis;
-use crate::compiler::diagnostics::Diagnostics;
+use crate::compiler::diagnostics::{self, Diagnostics};
 use crate::compiler::layout::{display_forward_slashes, roblox_instance_key};
 use crate::compiler::luau;
 use crate::compiler::resolve::{ModuleIndex, ResolveError, ResolvedTarget};
@@ -346,7 +346,7 @@ impl EmitPlan {
                 .map(|p| format!(" (rename `{}`)", display_forward_slashes(p)))
                 .unwrap_or_default();
             diagnostics.error(
-                constants::DIAG_LAYOUT_OUTPUT_COLLISION,
+                diagnostics::DIAG_LAYOUT_OUTPUT_COLLISION,
                 format!(
                     "output file `{}` collides with RoGrid-generated `{}`{source_hint}",
                     display_forward_slashes(&path),

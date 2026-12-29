@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
+use super::constants;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
     EndpointDirection, EndpointIr, NetIr, ParamIr, ResolvedSignature,
 };
 use crate::compiler::ir::{ModuleIr, ProjectIr};
 use crate::compiler::types::{LuauType, resolve_type};
-use crate::constants;
 
 pub fn validate(project: &mut ProjectIr, diagnostics: &mut Diagnostics) {
     let mut resolved_entries: Vec<(PathBuf, usize, ResolvedSignature)> = Vec::new();

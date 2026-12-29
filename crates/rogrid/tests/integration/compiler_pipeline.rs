@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::common::TempDir;
-use rogrid::compiler::diagnostics::Diagnostics;
+use rogrid::compiler::diagnostics::{self, Diagnostics};
 use rogrid::compiler::feature::Feature;
 use rogrid::compiler::ir::{EmitPlan, ParsedFile, ProjectIr, Realm, Scope};
 use rogrid::compiler::{CompileOptions, compile, compile_with_features};
@@ -178,7 +178,7 @@ fn syntax_errors_block_generate_and_emit() {
     assert!(output.diagnostics.has_errors());
     assert_eq!(
         output.diagnostics.items()[0].code,
-        constants::DIAG_SYNTAX_ERROR
+        diagnostics::DIAG_SYNTAX_ERROR
     );
     assert_eq!(
         output.diagnostics.items()[0].file.as_deref(),

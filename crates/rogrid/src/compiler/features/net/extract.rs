@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rogrid_luau::{Expr, TableItem};
 
+use super::constants;
 use crate::compiler::analysis::ExportedCall;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{
@@ -12,7 +13,7 @@ use crate::compiler::ir::{ModuleKind, ParsedFile, ProjectIr, Realm, Scope, Virtu
 use crate::compiler::layout::{display_forward_slashes, logical_key, path_segments};
 use crate::compiler::luau;
 use crate::compiler::types::lower_ast_type;
-use crate::constants;
+use crate::constants as common;
 
 /// Registers `@rogrid` and `@net` base aliases and the `@rogrid/net` virtual module
 /// unconditionally so even empty projects emit `.luaurc` aliases and the editor stub.
@@ -22,28 +23,25 @@ pub fn init(project: &mut ProjectIr) {
         return;
     }
 
-    let stubs_root = project
-        .config
-        .out_dir_path()
-        .join(constants::STUBS_DIR_NAME);
+    let stubs_root = project.config.out_dir_path().join(common::STUBS_DIR_NAME);
     project.luaurc_aliases.insert(
-        constants::ALIAS_ROGRID.to_string(),
-        stubs_root.join(constants::ALIAS_ROGRID),
+        common::ALIAS_ROGRID.to_string(),
+        stubs_root.join(common::ALIAS_ROGRID),
     );
     project.luaurc_aliases.insert(
-        constants::ALIAS_NET.to_string(),
-        stubs_root.join(constants::ALIAS_NET),
+        common::ALIAS_NET.to_string(),
+        stubs_root.join(common::ALIAS_NET),
     );
 
     project
         .virtual_alias_prefixes
-        .insert(constants::ALIAS_ROGRID.to_string());
+        .insert(common::ALIAS_ROGRID.to_string());
     project
         .virtual_alias_prefixes
-        .insert(constants::ALIAS_NET.to_string());
+        .insert(common::ALIAS_NET.to_string());
 
     let runtime_expr = luau::service_instance_expr(
-        constants::SERVICE_REPLICATED_STORAGE,
+        common::SERVICE_REPLICATED_STORAGE,
         &[constants::GENERATED_RUNTIME_MODULE.to_string()],
     );
 
@@ -439,7 +437,7 @@ fn build_net_paths(scope: &Scope, realm: Realm, module_path: &Path) -> (String, 
     segments.push(realm.dir_name().to_string());
     segments.extend(path_segments(&logical));
 
-    let specifier = format!("@{}/{}", constants::ALIAS_NET, segments.join("/"));
+    let specifier = format!("@{}/{}", common::ALIAS_NET, segments.join("/"));
     let mut rel_path = PathBuf::new();
     for seg in &segments {
         rel_path.push(seg);
@@ -449,7 +447,6 @@ fn build_net_paths(scope: &Scope, realm: Realm, module_path: &Path) -> (String, 
     instance_segments.push(constants::GENERATED_NET_DIR.to_string());
     instance_segments.extend(segments);
 
-    let expr =
-        luau::service_instance_expr(constants::SERVICE_REPLICATED_STORAGE, &instance_segments);
+    let expr = luau::service_instance_expr(common::SERVICE_REPLICATED_STORAGE, &instance_segments);
     (specifier, rel_path, format!("require({expr})"))
 }

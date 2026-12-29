@@ -5,9 +5,10 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::constants;
 use super::ir::{Instance, InstancePath, Module};
 use crate::compiler::layout::display_forward_slashes;
-use crate::constants;
+use crate::constants as common;
 
 impl Instance {
     pub fn new(class: &str) -> Self {
@@ -151,7 +152,7 @@ impl Scan<'_> {
             return None;
         }
         let node = self
-            .project(&dir.join(constants::ROJO_PROJECT_FILE_NAME))
+            .project(&dir.join(common::ROJO_PROJECT_FILE_NAME))
             .unwrap_or_else(|| (None, self.contents(dir)));
         self.active.remove(dir);
         Some(node)
@@ -274,7 +275,7 @@ impl Scan<'_> {
                 }
             }
         }
-        self.apply_meta(&mut node, &dir.join(constants::ROJO_META_FILE_NAME));
+        self.apply_meta(&mut node, &dir.join(common::ROJO_META_FILE_NAME));
         node
     }
 
@@ -290,13 +291,13 @@ impl Scan<'_> {
         let name = path.file_name()?.to_str()?;
         if name.ends_with(constants::ROJO_META_SUFFIX)
             || name.ends_with(constants::ROJO_PROJECT_SUFFIX)
-            || name.ends_with(constants::ROJO_MODEL_SUFFIX)
+            || name.ends_with(common::ROJO_MODEL_SUFFIX)
         {
             return None;
         }
         let stem = path.file_stem()?.to_str()?;
         let (stem, class) = match path.extension()?.to_str()? {
-            constants::LUAU_EXTENSION | constants::LUA_EXTENSION => {
+            common::LUAU_EXTENSION | common::LUA_EXTENSION => {
                 if stem.ends_with(constants::ROJO_PLUGIN_SUFFIX) {
                     return None;
                 } else if let Some(name) = stem.strip_suffix(constants::ROJO_SERVER_SUFFIX) {
@@ -307,11 +308,11 @@ impl Scan<'_> {
                     (stem, constants::ROJO_MODULE_CLASS)
                 }
             }
-            ext if constants::PACKAGE_DATA_EXTENSIONS.contains(&ext) => {
+            ext if common::PACKAGE_DATA_EXTENSIONS.contains(&ext) => {
                 (stem, constants::ROJO_MODULE_CLASS)
             }
-            constants::PACKAGE_TEXT_EXTENSION => (stem, constants::ROJO_STRING_VALUE_CLASS),
-            constants::PACKAGE_LOCALIZATION_EXTENSION => {
+            common::PACKAGE_TEXT_EXTENSION => (stem, constants::ROJO_STRING_VALUE_CLASS),
+            common::PACKAGE_LOCALIZATION_EXTENSION => {
                 (stem, constants::ROJO_LOCALIZATION_TABLE_CLASS)
             }
             _ => return None,
@@ -329,6 +330,6 @@ impl Scan<'_> {
 pub(super) fn is_luau(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
-        Some(constants::LUAU_EXTENSION | constants::LUA_EXTENSION)
+        Some(common::LUAU_EXTENSION | common::LUA_EXTENSION)
     )
 }

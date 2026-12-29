@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::fs;
 
 use crate::common::{TempDir, write_file};
+use rogrid::compiler::diagnostics;
+use rogrid::compiler::features::net::constants;
+use rogrid::compiler::features::state::constants::DIAG_STATE_UNSUPPORTED_TYPE;
 use rogrid::compiler::{CompileOptions, compile};
-use rogrid::constants;
 use serde_json::Value;
 
 #[test]
@@ -302,8 +304,8 @@ local _ = Queue.join()
         .iter()
         .map(|d| d.code.as_str())
         .collect();
-    assert!(codes.contains(&constants::DIAG_IMPORT_CROSS_PLACE));
-    assert!(codes.contains(&constants::DIAG_IMPORT_CROSS_REALM));
+    assert!(codes.contains(&diagnostics::DIAG_IMPORT_CROSS_PLACE));
+    assert!(codes.contains(&diagnostics::DIAG_IMPORT_CROSS_REALM));
 }
 
 #[test]
@@ -1320,7 +1322,7 @@ return {
         .items()
         .iter()
         .filter(|d| {
-            d.code == constants::DIAG_STATE_UNSUPPORTED_TYPE
+            d.code == DIAG_STATE_UNSUPPORTED_TYPE
                 && d.message.contains("cannot be sent over Roblox remotes")
         })
         .count();

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rogrid_luau::{Expr, Span, TableItem};
 
+use super::constants;
 use crate::compiler::analysis::ExportedCall;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::state::ir::{
@@ -12,7 +13,7 @@ use crate::compiler::ir::{ModuleKind, ParsedFile, ProjectIr, Realm, Scope, Virtu
 use crate::compiler::layout::{display_forward_slashes, logical_key, path_segments};
 use crate::compiler::luau;
 use crate::compiler::types::{TypeExpr, lower_ast_type};
-use crate::constants;
+use crate::constants as common;
 
 /// Registers `@rogrid` and `@state` aliases and the `@rogrid/state` virtual module
 /// unconditionally so even empty projects emit `.luaurc` aliases and the editor stub.
@@ -22,33 +23,30 @@ pub fn init(project: &mut ProjectIr) {
         return;
     }
 
-    let stubs_root = project
-        .config
-        .out_dir_path()
-        .join(constants::STUBS_DIR_NAME);
+    let stubs_root = project.config.out_dir_path().join(common::STUBS_DIR_NAME);
 
     project
         .luaurc_aliases
-        .entry(constants::ALIAS_ROGRID.to_string())
-        .or_insert_with(|| stubs_root.join(constants::ALIAS_ROGRID));
+        .entry(common::ALIAS_ROGRID.to_string())
+        .or_insert_with(|| stubs_root.join(common::ALIAS_ROGRID));
     project.luaurc_aliases.insert(
-        constants::ALIAS_STATE.to_string(),
-        stubs_root.join(constants::ALIAS_STATE),
+        common::ALIAS_STATE.to_string(),
+        stubs_root.join(common::ALIAS_STATE),
     );
 
     project
         .virtual_alias_prefixes
-        .insert(constants::ALIAS_ROGRID.to_string());
+        .insert(common::ALIAS_ROGRID.to_string());
     project
         .virtual_alias_prefixes
-        .insert(constants::ALIAS_STATE.to_string());
+        .insert(common::ALIAS_STATE.to_string());
 
     let client_runtime_expr = luau::service_instance_expr(
-        constants::SERVICE_REPLICATED_STORAGE,
+        common::SERVICE_REPLICATED_STORAGE,
         &[constants::GENERATED_STATE_CLIENT_RUNTIME_MODULE.to_string()],
     );
     let server_runtime_expr = luau::service_instance_expr(
-        constants::SERVICE_SERVER_SCRIPT_SERVICE,
+        common::SERVICE_SERVER_SCRIPT_SERVICE,
         &[constants::GENERATED_STATE_SERVER_RUNTIME_MODULE.to_string()],
     );
     let mut by_realm = BTreeMap::new();
@@ -669,7 +667,6 @@ fn build_state_paths(scope: &Scope, realm: Realm, module_path: &Path) -> (String
     instance_segments.push(constants::GENERATED_STATE_DIR.to_string());
     instance_segments.extend(segments);
 
-    let expr =
-        luau::service_instance_expr(constants::SERVICE_REPLICATED_STORAGE, &instance_segments);
+    let expr = luau::service_instance_expr(common::SERVICE_REPLICATED_STORAGE, &instance_segments);
     (specifier, rel_path, format!("require({expr})"))
 }

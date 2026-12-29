@@ -1,7 +1,6 @@
 use crate::compiler::analysis;
-use crate::compiler::diagnostics::Diagnostics;
+use crate::compiler::diagnostics::{self, Diagnostics};
 use crate::compiler::ir::{ParsedFile, SourceFile};
-use crate::constants;
 
 /// Parses discovered Luau files using `rogrid-luau` and records syntax errors as diagnostics.
 pub fn parse_files(sources: Vec<SourceFile>, diagnostics: &mut Diagnostics) -> Vec<ParsedFile> {
@@ -11,7 +10,7 @@ pub fn parse_files(sources: Vec<SourceFile>, diagnostics: &mut Diagnostics) -> V
         let ast = rogrid_luau::parse(&source.contents);
         for err in &ast.errors {
             diagnostics.error(
-                constants::DIAG_SYNTAX_ERROR,
+                diagnostics::DIAG_SYNTAX_ERROR,
                 err.message.clone(),
                 Some(source.relative_path.clone()),
                 Some(err.span),

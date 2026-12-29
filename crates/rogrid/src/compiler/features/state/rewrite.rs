@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rogrid_luau::{Expr, LocalId, Position, Span, Stat};
 
+use super::constants::*;
 use super::extract::state_kind_from_method;
 use super::ir::{HintKey, StateFileIr, StoreRef, StoreUse};
 use crate::compiler::analysis::{
@@ -12,7 +13,6 @@ use crate::compiler::analysis::{
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::ir::{ParsedFile, Realm, TextEdit};
 use crate::compiler::luau;
-use crate::constants::*;
 
 pub(super) fn extract(
     file: &ParsedFile,

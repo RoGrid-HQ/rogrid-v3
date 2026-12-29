@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
+use crate::compiler::diagnostics;
 use crate::compiler::ir::{ModuleIr, ModuleKind, ProjectIr, Realm, Scope, VirtualModule};
 use crate::compiler::layout::{display_forward_slashes, is_init_file, logical_key};
 use crate::config::ProjectConfig;
@@ -384,10 +385,10 @@ fn normalize_path(path: &Path) -> Option<PathBuf> {
 
 pub fn diagnostic_code(kind: ResolveErrorKind) -> &'static str {
     match kind {
-        ResolveErrorKind::UnknownAlias => constants::DIAG_IMPORT_UNKNOWN_ALIAS,
-        ResolveErrorKind::NotFound => constants::DIAG_IMPORT_NOT_FOUND,
-        ResolveErrorKind::CrossRealm => constants::DIAG_IMPORT_CROSS_REALM,
-        ResolveErrorKind::CrossPlace => constants::DIAG_IMPORT_CROSS_PLACE,
-        ResolveErrorKind::Entrypoint => constants::DIAG_IMPORT_ENTRYPOINT,
+        ResolveErrorKind::UnknownAlias => diagnostics::DIAG_IMPORT_UNKNOWN_ALIAS,
+        ResolveErrorKind::NotFound => diagnostics::DIAG_IMPORT_NOT_FOUND,
+        ResolveErrorKind::CrossRealm => diagnostics::DIAG_IMPORT_CROSS_REALM,
+        ResolveErrorKind::CrossPlace => diagnostics::DIAG_IMPORT_CROSS_PLACE,
+        ResolveErrorKind::Entrypoint => diagnostics::DIAG_IMPORT_ENTRYPOINT,
     }
 }

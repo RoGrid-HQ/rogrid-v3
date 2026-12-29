@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::compiler::diagnostics::Diagnostics;
+use crate::compiler::diagnostics::{self, Diagnostics};
 use crate::compiler::ir::{ModuleKind, Realm, Scope, SourceFile};
 use crate::compiler::layout::{display_forward_slashes, logical_key};
 use crate::config::ProjectConfig;
@@ -39,7 +39,7 @@ pub fn discover(
         let group_dir = root_dir.join(constants::GROUPS_DIR_NAME).join(&group_name);
         if !group_dir.is_dir() {
             diagnostics.error(
-                constants::DIAG_LAYOUT_MISSING_GROUP,
+                diagnostics::DIAG_LAYOUT_MISSING_GROUP,
                 format!(
                     "group `{group_name}` is referenced in {} but directory `{}/{group_name}` does not exist",
                     constants::CONFIG_FILE_NAME,
@@ -66,7 +66,7 @@ pub fn discover(
         let place_dir = root_dir.join(constants::PLACES_DIR_NAME).join(place_name);
         if !place_dir.is_dir() {
             diagnostics.error(
-                constants::DIAG_LAYOUT_MISSING_PLACE,
+                diagnostics::DIAG_LAYOUT_MISSING_PLACE,
                 format!(
                     "place `{place_name}` is configured in {} but directory `{}/{place_name}` does not exist",
                     constants::CONFIG_FILE_NAME,
@@ -202,7 +202,7 @@ fn classify_and_validate_file(
             )
         };
         diagnostics.error(
-            constants::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
+            diagnostics::DIAG_LAYOUT_FORBIDDEN_SCRIPT_SUFFIX,
             hint,
             Some(relative_path.to_path_buf()),
             None,
@@ -218,7 +218,7 @@ fn classify_and_validate_file(
     {
         let suggested = display_forward_slashes(&relative_path.with_extension("luau"));
         diagnostics.error(
-            constants::DIAG_LAYOUT_LUA_EXTENSION,
+            diagnostics::DIAG_LAYOUT_LUA_EXTENSION,
             format!(
                 "`{rel_display}` uses `.lua`, which RoGrid does not compile; rename it to `{suggested}`"
             ),
@@ -242,7 +242,7 @@ fn classify_and_validate_file(
             )
         };
         diagnostics.error(
-            constants::DIAG_LAYOUT_ROOT_INIT_FORBIDDEN,
+            diagnostics::DIAG_LAYOUT_ROOT_INIT_FORBIDDEN,
             hint,
             Some(relative_path.to_path_buf()),
             None,
@@ -270,7 +270,7 @@ fn classify_and_validate_file(
             )
         };
         diagnostics.error(
-            constants::DIAG_LAYOUT_ENTRYPOINT_CASE,
+            diagnostics::DIAG_LAYOUT_ENTRYPOINT_CASE,
             message,
             Some(relative_path.to_path_buf()),
             None,
@@ -282,7 +282,7 @@ fn classify_and_validate_file(
     if key_str == Some(constants::ENTRYPOINT_MODULE_NAME) {
         if realm == Realm::Shared {
             diagnostics.error(
-                constants::DIAG_LAYOUT_SHARED_ENTRYPOINT,
+                diagnostics::DIAG_LAYOUT_SHARED_ENTRYPOINT,
                 format!(
                     "`{rel_display}` is not allowed because `shared` has no runtime entrypoint; move startup code to `server/main.luau` or `client/main.luau`"
                 ),
@@ -320,7 +320,7 @@ fn resolve_code_root(
             .unwrap_or(scope_dir)
             .to_path_buf();
         diagnostics.error(
-            constants::DIAG_LAYOUT_AMBIGUOUS_SRC,
+            diagnostics::DIAG_LAYOUT_AMBIGUOUS_SRC,
             format!(
                 "{scope} has both `{}/` and direct realm directories ({}); use one layout per scope",
                 constants::SRC_DIR_NAME,

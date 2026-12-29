@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::constants;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::net::ir::{EndpointDirection, EndpointKind, NetIr, NetModuleIr};
 use crate::compiler::features::net::{stubs, validators};
@@ -9,7 +10,7 @@ use crate::compiler::layout::{
 };
 use crate::compiler::luau;
 use crate::compiler::types::LuauType;
-use crate::constants;
+use crate::constants as common;
 
 pub fn generate(project: &ProjectIr, emit_plan: &mut EmitPlan, diagnostics: &mut Diagnostics) {
     let Some(net_ir) = project.features.get::<NetIr>() else {
@@ -39,7 +40,7 @@ fn emit_place_net_runtime(
     diagnostics: &mut Diagnostics,
 ) {
     let is_multi_place = place_name.is_some();
-    let out_dir = base_dir.join(constants::OUT_SUBDIR_NAME);
+    let out_dir = base_dir.join(common::OUT_SUBDIR_NAME);
 
     let mut active_net_modules: Vec<(&ModuleIr, &NetModuleIr)> = Vec::new();
     for module in &project.modules {
@@ -64,15 +65,15 @@ fn emit_place_net_runtime(
     // 1. Emit shared `_Flush.luau` and `_Runtime.luau` into ReplicatedStorage/RoGrid/
     let flush_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
         "{}.{}",
-        constants::GENERATED_FLUSH_MODULE,
-        constants::LUAU_EXTENSION
+        common::GENERATED_FLUSH_MODULE,
+        common::LUAU_EXTENSION
     ));
     emit_plan.insert(flush_path, luau::FLUSH_RUNTIME_SOURCE);
 
     let runtime_path = realm_rogrid_dir(&out_dir, Realm::Shared).join(format!(
         "{}.{}",
         constants::GENERATED_RUNTIME_MODULE,
-        constants::LUAU_EXTENSION
+        common::LUAU_EXTENSION
     ));
     emit_plan.insert(runtime_path, runtime_module_source(project.emit_mode));
 
@@ -103,7 +104,7 @@ fn emit_place_net_runtime(
 
     // 3. Contribute to shared `_Boot.server.luau` (frame-1 remote pre-creation + C->S handlers)
     let server_boot_path =
-        realm_rogrid_dir(&out_dir, Realm::Server).join(constants::GENERATED_SERVER_BOOT_FILE);
+        realm_rogrid_dir(&out_dir, Realm::Server).join(common::GENERATED_SERVER_BOOT_FILE);
     let (prepare_block, register_block) =
         build_server_boot_blocks(&active_net_modules, is_multi_place);
     if !prepare_block.is_empty() {
@@ -122,7 +123,7 @@ fn emit_place_net_runtime(
     });
     if has_any_s2c {
         let client_boot_path =
-            realm_rogrid_dir(&out_dir, Realm::Client).join(constants::GENERATED_CLIENT_BOOT_FILE);
+            realm_rogrid_dir(&out_dir, Realm::Client).join(common::GENERATED_CLIENT_BOOT_FILE);
         emit_plan.add_boot_block(
             client_boot_path,
             BootPhase::Modules,
@@ -354,10 +355,7 @@ fn runtime_module_source(emit_mode: EmitMode) -> String {
     luau::render_template(
         NET_RUNTIME_TEMPLATE,
         &[
-            (
-                "__ROGRID_REMOTES_FOLDER__",
-                constants::ROBLOX_REMOTES_FOLDER,
-            ),
+            ("__ROGRID_REMOTES_FOLDER__", common::ROBLOX_REMOTES_FOLDER),
             ("__ROGRID_MAX_RELIABLE_QUEUE_LEN__", max_queue.as_str()),
             ("__ROGRID_EXPOSE_SERVER_ERRORS__", expose_errors),
         ],

@@ -1,16 +1,16 @@
+use super::DIAG_IMPORT_DUPLICATE_MODULE;
 use crate::compiler::diagnostics::Diagnostics;
 use crate::compiler::features::imports::ir::ImportsIr;
 use crate::compiler::ir::ProjectIr;
 use crate::compiler::layout::display_forward_slashes;
 use crate::compiler::resolve;
-use crate::constants;
 
 pub fn validate(project: &ProjectIr, diagnostics: &mut Diagnostics) {
     for &(first_idx, dup_idx) in project.module_index.duplicates() {
         let first = &project.modules[first_idx];
         let dup = &project.modules[dup_idx];
         diagnostics.error(
-            constants::DIAG_IMPORT_DUPLICATE_MODULE,
+            DIAG_IMPORT_DUPLICATE_MODULE,
             format!(
                 "module `{}` collides with `{}` (both resolve to the same logical require path)",
                 display_forward_slashes(&dup.relative_path),
