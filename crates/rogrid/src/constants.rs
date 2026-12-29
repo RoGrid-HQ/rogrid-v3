@@ -244,9 +244,11 @@ pub const LIVE_ATTR_VERSION: &str = "ProtocolVersion";
 pub const LIVE_BUILD_BYTES: usize = 16;
 pub const LIVE_GUID_CHARS: usize = 36;
 pub const LIVE_SAFE_INTEGER: u64 = 9007199254740991;
-pub const LIVE_MAX_RECURSION_DEPTH: usize = 64;
-// Each projected table adds an object, an entries array and a key/value object.
-// The deepest HTTP envelope is response/data/rows/row/latest/record/args/arg.
+// Roblox `HttpService:JSONEncode` caps JSON nesting at 100 levels (and Lune 0.11 at 128).
+// Each projected table adds an object, an entries array and a key/value object (3 levels),
+// plus up to 9 envelope levels (`response/data/rows/row/latest/record/args/arg`), so 30
+// table levels = 99 JSON levels, staying safely within both encoders.
+pub const LIVE_MAX_RECURSION_DEPTH: usize = 30;
 pub const LIVE_JSON_DEPTH: usize = LIVE_MAX_RECURSION_DEPTH * 3 + 8 + 1;
 pub const LIVE_REPLAY_BATCHES: usize = 64;
 pub const LIVE_STOP_DRAIN_MS: u64 = 250;

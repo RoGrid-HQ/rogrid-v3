@@ -161,6 +161,7 @@ world.server.scriptError:_fire(msg, "no frames")
 world.server.scriptError:_fire("clientless", "Script 'Shop', Line 20")
 world.server.log:_fire("clientless", enum.MessageType.MessageError)
 world.server.log:_fire(", line 5\nrow\tuser:5 failed\nID:12345678901234567890", enum.MessageType.MessageError)
+world.server.log:_fire("C:\\Users\\dev\\Game.luau:42: windows frame", enum.MessageType.MessageError)
 local root = world.services.ReplicatedStorage.RoGrid
 root.Parent = nil
 local _, client = world.addPlayer("Ada")
@@ -193,6 +194,7 @@ for _, r in frames[4].records do
 	end
 end
 assert(teams == 2 and errors[msg].stack[1].line == 18 and errors.clientless.stack[1].line == 20)
+assert(errors["C:\\Users\\dev\\Game.luau:42: windows frame"].stack[1].line == 42)
 assert(errors["Client:7: early error"].player.name == "Ada")
 for _, actual in {"Player", "string", "function"} do
 	assert(types["argument 1 got " .. actual], http:JSONEncode(types))
@@ -313,7 +315,7 @@ do
 	deep.close()
 	assert(terminal:find('"reason":"depth"',1,true) and terminal:find('"shallow"',1,true),terminal)
 	local _, levels = terminal:gsub('"field"', '')
-	assert(levels == 64)
+	assert(levels == 30)
 end
 
 -- Stop still publishes a terminal record if player teardown races capture.

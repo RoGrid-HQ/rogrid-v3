@@ -27,10 +27,13 @@ type Data = { [string]: unknown }
 type Frame = { source: string, line: number }
 local function frames(text: string): { Frame }
 	local list: { Frame } = {}
-	for line in text:gmatch("[^\n]+") do
+	for line in text:gmatch("[^\r\n]+") do
 		local source, n = line:match("^%s*Script '([^']+)', Line (%d+)")
 		if not source then
 			source, n = line:match("^%s*(.-), line (%d+)")
+		end
+		if not source then
+			source, n = line:match("^%s*(%a:[\\/][^:]+):(%d+)")
 		end
 		if not source then
 			source, n = line:match("^%s*([^:]+):(%d+)")
